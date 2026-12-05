@@ -1,0 +1,206 @@
+{
+  "documents": [
+    {
+      "citing_work_id": "W1-C01",
+      "target_work_id": "W1",
+      "has_fulltext": true,
+      "version_read": {
+        "source_tier": "L1_arxiv_html",
+        "parser_engine": "arxiv_html",
+        "read_url": "https://arxiv.org/html/2402.09901v1",
+        "version_label": "arXiv:2402.09901v1 HTML (对应正式发表版本 ACL 2024)"
+      },
+      "paragraphs": [
+        {
+          "para_idx": 0,
+          "section_title": "1. Introduction",
+          "text": "Generating factually consistent news summaries remains challenging even for instruction-tuned large language models."
+        },
+        {
+          "para_idx": 1,
+          "section_title": "3.1 Structured Prompting Pipeline",
+          "text": "To reduce hallucinated entities during generation, we directly adopt the SumCoT four-element extraction pipeline proposed by Wang et al. (2023), prompting the model to first extract key entities, dates, events, and results before composing the final summary."
+        },
+        {
+          "para_idx": 2,
+          "section_title": "4.3 Analysis and Discussion",
+          "text": "In our ablation study on CNN/DailyMail, integrating SumCoT (Wang et al., 2023) proves remarkably concise and effective, raising human faithfulness ratings by 6.1% without requiring any additional model fine-tuning."
+        }
+      ],
+      "initial_slices": [
+        {
+          "slice_id": "W1-C01-S1",
+          "para_idx": 1,
+          "section_title": "3.1 Structured Prompting Pipeline",
+          "anchor_text": "Wang et al. (2023)",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "To reduce hallucinated entities during generation, we directly adopt the SumCoT four-element extraction pipeline proposed by Wang et al. (2023), prompting the model to first extract key entities, dates, events, and results before composing the final summary."
+        },
+        {
+          "slice_id": "W1-C01-S2",
+          "para_idx": 2,
+          "section_title": "4.3 Analysis and Discussion",
+          "anchor_text": "Wang et al., 2023",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "In our ablation study on CNN/DailyMail, integrating SumCoT (Wang et al., 2023) proves remarkably concise and effective, raising human faithfulness ratings by 6.1% without requiring any additional model fine-tuning."
+        }
+      ],
+      "fallback_notes": ""
+    },
+    {
+      "citing_work_id": "W1-C02",
+      "target_work_id": "W1",
+      "has_fulltext": true,
+      "version_read": {
+        "source_tier": "L3_preprint_fallback",
+        "parser_engine": "arxiv_html",
+        "read_url": "https://arxiv.org/html/2406.08812v2",
+        "version_label": "arXiv:2406.08812v2 公开预印本（正式版 IEEE/ACM TASLP 2024 受付费墙限制）"
+      },
+      "paragraphs": [
+        {
+          "para_idx": 0,
+          "section_title": "1. Introduction",
+          "text": "Cross-lingual dialogue summarization requires tracking multi-turn speaker intents across source and target languages."
+        },
+        {
+          "para_idx": 1,
+          "section_title": "3.1 Overview",
+          "text": "Following Wang et al. (2023), we adapt their structured prompting paradigm in our framework."
+        },
+        {
+          "para_idx": 2,
+          "section_title": "3.2 Cross-Lingual Element Adaptation",
+          "text": "Specifically, while original SumCoT extracts flat document-level elements for monolingual news, we extend its intermediate chain-of-thought extractor into a two-level speaker-turn element graph with cross-lingual alignment tags before target-language generation."
+        },
+        {
+          "para_idx": 3,
+          "section_title": "4.2 Main Results",
+          "text": "Across English-to-Chinese and English-to-German dialogue benchmarks, our hierarchical extension of SumCoT achieves a +2.4 ROUGE-L and +3.7 BERTScore improvement over direct zero-shot prompting."
+        }
+      ],
+      "initial_slices": [
+        {
+          "slice_id": "W1-C02-S1",
+          "para_idx": 1,
+          "section_title": "3.1 Overview",
+          "anchor_text": "Wang et al. (2023)",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "Following Wang et al. (2023), we adapt their structured prompting paradigm in our framework."
+        }
+      ],
+      "fallback_notes": "正式出版链接 https://doi.org/10.1109/TASLP.2024.9999002 返回 403，已自动回退至 arXiv:2406.08812v2。"
+    },
+    {
+      "citing_work_id": "W1-C03",
+      "target_work_id": "W1",
+      "has_fulltext": true,
+      "version_read": {
+        "source_tier": "L2_acl_pdf",
+        "parser_engine": "pymupdf",
+        "read_url": "https://aclanthology.org/2024.emnlp-main.9003.pdf",
+        "version_label": "ACL Anthology EMNLP 2024 正式开放 PDF"
+      },
+      "paragraphs": [
+        {
+          "para_idx": 0,
+          "section_title": "3. Method",
+          "text": "Our method relies on dense passage retrieval and claim-level NLI verification without chain-of-thought summarization prompts."
+        },
+        {
+          "para_idx": 1,
+          "section_title": "4.1 Evaluation Benchmarks",
+          "text": "We evaluate all candidate LLMs using the SumCoT expert-annotated CNN/DM test split released by Wang et al. (2023)."
+        },
+        {
+          "para_idx": 2,
+          "section_title": "4.2 Experimental Setup",
+          "text": "Note that we strictly use the expert-annotated test split and human rating guidelines from Wang et al. (2023) solely as our evaluation benchmark; our own verifier does not implement or run the SumCoT generation method."
+        }
+      ],
+      "initial_slices": [
+        {
+          "slice_id": "W1-C03-S1",
+          "para_idx": 1,
+          "section_title": "4.1 Evaluation Benchmarks",
+          "anchor_text": "Wang et al. (2023)",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "We evaluate all candidate LLMs using the SumCoT expert-annotated CNN/DM test split released by Wang et al. (2023)."
+        }
+      ],
+      "fallback_notes": ""
+    },
+    {
+      "citing_work_id": "W1-C04",
+      "target_work_id": "W1",
+      "has_fulltext": true,
+      "version_read": {
+        "source_tier": "L2_acl_pdf",
+        "parser_engine": "pymupdf",
+        "read_url": "https://aclanthology.org/2025.naacl-long.9004.pdf",
+        "version_label": "ACL Anthology NAACL 2025 正式开放 PDF"
+      },
+      "paragraphs": [
+        {
+          "para_idx": 0,
+          "section_title": "4.2 Latency Comparison with Baselines",
+          "text": "Compared with SumCoT (Wang et al., 2023), our single-pass decoder cuts end-to-end latency by 3.8x. Because SumCoT generates verbose intermediate element lists before drafting summaries, its token overhead becomes prohibitive for real-time streaming news feeds."
+        }
+      ],
+      "initial_slices": [
+        {
+          "slice_id": "W1-C04-S1",
+          "para_idx": 0,
+          "section_title": "4.2 Latency Comparison with Baselines",
+          "anchor_text": "Wang et al., 2023",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "Compared with SumCoT (Wang et al., 2023), our single-pass decoder cuts end-to-end latency by 3.8x. Because SumCoT generates verbose intermediate element lists before drafting summaries, its token overhead becomes prohibitive for real-time streaming news feeds."
+        }
+      ],
+      "fallback_notes": ""
+    },
+    {
+      "citing_work_id": "W1-C05",
+      "target_work_id": "W1",
+      "has_fulltext": true,
+      "version_read": {
+        "source_tier": "L2_acl_pdf",
+        "parser_engine": "pymupdf",
+        "read_url": "https://aclanthology.org/2024.findings-acl.9005.pdf",
+        "version_label": "ACL Anthology Findings 2024 正式开放 PDF"
+      },
+      "paragraphs": [
+        {
+          "para_idx": 0,
+          "section_title": "2. Related Work",
+          "text": "Chain-of-thought prompting has been applied across reasoning, code synthesis, and generation tasks. Recent studies also explore chain-of-thought prompting for summarization (Wang et al., 2023). In this paper, we focus exclusively on mathematical theorem proving."
+        }
+      ],
+      "initial_slices": [
+        {
+          "slice_id": "W1-C05-S1",
+          "para_idx": 0,
+          "section_title": "2. Related Work",
+          "anchor_text": "Wang et al., 2023",
+          "bib_entry_matched": "Yiming Wang, Zhuosheng Zhang, Rui Wang. Element-aware Summarization with Large Language Models. ACL 2023.",
+          "initial_text": "Chain-of-thought prompting has been applied across reasoning, code synthesis, and generation tasks. Recent studies also explore chain-of-thought prompting for summarization (Wang et al., 2023). In this paper, we focus exclusively on mathematical theorem proving."
+        }
+      ],
+      "fallback_notes": ""
+    },
+    {
+      "citing_work_id": "W1-C06",
+      "target_work_id": "W1",
+      "has_fulltext": false,
+      "version_read": {
+        "source_tier": "L4_none",
+        "parser_engine": "none",
+        "read_url": "https://doi.org/10.1016/j.ipm.2025.9999006",
+        "version_label": "无合法公开全文（Elsevier 期刊付费墙且未检索到公开预印本）"
+      },
+      "paragraphs": [],
+      "initial_slices": [],
+      "fallback_notes": "已依次尝试 L1 arXiv HTML、L2 开放获取直链及 L3 OpenAlex/arXiv 预印本检索，均未发现公开全文。"
+    }
+  ]
+}

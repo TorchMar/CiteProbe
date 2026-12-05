@@ -1,0 +1,41 @@
+{
+  "scholar_name_zh": "王瑞",
+  "scholar_name_en": "Rui Wang",
+  "resolved_author_ids": {
+    "dblp": ["162/0530-15"],
+    "google_scholar": ["nQv9D1YAAAAJ"],
+    "openalex": ["https://openalex.org/A5000000001"],
+    "s2": ["2108912345"]
+  },
+  "excluded_homonyms": [
+    "DBLP:Rui Wang 0001 (Wireless Communications)",
+    "DBLP:Rui Wang 0003 (Computer Vision & Medical Imaging)",
+    "OpenAlex:A5099999999 (Materials Science, unrelated co-author graph)"
+  ],
+  "selection_policy_summary": "依据 DBLP 唯一标识 162/0530-15 与个人主页时间轴合并 CNRS、NICT 与上海交通大学三阶段成果，第一阶段 MVP 锁定兼具核心推理方法与专家对齐评测基准的代表作 W1。",
+  "representative_works": [
+    {
+      "work_id": "W1",
+      "title": "Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method",
+      "year": 2023,
+      "venue": "ACL 2023",
+      "doi": "10.18653/v1/2023.acl-long.482",
+      "arxiv_id": "2305.13412",
+      "s2_paper_id": "mock_s2_w1_sumcot_2023",
+      "openalex_id": "https://openalex.org/W4377865432",
+      "citation_count_estimate": 120,
+      "selection_rationale": "同时提出 SumCoT 要素感知思维链摘要方法与专家对齐评测基准，便于验证方法采用与仅资源复用的边界。",
+      "core_method_anchors": [
+        "SumCoT",
+        "element-aware chain-of-thought prompting",
+        "four core elements extraction",
+        "step-by-step element-guided summary generation"
+      ],
+      "resource_anchors": [
+        "SumCoT expert-annotated CNN/DM test split",
+        "expert-aligned evaluation protocol",
+        "element-aware human evaluation benchmark"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,281 @@
+{
+  "funnels": [
+    {
+      "target_work_id": "W1",
+      "raw_citation_records": 148,
+      "deduplicated_total": 120,
+      "selected_for_fulltext": 6,
+      "skipped_by_budget": 114
+    }
+  ],
+  "candidates": [
+    {
+      "citing_work_id": "W1-C01",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "Faithful Structured News Summarization via Element-Guided Prompting",
+      "year": 2024,
+      "venue": "ACL 2024",
+      "doi": "10.18653/v1/2024.acl-long.9001",
+      "arxiv_id": "2402.09901",
+      "open_access_pdf_url": "https://aclanthology.org/2024.acl-long.9001.pdf",
+      "merged_versions": [
+        {
+          "source": "acl_anthology",
+          "url": "https://aclanthology.org/2024.acl-long.9001/",
+          "venue": "ACL 2024",
+          "year": 2024,
+          "doi": "10.18653/v1/2024.acl-long.9001",
+          "arxiv_id": ""
+        },
+        {
+          "source": "arxiv",
+          "url": "https://arxiv.org/abs/2402.09901",
+          "venue": "arXiv",
+          "year": 2024,
+          "doi": "",
+          "arxiv_id": "2402.09901"
+        }
+      ],
+      "authors": [
+        {
+          "name": "Alex Chen",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A1001",
+          "s2_author_id": "s2_1001",
+          "affiliation": "University of Edinburgh",
+          "h_index": 12,
+          "cited_by_count": 480
+        },
+        {
+          "name": "Mirella Lapata",
+          "author_position": 2,
+          "role_hint": "last",
+          "openalex_author_id": "https://openalex.org/A1002",
+          "s2_author_id": "s2_1002",
+          "affiliation": "University of Edinburgh",
+          "h_index": 95,
+          "cited_by_count": 41200
+        }
+      ],
+      "s2_is_influential": true,
+      "s2_intents": ["methodology"],
+      "s2_contexts": [
+        "We directly adopt the SumCoT four-element extraction pipeline proposed by Wang et al. (2023)."
+      ],
+      "sampling_reason": "高声望学者团队候选（h_index=95）且 Semantic Scholar 标记为 influential methodology。"
+    },
+    {
+      "citing_work_id": "W1-C02",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "Cross-Lingual Dialogue Summarization with Hierarchical Element Chains",
+      "year": 2024,
+      "venue": "IEEE/ACM TASLP 2024",
+      "doi": "10.1109/TASLP.2024.9999002",
+      "arxiv_id": "2406.08812",
+      "open_access_pdf_url": "",
+      "merged_versions": [
+        {
+          "source": "doi",
+          "url": "https://doi.org/10.1109/TASLP.2024.9999002",
+          "venue": "IEEE/ACM TASLP 2024",
+          "year": 2024,
+          "doi": "10.1109/TASLP.2024.9999002",
+          "arxiv_id": ""
+        },
+        {
+          "source": "arxiv",
+          "url": "https://arxiv.org/abs/2406.08812",
+          "venue": "arXiv",
+          "year": 2024,
+          "doi": "",
+          "arxiv_id": "2406.08812"
+        }
+      ],
+      "authors": [
+        {
+          "name": "Lin Zhang",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A2001",
+          "s2_author_id": "s2_2001",
+          "affiliation": "University of Toronto",
+          "h_index": 15,
+          "cited_by_count": 620
+        },
+        {
+          "name": "David Miller",
+          "author_position": 2,
+          "role_hint": "last",
+          "openalex_author_id": "https://openalex.org/A2002",
+          "s2_author_id": "s2_2002",
+          "affiliation": "University of Toronto",
+          "h_index": 42,
+          "cited_by_count": 7800
+        }
+      ],
+      "s2_is_influential": true,
+      "s2_intents": ["methodology"],
+      "s2_contexts": [
+        "Following Wang et al. (2023), we adapt their structured prompting paradigm in our framework."
+      ],
+      "sampling_reason": "初始短句含指代词且涉及正式期刊付费墙回退预印本场景。"
+    },
+    {
+      "citing_work_id": "W1-C03",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "Retrieval-Augmented Fact Verification for Long-Form News Summaries",
+      "year": 2024,
+      "venue": "EMNLP 2024",
+      "doi": "10.18653/v1/2024.emnlp-main.9003",
+      "arxiv_id": "2409.07713",
+      "open_access_pdf_url": "https://aclanthology.org/2024.emnlp-main.9003.pdf",
+      "merged_versions": [
+        {
+          "source": "acl_anthology",
+          "url": "https://aclanthology.org/2024.emnlp-main.9003/",
+          "venue": "EMNLP 2024",
+          "year": 2024,
+          "doi": "10.18653/v1/2024.emnlp-main.9003",
+          "arxiv_id": "2409.07713"
+        }
+      ],
+      "authors": [
+        {
+          "name": "Sora Tanaka",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A3001",
+          "s2_author_id": "s2_3001",
+          "affiliation": "Kyoto University",
+          "h_index": 9,
+          "cited_by_count": 210
+        }
+      ],
+      "s2_is_influential": false,
+      "s2_intents": ["methodology"],
+      "s2_contexts": [
+        "We evaluate all candidate LLMs using the SumCoT expert-annotated CNN/DM test split released by Wang et al. (2023)."
+      ],
+      "sampling_reason": "检验仅复用评测集与采用原方法的边界纠偏场景。"
+    },
+    {
+      "citing_work_id": "W1-C04",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "Low-Latency Single-Pass Summarization for Streaming News Feeds",
+      "year": 2025,
+      "venue": "NAACL 2025",
+      "doi": "10.18653/v1/2025.naacl-long.9004",
+      "arxiv_id": "2501.04414",
+      "open_access_pdf_url": "https://aclanthology.org/2025.naacl-long.9004.pdf",
+      "merged_versions": [
+        {
+          "source": "acl_anthology",
+          "url": "https://aclanthology.org/2025.naacl-long.9004/",
+          "venue": "NAACL 2025",
+          "year": 2025,
+          "doi": "10.18653/v1/2025.naacl-long.9004",
+          "arxiv_id": "2501.04414"
+        }
+      ],
+      "authors": [
+        {
+          "name": "Elena Rossi",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A4001",
+          "s2_author_id": "s2_4001",
+          "affiliation": "ETH Zurich",
+          "h_index": 18,
+          "cited_by_count": 910
+        }
+      ],
+      "s2_is_influential": false,
+      "s2_intents": ["result"],
+      "s2_contexts": [
+        "Compared with SumCoT (Wang et al., 2023), our single-pass decoder cuts end-to-end latency by 3.8x."
+      ],
+      "sampling_reason": "检验作为基线对比并指出开销局限时的负向过滤逻辑。"
+    },
+    {
+      "citing_work_id": "W1-C05",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "A Broad Overview of Prompt Engineering Paradigms in Text Generation",
+      "year": 2024,
+      "venue": "ACL Findings 2024",
+      "doi": "10.18653/v1/2024.findings-acl.9005",
+      "arxiv_id": "2405.05515",
+      "open_access_pdf_url": "https://aclanthology.org/2024.findings-acl.9005.pdf",
+      "merged_versions": [
+        {
+          "source": "acl_anthology",
+          "url": "https://aclanthology.org/2024.findings-acl.9005/",
+          "venue": "ACL Findings 2024",
+          "year": 2024,
+          "doi": "10.18653/v1/2024.findings-acl.9005",
+          "arxiv_id": "2405.05515"
+        }
+      ],
+      "authors": [
+        {
+          "name": "Wei Liu",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A5001",
+          "s2_author_id": "s2_5001",
+          "affiliation": "National University of Singapore",
+          "h_index": 11,
+          "cited_by_count": 320
+        }
+      ],
+      "s2_is_influential": false,
+      "s2_intents": ["background"],
+      "s2_contexts": [
+        "Recent studies also explore chain-of-thought prompting for summarization (Wang et al., 2023)."
+      ],
+      "sampling_reason": "检验相关工作泛泛背景提及的过滤规则。"
+    },
+    {
+      "citing_work_id": "W1-C06",
+      "target_work_id": "W1",
+      "target_work_year": 2023,
+      "canonical_title": "Enterprise Document Condensation in Financial Compliance Workflows",
+      "year": 2025,
+      "venue": "Information Processing & Management 2025",
+      "doi": "10.1016/j.ipm.2025.9999006",
+      "arxiv_id": "",
+      "open_access_pdf_url": "",
+      "merged_versions": [
+        {
+          "source": "doi",
+          "url": "https://doi.org/10.1016/j.ipm.2025.9999006",
+          "venue": "Information Processing & Management 2025",
+          "year": 2025,
+          "doi": "10.1016/j.ipm.2025.9999006",
+          "arxiv_id": ""
+        }
+      ],
+      "authors": [
+        {
+          "name": "Mark Evans",
+          "author_position": 1,
+          "role_hint": "first",
+          "openalex_author_id": "https://openalex.org/A6001",
+          "s2_author_id": "s2_6001",
+          "affiliation": "Imperial College London",
+          "h_index": 14,
+          "cited_by_count": 510
+        }
+      ],
+      "s2_is_influential": false,
+      "s2_intents": [],
+      "s2_contexts": [],
+      "sampling_reason": "检验四级公开通道均无正文时的合规止损与未知归档分支。"
+    }
+  ]
+}

@@ -1,0 +1,184 @@
+"""Unified CLI entrypoint for CiteProbe."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from citeprobe.contracts import (
+    CandidatePoolResult,
+    DecisionTraceEvent,
+    ParsedCorpusResult,
+    WorkSelectionResult,
+    load_scholar_config,
+    read_json_model,
+    read_jsonl_models,
+)
+from citeprobe.infra.cache import SQLiteCache
+from citeprobe.infra.corpus_store import CorpusStore
+from citeprobe.infra.llm import LLMClient, load_dotenv_if_exists
+from citeprobe.part_a.pipeline import run_part_a
+from citeprobe.part_b.pipeline import run_part_b
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def cmd_check_env(_args: argparse.Namespace) -> int:
+    print("=== CiteProbe Environment Check ===")
+    deps = ["pydantic", "yaml", "httpx", "bs4", "fitz", "jinja2"]
+    all_ok = True
+    for mod in deps:
+        try:
+            __import__(mod)
+            print(f"[OK] Python package: {mod}")
+        except ImportError:
+            print(f"[MISSING] Python package: {mod}")
+            all_ok = False
+
+    load_dotenv_if_exists()
+    cache = SQLiteCache()
+    cache.set("env_check", "ping", {"ok": True})
+    assert cache.get("env_check", "ping") == {"ok": True}
+    print(f"[OK] SQLite cache writable: {cache.db_path}")
+
+    llm = LLMClient(cache=cache)
+    print(f"[INFO] LLM_BASE_URL     = {llm.base_url}")
+    print(f"[INFO] LLM_FAST_MODEL   = {llm.fast_model}")
+    print(f"[INFO] LLM_REASON_MODEL = {llm.reason_model}")
+    if not llm.api_key or llm.api_key == "your_zhiyuan_api_key_here":
+        print("[WARN] LLM_API_KEY 未配置，请先复制 .env.example 为 .env 并填入致远一号密钥。")
+        return 1
+
+    try:
+        models = llm.ping_models()
+        print(f"[OK] Connected to LLM endpoint. Available models ({len(models)}):")
+        for mid in models[:20]:
+            print(f"     - {mid}")
+        if llm.fast_model not in models:
+            print(f"[WARN] LLM_FAST_MODEL={llm.fast_model!r} 不在上述列表中，请在 .env 中核对模型 ID。")
+        if llm.reason_model not in models:
+            print(f"[WARN] LLM_REASON_MODEL={llm.reason_model!r} 不在上述列表中，请在 .env 中核对模型 ID。")
+    except Exception as exc:
+        print(f"[FAIL] 无法连接大模型接口（致远一号需连接校园网或 SJTU VPN）：{exc}")
+        return 1
+
+    return 0 if all_ok else 1
+
+
+def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
+    root = _repo_root()
+    print("=== CiteProbe Contract & Fixture Verification ===")
+    for cfg_name in ("wang_rui_mvp.yaml", "wang_rui_full.yaml"):
+        cfg = load_scholar_config(root / "configs" / cfg_name)
+        print(
+            f"[OK] Config {cfg_name}: {cfg.scholar_name_zh} ({cfg.mode}), "
+            f"works={cfg.max_representative_works}, citing_per_work={cfg.max_citing_per_work}"
+        )
+
+    fellows_path = root / "data" / "fellows_snapshot_seed.json"
+    fellows_data = json.loads(fellows_path.read_text(encoding="utf-8"))
+    scholars = fellows_data.get("scholars", [])
+    assert len(scholars) >= 20, f"Expected >= 20 seed fellows, got {len(scholars)}"
+    print(f"[OK] Fellows snapshot seed: {len(scholars)} entries")
+
+    mock_dir = root / "tests" / "fixtures" / "mvp_mock"
+    works = read_json_model(mock_dir / "representative_works.json", WorkSelectionResult)
+    pool = read_json_model(mock_dir / "citing_candidates.json", CandidatePoolResult)
+    corpus = read_json_model(mock_dir / "parsed_citations.json", ParsedCorpusResult)
+    traces = read_jsonl_models(mock_dir / "part_a_traces.jsonl", DecisionTraceEvent)
+    store = CorpusStore(corpus)
+    expanded = store.expand_context("W1-C02", para_idx=1, window=2)
+    assert len(expanded) >= 3, "Expected expanded context paragraphs for W1-C02"
+    print(
+        f"[OK] Golden mvp_mock verified: works={len(works.representative_works)}, "
+        f"candidates={len(pool.candidates)}, parsed_docs={len(corpus.documents)}, "
+        f"part_a_traces={len(traces)}, expand_context_sample={len(expanded)} paras"
+    )
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    load_dotenv_if_exists()
+    config = load_scholar_config(args.config)
+    run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(args.out_root) / f"{run_id}_raw"
+    cache = SQLiteCache(db_path=args.cache_db, replay_only=args.replay_from_cache)
+    llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+    fellows_path = Path(args.fellows_snapshot)
+
+    if args.part in ("all", "a"):
+        part_a_dir = run_dir / "part_a"
+        part_a_paths = run_part_a(config=config, out_dir=part_a_dir, cache=cache, llm=llm)
+        print(f"[OK] Part A completed -> {part_a_dir}")
+        for name, p in part_a_paths.items():
+            print(f"     - {name}: {p}")
+    else:
+        if not args.from_dir:
+            print("[ERROR] --part b requires --from-dir pointing to Part A outputs or tests/fixtures/mvp_mock.")
+            return 2
+        part_a_dir = Path(args.from_dir)
+
+    if args.part in ("all", "b"):
+        part_b_paths = run_part_b(
+            config=config,
+            part_a_dir=part_a_dir,
+            out_dir=run_dir,
+            fellows_snapshot_path=fellows_path,
+            cache=cache,
+            llm=llm,
+        )
+        print(f"[OK] Part B completed -> {run_dir}")
+        for name, p in part_b_paths.items():
+            print(f"     - {name}: {p}")
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    root = _repo_root()
+    parser = argparse.ArgumentParser(
+        prog="citeprobe",
+        description="CiteProbe: Evidence-driven scholar citation impact verification agent.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_env = sub.add_parser("check-env", help="Verify Python deps, SQLite cache, and Zhiyuan-1 LLM connectivity.")
+    p_env.set_defaults(func=cmd_check_env)
+
+    p_fix = sub.add_parser("verify-fixtures", help="Validate YAML configs, fellows seed, and golden mvp_mock.")
+    p_fix.set_defaults(func=cmd_verify_fixtures)
+
+    p_run = sub.add_parser("run", help="Run Part A, Part B, or the full end-to-end CiteProbe pipeline.")
+    p_run.add_argument("--config", required=True, help="Path to scholar YAML config (e.g., configs/wang_rui_mvp.yaml).")
+    p_run.add_argument("--part", choices=["all", "a", "b"], default="all", help="Which pipeline stage to execute.")
+    p_run.add_argument("--from-dir", default="", help="Input directory for --part b (e.g., tests/fixtures/mvp_mock).")
+    p_run.add_argument("--run-id", default="", help="Optional run identifier for runs/<run_id>_raw.")
+    p_run.add_argument("--out-root", default=str(root / "runs"), help="Root directory for frozen raw run outputs.")
+    p_run.add_argument("--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path.")
+    p_run.add_argument(
+        "--fellows-snapshot",
+        default=str(root / "data" / "fellows_snapshot_seed.json"),
+        help="Path to static high-prestige scholar snapshot JSON.",
+    )
+    p_run.add_argument(
+        "--replay-from-cache",
+        action="store_true",
+        help="Offline replay mode: serve all HTTP/LLM calls strictly from local SQLite cache.",
+    )
+    p_run.set_defaults(func=cmd_run)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

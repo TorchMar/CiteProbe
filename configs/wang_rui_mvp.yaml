@@ -1,0 +1,38 @@
+mode: mvp
+scholar_name_zh: "王瑞"
+scholar_name_en: "Rui Wang"
+affiliation_history:
+  - "Shanghai Jiao Tong University"
+  - "National Institute of Information and Communications Technology"
+  - "NICT"
+  - "CNRS"
+disambiguation_ids:
+  dblp_pid: "162/0530-15"
+  google_scholar_id: "nQv9D1YAAAAJ"
+  homepage_url: "https://wangruinlp.github.io/"
+core_coauthors:
+  - "Masao Utiyama"
+  - "Eiichiro Sumita"
+  - "Hai Zhao"
+  - "Zhuosheng Zhang"
+  - "Kehai Chen"
+year_range:
+  - 2016
+  - 2026
+max_representative_works: 1
+max_citing_per_work: 8
+api_budget:
+  max_llm_calls: 60
+  max_http_requests: 150
+focus_questions:
+  - "后续研究是否直接采用 SumCoT 推理方法或其核心元素抽取机制，抑或仅复用配套专家对齐评测数据集"
+  - "是否存在高声望学者所在团队给出的明确正面技术评价或跨场景方法扩展"
+watchlist_scholars: []
+pinned_works:
+  - work_id: "W1"
+    title: "Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method"
+    year: 2023
+    venue: "ACL 2023"
+    doi: "10.18653/v1/2023.acl-long.482"
+    arxiv_id: "2305.13412"
+    selection_rationale: "第一阶段 MVP 单篇定标代表作：兼具 SumCoT 核心推理方法与专家对齐评测集两类产出，ACL 与 arXiv 公开全文获取率极高，天然适合检验方法采用与仅资源复用的边界。"

@@ -1,0 +1,165 @@
+"""OpenAI-compatible LLM client pre-configured for SJTU Zhiyuan-1 using httpx."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+
+from citeprobe.infra.cache import SQLiteCache
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when the configured LLM call budget is exhausted."""
+
+
+def load_dotenv_if_exists(dotenv_path: str | Path = ".env") -> dict[str, str]:
+    """Load key=value pairs from a local .env file without overriding existing env vars."""
+    path = Path(dotenv_path)
+    loaded: dict[str, str] = {}
+    if not path.exists():
+        return loaded
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+            loaded[key] = value
+    return loaded
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Strip reasoning <think> blocks / Markdown fences and parse a JSON object."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
+    fence_match = _CODE_FENCE_RE.search(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(f"Could not locate JSON object in LLM response: {cleaned[:240]!r}")
+        parsed = json.loads(cleaned[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object (dict), got {type(parsed).__name__}")
+    return parsed
+
+
+class LLMClient:
+    """Lightweight OpenAI-compatible client with fast/reason routing, cache, and budget guard."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        fast_model: str | None = None,
+        reason_model: str | None = None,
+        cache: SQLiteCache | None = None,
+        max_calls: int = 60,
+        timeout_sec: float = 90.0,
+    ) -> None:
+        load_dotenv_if_exists()
+        self.base_url = (base_url or os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1")).rstrip("/")
+        self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
+        self.fast_model = fast_model or os.getenv("LLM_FAST_MODEL", "deepseek-v3")
+        self.reason_model = reason_model or os.getenv("LLM_REASON_MODEL", "deepseek-r1")
+        self.cache = cache
+        self.max_calls = max_calls
+        self.timeout_sec = timeout_sec
+        self.calls_used = 0
+
+    def _headers(self) -> dict[str, str]:
+        if not self.api_key or self.api_key == "your_zhiyuan_api_key_here":
+            raise RuntimeError("LLM_API_KEY is not configured. Please copy .env.example to .env and fill your key.")
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def resolve_model(self, tier: Literal["fast", "reason"] = "fast") -> str:
+        return self.fast_model if tier == "fast" else self.reason_model
+
+    def ping_models(self) -> list[str]:
+        """List available model IDs from the OpenAI-compatible /models endpoint."""
+        url = f"{self.base_url}/models"
+        with httpx.Client(timeout=self.timeout_sec) as client:
+            resp = client.get(url, headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        models = data.get("data", [])
+        return sorted(str(item.get("id", "")) for item in models if item.get("id"))
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        tier: Literal["fast", "reason"] = "fast",
+        temperature: float = 0.1,
+        max_tokens: int = 2048,
+        use_cache: bool = True,
+    ) -> str:
+        model = self.resolve_model(tier)
+        cache_key = SQLiteCache.make_key(
+            {
+                "base_url": self.base_url,
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+        if use_cache and self.cache is not None:
+            cached = self.cache.get("llm_chat", cache_key)
+            if cached is not None:
+                return str(cached["content"])
+
+        if self.calls_used >= self.max_calls:
+            raise BudgetExceededError(f"LLM call budget exhausted ({self.calls_used}/{self.max_calls}).")
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        url = f"{self.base_url}/chat/completions"
+        with httpx.Client(timeout=self.timeout_sec) as client:
+            resp = client.post(url, headers=self._headers(), json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        self.calls_used += 1
+        content = data["choices"][0]["message"]["content"]
+        if use_cache and self.cache is not None:
+            self.cache.set("llm_chat", cache_key, {"content": content, "model": model})
+        return str(content)
+
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        tier: Literal["fast", "reason"] = "fast",
+        temperature: float = 0.1,
+        max_tokens: int = 2048,
+        use_cache: bool = True,
+    ) -> dict[str, Any]:
+        raw_text = self.chat(
+            messages=messages,
+            tier=tier,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            use_cache=use_cache,
+        )
+        return extract_json_object(raw_text)
