@@ -1,18 +1,432 @@
-"""Part A — Module 2: Forward Citation Collection, Multi-Version Deduplication & Sampling.
-
-Assigned to GPT. Follow docs/LAB_PART_A_GPT.md Task 2 for implementation details.
-"""
+"""Collect forward citations, merge known versions, and sample by evidence signals."""
 
 from __future__ import annotations
 
-from citeprobe.contracts import CandidatePoolResult, ScholarConfig, WorkSelectionResult
-from citeprobe.infra.cache import SQLiteCache
+import logging
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from urllib.parse import quote
+
+from citeprobe.contracts import (
+    AuthorRole,
+    CandidatePoolResult,
+    CitingAuthorRaw,
+    CitingCandidate,
+    RepresentativeWork,
+    ScholarConfig,
+    VersionRef,
+    WorkFunnelInit,
+    WorkSelectionResult,
+)
+from citeprobe.infra import SQLiteCache
+from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
+from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa, surname, token_overlap
+
+_LOG = logging.getLogger(__name__)
+_S2_CITATION_FIELDS = (
+    "contexts,intents,isInfluential,paperId,title,year,publicationDate,venue,"
+    "externalIds,openAccessPdf,authors,citationCount"
+)
+_RESOURCES = re.compile(r"\b(?:data\s*sets?|benchmarks?|test sets?|annotations?|xsum|cnn/daily\s*mail)\b", re.I)
+
+
+def normalize_work_key(title: str, first_author_last_name: str, year: int) -> tuple[str, str, int]:
+    """Keep the normalized title, surname and year independently comparable."""
+    return normalized_text(title), normalized_text(first_author_last_name), year
+
+
+@dataclass
+class _Citation:
+    title: str
+    year: int
+    venue: str
+    doi: str = ""
+    arxiv: str = ""
+    pdf: str = ""
+    date: str = ""
+    versions: list[VersionRef] = field(default_factory=list)
+    authors: list[CitingAuthorRaw] = field(default_factory=list)
+    influential: bool = False
+    intents: list[str] = field(default_factory=list)
+    contexts: list[str] = field(default_factory=list)
+    cited_by: int = 0
+    published: bool = False
+
+
+def _position_authors(rows: list[tuple[str, str, str]]) -> list[CitingAuthorRaw]:
+    authors = []
+    for index, (name, id_oa, id_s2) in enumerate(rows, 1):
+        if not name:
+            continue
+        if len(rows) == 1:
+            role = AuthorRole.sole
+        elif index == 1:
+            role = AuthorRole.first
+        elif index == len(rows):
+            role = AuthorRole.last
+        else:
+            role = AuthorRole.coauthor
+        authors.append(CitingAuthorRaw(name=name, author_position=index, role_hint=role,
+                                      openalex_author_id=id_oa, s2_author_id=id_s2))
+    return authors
+
+
+def _s2_record(row: dict) -> _Citation | None:
+    paper = row.get("citingPaper") or {}
+    year = paper.get("year")
+    if not isinstance(year, int) or not 1950 <= year <= 2035 or not (paper.get("title") or "").strip():
+        return None
+    ids = paper.get("externalIds") or {}
+    doi = doi_id(ids.get("DOI"))
+    id_arxiv = arxiv_id(ids.get("ArXiv")) or arxiv_id(doi)
+    doi = "" if arxiv_id(doi) else doi
+    pdf = (paper.get("openAccessPdf") or {}).get("url") or ""
+    venue = paper.get("venue") or ""
+    published = bool((doi or venue) and not re.search(r"\barxiv\b|\bcorr\b", venue, re.I))
+    refs = []
+    if paper.get("paperId"):
+        refs.append(VersionRef(source="s2", url=f"https://www.semanticscholar.org/paper/{paper['paperId']}",
+                               doi=doi, arxiv_id=id_arxiv, venue=venue, year=year))
+    if pdf:
+        refs.append(VersionRef(source="s2_pdf", url=pdf, year=year))
+    return _Citation(
+        paper["title"].strip(), year, venue, doi, id_arxiv, pdf, paper.get("publicationDate") or "",
+        refs, _position_authors([(a.get("name") or "", "", a.get("authorId") or "")
+                                 for a in (paper.get("authors") or [])]),
+        row.get("isInfluential") is True, row.get("intents") or [], row.get("contexts") or [],
+        paper.get("citationCount") or 0, published,
+    )
+
+
+def _oa_record(paper: dict) -> _Citation | None:
+    title = (paper.get("title") or paper.get("display_name") or "").strip()
+    year = paper.get("publication_year")
+    if not isinstance(year, int) or not 1950 <= year <= 2035 or not title:
+        return None
+    doi = doi_id(paper.get("doi") or (paper.get("ids") or {}).get("doi"))
+    id_arxiv = arxiv_id(doi)
+    doi = "" if id_arxiv else doi
+    primary = paper.get("primary_location") or {}
+    venue = (primary.get("source") or {}).get("display_name") or ""
+    published = paper.get("type") not in {"preprint", "posted-content"} and bool(
+        doi or primary.get("version") == "publishedVersion"
+    )
+    oa_url = paper.get("id") or ""
+    refs = [VersionRef(source="openalex", url=oa_url, year=year, doi=doi, venue=venue)] if oa_url else []
+    authors = _position_authors([
+        ((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "",
+         short_oa((a.get("author") or {}).get("id"), "A"), "")
+        for a in (paper.get("authorships") or [])
+    ])
+    for a in authors:
+        institutions = paper["authorships"][a.author_position - 1].get("institutions") or []
+        a.affiliation = ", ".join(i["display_name"] for i in institutions if i.get("display_name"))
+
+    pdf = ""
+    locations = [paper.get("best_oa_location") or {}, primary, *(paper.get("locations") or [])]
+    for loc in locations:
+        landing, copy_pdf = loc.get("landing_page_url") or "", loc.get("pdf_url") or ""
+        copy_arxiv = arxiv_id(landing) or arxiv_id(copy_pdf)
+        id_arxiv = id_arxiv or copy_arxiv
+        preprint = bool(copy_arxiv or loc.get("version") in {"submittedVersion", "acceptedVersion"}
+                        or (loc.get("source") or {}).get("type") == "repository")
+        role = "openalex_preprint" if preprint else "openalex_location"
+        if landing:
+            refs.append(VersionRef(source=role if loc.get("is_oa") else "openalex_location",
+                                   url=landing, year=year,
+                                   venue=(loc.get("source") or {}).get("display_name") or "",
+                                   arxiv_id=copy_arxiv))
+        if loc.get("is_oa") and copy_pdf:
+            refs.append(VersionRef(source=f"{role}_pdf", url=copy_pdf, year=year, arxiv_id=copy_arxiv))
+            if not preprint and not pdf:
+                pdf = copy_pdf
+
+    return _Citation(title, year, venue, doi, id_arxiv, pdf, paper.get("publication_date") or "",
+                     refs, authors, cited_by=paper.get("cited_by_count") or 0, published=published)
+
+
+def _s2_rows(http: PublicHTTP, paper_id: str):
+    offset = 0
+    while True:
+        page = http.json("s2", f"{S2}/paper/{quote(paper_id, safe=':/')}/citations", {
+            "fields": _S2_CITATION_FIELDS, "limit": 100, "offset": offset,
+        })
+        rows = page.get("data") or []
+        yield rows
+        following = page.get("next")
+        if not rows or not isinstance(following, int) or following <= offset:
+            return
+        offset = following
+
+
+def _oa_rows(http: PublicHTTP, work_id: str):
+    cursor, seen = "*", set()
+    number, basic_paging = 1, False
+    params = {
+        "filter": f"cites:{work_id}", "per-page": 100,
+        "select": "id,doi,title,publication_year,publication_date,type,cited_by_count,"
+                  "primary_location,best_oa_location,locations,authorships",
+    }
+    while True:
+        try:
+            page = http.json("openalex", f"{OA}/works", {
+                **params, **({"page": number} if basic_paging else {"cursor": cursor}),
+            })
+        except FetchError as exc:
+            # Anonymous OpenAlex requests can allow the first cursor page but
+            # require a key for subsequent cursors. Basic pagination is public.
+            if basic_paging or "HTTP 401" not in str(exc):
+                raise
+            basic_paging = True
+            continue
+
+        rows = page.get("results") or []
+        yield rows
+        if not rows:
+            return
+        meta = page.get("meta") or {}
+        if basic_paging:
+            if len(rows) < 100 or number * 100 >= (meta.get("count") or float("inf")):
+                return
+        else:
+            seen.add(cursor)
+            cursor = meta.get("next_cursor")
+            if not cursor or cursor in seen:
+                return
+        number += 1
+
+
+def _arxiv_month(arxiv: str) -> str:
+    digits = arxiv.rsplit("/", 1)[-1][:4]
+    if len(digits) != 4 or not digits.isdecimal() or not 1 <= int(digits[2:]) <= 12:
+        return ""
+    century = 1900 if int(digits[:2]) >= 91 else 2000
+    return f"{century + int(digits[:2]):04d}-{digits[2:]}"
+
+
+def _forward(row: _Citation, work: RepresentativeWork) -> bool:
+    if (row.doi and row.doi == doi_id(work.doi)) or (row.arxiv and row.arxiv == arxiv_id(work.arxiv_id)):
+        return False
+    if normalized_text(row.title) == normalized_text(work.title):
+        return False
+    month = _arxiv_month(arxiv_id(work.arxiv_id))
+    earliest = min(work.year, int(month[:4])) if month else work.year
+    if row.year < max(work.year - 1, earliest):
+        return False
+    return not (month and int(month[:4]) <= work.year and row.date and row.date[:7] < month)
+
+
+def _groups(rows: list[_Citation]) -> list[list[_Citation]]:
+    parents = list(range(len(rows)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def join(left: int, right: int) -> None:
+        a, b = root(left), root(right)
+        if a != b:
+            parents[max(a, b)] = min(a, b)
+
+    identifiers: dict[tuple[str, str], int] = {}
+    titles: dict[str, dict[str, int]] = defaultdict(dict)
+    authors: dict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        author = next((a for a in row.authors if a.author_position == 1), None)
+        title, name, year = normalize_work_key(row.title, surname(author.name) if author else "", row.year)
+        for marker, value in (("doi", row.doi), ("arxiv", row.arxiv)):
+            if value:
+                join(index, identifiers.setdefault((marker, value), index))
+        join(index, titles[title].setdefault(name, index))
+        if name:
+            for other_year in range(year - 1, year + 2):
+                for earlier, alternate_title in authors[(name, other_year)]:
+                    if (abs(len(title) - len(alternate_title)) <= max(len(title), len(alternate_title)) * 0.14
+                            and token_overlap(title, alternate_title) >= 0.80
+                            and SequenceMatcher(None, title, alternate_title, autojunk=False).ratio() >= 0.93):
+                        join(index, earlier)
+            authors[(name, year)].append((index, title))
+
+    for by_author in titles.values():
+        if "" in by_author and len(by_author) == 2:
+            other = next(key for name, key in by_author.items() if name)
+            join(by_author[""], other)
+
+    grouped: dict[int, list[_Citation]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        grouped[root(index)].append(row)
+    return list(grouped.values())
+
+
+def _merge(group: list[_Citation]) -> _Citation:
+    ranked = sorted(group, key=lambda row: (not row.published, -row.year, not row.doi,
+                                            not row.venue, normalized_text(row.title), row.doi))
+    main = ranked[0]
+    authors = [a.model_copy() for a in next((row.authors for row in ranked if row.authors), [])]
+    index = {normalized_text(a.name): a for a in authors}
+    versions = []
+    for row in ranked:
+        versions.extend(row.versions)
+        if row.doi:
+            versions.append(VersionRef(source="doi", url=f"https://doi.org/{row.doi}",
+                                       doi=row.doi, year=row.year, venue=row.venue))
+        if row.arxiv:
+            versions.append(VersionRef(source="arxiv", url=f"https://arxiv.org/abs/{row.arxiv}",
+                                       arxiv_id=row.arxiv, year=_arxiv_year(row.arxiv)))
+        for author in row.authors:
+            match = index.get(normalized_text(author.name))
+            if match:
+                match.openalex_author_id = match.openalex_author_id or author.openalex_author_id
+                match.s2_author_id = match.s2_author_id or author.s2_author_id
+                match.affiliation = match.affiliation or author.affiliation
+
+    unique = {version.url: version for version in reversed(versions) if version.url}
+    return _Citation(
+        main.title, main.year, main.venue, next((r.doi for r in ranked if r.doi), ""),
+        next((r.arxiv for r in ranked if r.arxiv), ""), next((r.pdf for r in ranked if r.pdf), ""),
+        main.date, list(unique.values()) or [VersionRef(source="citation_index", year=main.year)],
+        authors, any(row.influential for row in group),
+        sorted({intent for row in group for intent in row.intents if isinstance(intent, str) and intent}),
+        list(dict.fromkeys(ctx for row in group for ctx in row.contexts if isinstance(ctx, str) and ctx)),
+        max(row.cited_by for row in group), main.published,
+    )
+
+
+def _arxiv_year(identifier: str) -> int | None:
+    month = _arxiv_month(identifier)
+    return int(month[:4]) if month else None
+
+
+def _method(row: _Citation) -> bool:
+    return row.influential or bool({"methodology", "result", "results"} & {i.casefold() for i in row.intents})
+
+
+def _known_open(row: _Citation) -> bool:
+    return bool(row.pdf or row.arxiv or row.doi.startswith("10.18653/") or any(
+        v.source == "openalex_preprint_pdf" for v in row.versions
+    ))
+
+
+def _priority(row: _Citation):
+    return (not _method(row), not _known_open(row), -row.cited_by, -row.year,
+            normalized_text(row.title), row.doi, row.arxiv)
+
+
+def _enrich(http: PublicHTTP, rows: list[_Citation]) -> None:
+    authors = [a for row in rows for a in row.authors if a.role_hint in
+               {AuthorRole.first, AuthorRole.last, AuthorRole.sole}]
+    ids = sorted({a.openalex_author_id for a in authors if a.openalex_author_id})
+    metrics = {}
+    for start in range(0, len(ids), 50):
+        try:
+            data = http.json("openalex", f"{OA}/authors", {
+                "filter": "openalex_id:" + "|".join(ids[start:start + 50]), "per-page": 50,
+                "select": "id,summary_stats,cited_by_count,last_known_institutions",
+            })
+        except FetchError as exc:
+            _LOG.warning("Author metrics unavailable: %s", exc)
+            break
+        metrics.update({short_oa(a.get("id"), "A"): a for a in data.get("results") or []})
+    for author in authors:
+        data = metrics.get(author.openalex_author_id)
+        if data:
+            author.h_index = (data.get("summary_stats") or {}).get("h_index")
+            author.cited_by_count = data.get("cited_by_count")
+            if not author.affiliation:
+                author.affiliation = ", ".join(
+                    i["display_name"] for i in data.get("last_known_institutions") or [] if i.get("display_name")
+                )
+
+
+def _prestige(row: _Citation) -> tuple[int, int]:
+    return (max((a.h_index or 0 for a in row.authors), default=0),
+            max((a.cited_by_count or 0 for a in row.authors), default=0))
+
+
+def _sample(rows: list[_Citation], budget: int) -> list[tuple[_Citation, str]]:
+    result, taken = [], set()
+
+    def take(options, limit: int, reason: str) -> None:
+        for index in options:
+            if limit <= 0 or len(result) >= budget:
+                break
+            if index not in taken:
+                taken.add(index)
+                result.append((rows[index], reason))
+                limit -= 1
+
+    quotas = (max(1, round(budget * 3 / 8)), round(budget * 3 / 8))
+    prestigious = [i for i, row in enumerate(rows) if _prestige(row)[0] >= 35 or _prestige(row)[1] >= 5000]
+    prestigious.sort(key=lambda i: (not _known_open(rows[i]), *(-n for n in _prestige(rows[i])), i))
+    take(prestigious, quotas[0], "第一层：已核验指标的一作或末作达到 h-index 35 或总被引 5000")
+    take((i for i, row in enumerate(rows) if _method(row)), quotas[1],
+         "第二层：Semantic Scholar 标记影响力或提供方法、结果施引线索")
+    diversity = max(0, budget - sum(quotas))
+    contrast = [
+        ([i for i, row in enumerate(rows) if any(_RESOURCES.search(c) for c in row.contexts)],
+         "第三层：含数据集或评测线索"),
+        ([i for i, row in enumerate(rows) if not _known_open(row)],
+         "第三层：未发现开放全文线索"),
+        ([i for i, row in enumerate(rows) if any(x.casefold() == "background" for x in row.intents)],
+         "第三层：背景提及对照"),
+    ]
+    for turn in range(diversity):
+        for options, reason in contrast[turn % len(contrast):] + contrast[:turn % len(contrast)]:
+            count = len(result)
+            take(options, 1, reason)
+            if len(result) > count:
+                break
+    take(range(len(rows)), budget, "补足抽样名额：按施引线索、开放来源与被引数排序")
+    return result
 
 
 def run_part_a_m2(
-    config: ScholarConfig,
-    selection: WorkSelectionResult,
-    cache: SQLiteCache,
+    config: ScholarConfig, selection: WorkSelectionResult, cache: SQLiteCache,
 ) -> CandidatePoolResult:
-    """Fetch forward citations, merge preprint/formal versions, enrich authors, and sample within budget."""
-    raise NotImplementedError("请按 docs/LAB_PART_A_GPT.md 完成 Task 2 (citation_collector.py) 的实现。")
+    http = http_for(cache, config.api_budget.max_http_requests)
+    funnels, candidates = [], []
+    for work in selection.representative_works:
+        oa_id = short_oa(work.openalex_id, "W")
+        sources = []
+        if work.s2_paper_id or work.doi or work.arxiv_id:
+            # S2 supports direct work identifiers as citation endpoints as well as graph IDs.
+            paper = work.s2_paper_id or (f"ARXIV:{work.arxiv_id}" if work.arxiv_id else f"DOI:{work.doi}")
+            sources.append((_s2_rows(http, paper), _s2_record))
+        if oa_id:
+            sources.append((_oa_rows(http, oa_id), _oa_record))
+        raw, reached, rows, errors = 0, False, [], []
+        for pages, parse in sources:
+            try:
+                for page in pages:
+                    reached = True
+                    raw += len(page)
+                    for entry in page:
+                        citation = parse(entry)
+                        if citation is not None and _forward(citation, work):
+                            rows.append(citation)
+            except FetchError as exc:
+                errors.append(str(exc))
+                _LOG.warning("%s citation retrieval was incomplete: %s", work.work_id, exc)
+        if not reached:
+            raise FetchError(f"{work.work_id}: no forward citation source responded"
+                             + (f" ({'; '.join(errors)})" if errors else " (missing work identifiers)"))
+
+        merged = [row for group in _groups(rows) if (row := _merge(group)).authors]
+        merged.sort(key=_priority)
+        _enrich(http, merged[:30])
+        sampled = _sample(merged, config.max_citing_per_work)
+        candidates.extend(CitingCandidate(
+            citing_work_id=f"{work.work_id}-C{number:02d}", target_work_id=work.work_id,
+            target_work_year=work.year, canonical_title=row.title, year=row.year, venue=row.venue,
+            doi=row.doi, arxiv_id=row.arxiv, open_access_pdf_url=row.pdf, merged_versions=row.versions,
+            authors=row.authors, s2_is_influential=row.influential, s2_intents=row.intents,
+            s2_contexts=row.contexts, sampling_reason=reason,
+        ) for number, (row, reason) in enumerate(sampled, 1))
+        funnels.append(WorkFunnelInit(target_work_id=work.work_id, raw_citation_records=raw,
+                                      deduplicated_total=len(merged), selected_for_fulltext=len(sampled),
+                                      skipped_by_budget=len(merged) - len(sampled)))
+    return CandidatePoolResult(funnels=funnels, candidates=candidates)

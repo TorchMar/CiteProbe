@@ -1,0 +1,312 @@
+"""Locate target references in structured HTML and text extracted from PDFs."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from urllib.parse import unquote, urlsplit
+
+from bs4 import BeautifulSoup, Tag
+
+from citeprobe.contracts import CitationAnchorSlice, DocParagraph, RepresentativeWork
+from citeprobe.part_a._identity import normalized_text, surname
+
+_STOP = set("a an and as at by for from in into of on or the to using with".split())
+_REFERENCE_HEADING = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature cited|参考文献)\s*$", re.I
+)
+_PDF_HEADING = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{2,85}$")
+_STANDARD_HEADING = re.compile(
+    r"^(?:abstract|introduction|related work|methodology|methods|experiments|results|"
+    r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
+)
+_APPENDIX = re.compile(r"^(?:Appendix\b.{0,85}|[A-Z](?:\.\d+)*\.?\s+[A-Z][^.!?]{2,75})$")
+_NUMERIC_MARKERS = re.compile(r"\[\s*\d+(?:\s*(?:[,;–—−-])\s*\d+)*\s*\]")
+_NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d+)\]\s*|(\d+)[.)]\s+(?=[A-Z]))")
+_DASH = re.compile(r"\s*[–—−-]\s*")
+_WORD_BREAK = re.compile(r"(?<=[A-Za-z])[-\u00ad]\s*\n\s*(?=[a-z])")
+
+
+def _clean(text: str) -> str:
+    return " ".join(text.replace("\u00ad", "").split())
+
+
+def _label_matches(marker: str, target: int) -> bool:
+    for part in re.split(r"[,;]", marker[1:-1]):
+        ends = [int(value) for value in _DASH.split(part.strip())]
+        if (ends[0] == target if len(ends) == 1 else len(ends) == 2 and ends[0] <= target <= ends[1]):
+            return True
+    return False
+
+
+def matches_numeric_citation(text: str, target: int) -> bool:
+    return any(_label_matches(match[0], target) for match in _NUMERIC_MARKERS.finditer(text))
+
+
+def _citation_years(work: RepresentativeWork) -> set[int]:
+    stem = work.arxiv_id.rsplit("/", 1)[-1][:2]
+    years = {work.year}
+    if (len(stem) == 2 and stem.isdecimal()):
+        year = int(stem) + (1900 if int(stem) >= 91 else 2000)
+        if 0 <= work.year - year <= 3:
+            years.add(year)
+    return years
+
+
+def _matches_reference(text: str, work: RepresentativeWork) -> bool:
+    lowered = text.casefold()
+    if work.doi and re.search(re.escape(work.doi.casefold()) + r"(?![\w/-])", lowered):
+        return True
+    if work.arxiv_id and re.search(r"(?<![\d.])" + re.escape(work.arxiv_id.casefold()) + r"(?![\d.])",
+                                  lowered):
+        return True
+    expected = normalized_text(work.title)
+    found = normalized_text(text)
+    years = "|".join(map(str, sorted(_citation_years(work))))
+    if not re.search(rf"\b(?:{years})[a-z]?\b", text, re.I):
+        return False
+    if f" {expected} " in f" {found} ":
+        return True
+    words = [word for word in expected.split() if word not in _STOP and len(word) >= 3]
+    if len(set(words)) < 3:
+        return False
+    # Require title words in order within a bibliography entry. This avoids
+    # matching an unrelated entry simply because it contains NLP vocabulary.
+    found_words = iter(found.split())
+    count = 0
+    for word in found_words:
+        if count < len(words) and word == words[count]:
+            count += 1
+    if count == len(words):
+        return True
+    first = re.split(r"\.\s+(?=[A-Z])", text, maxsplit=4)
+    return any(len(set(words) & set(normalized_text(part).split())) >= max(3, 0.85 * len(set(words)))
+               for part in first)
+
+
+def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str):
+    family = default_surname
+    labels = {str(year) for year in _citation_years(work)}
+    if bibliography:
+        entry = _NUMERIC_ENTRY.sub("", bibliography)
+        lead = re.split(r"\b(?:19|20)\d\d[a-z]?\b|,|;", entry, maxsplit=1)[0]
+        if re.match(r"^[^.\d]+(?:\s+[^\d]+){0,3}$", lead.strip()) and len(lead.split()) <= 5:
+            family = surname(lead) or family
+        elif initial := re.match(r"^(?:[A-Z]\.\s*)+([^\W\d_]+)", entry):
+            family = initial.group(1)
+        printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.I)
+        if printed:
+            labels = {printed[0]}
+    if not family:
+        return None
+    year = "|".join(sorted(map(re.escape, labels)))
+    return re.compile(rf"\b{re.escape(family)}(?:\s+et\s+al\.?)?\s*(?:,\s*|\(\s*|\s+)"
+                      rf"(?:{year})\b\)?", re.I)
+
+
+def _fallback_anchor(text: str, work: RepresentativeWork, author_year) -> str:
+    if author_year and (match := author_year.search(text)):
+        return match[0]
+    if any(anchor.casefold() == "sumcot" for anchor in work.core_method_anchors):
+        match = re.search(r"\bSumCoT\b", text, re.I)
+        if match:
+            return match[0]
+    title = re.search(re.escape(work.title), text, re.I)
+    return title[0] if title else ""
+
+
+def _append_slice(paragraph: DocParagraph, anchor: str, bibliography: str,
+                  slices: list[CitationAnchorSlice], document_id: str) -> None:
+    if anchor:
+        slices.append(CitationAnchorSlice(
+            slice_id=f"{document_id}-S{len(slices) + 1:02d}",
+            para_idx=paragraph.para_idx, section_title=paragraph.section_title,
+            anchor_text=anchor, bib_entry_matched=bibliography, initial_text=paragraph.text,
+        ))
+
+
+def _bib_keys(node: Tag) -> set[str]:
+    refs = []
+    for attribute in ("href", "target", "rid", "bibrefs", "ref", "data-bibref"):
+        value = node.get(attribute)
+        if isinstance(value, str):
+            if attribute == "href":
+                value = urlsplit(value).fragment
+            refs.extend(unquote(value).split())
+    return {key.lstrip("#") for key in refs}
+
+
+def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
+                     default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+    soup = BeautifulSoup(html, "html.parser")
+    article = soup.find("article") or soup.find("main") or soup.body or soup
+    headings = ("h1", "h2", "h3", "h4")
+    if not article.find(["section", *headings]):
+        return [], []
+
+    bibliography_zones = list(article.select(".ltx_bibliography, #references, #bibliography, [role=doc-bibliography]"))
+    for heading in article.find_all(headings):
+        if _REFERENCE_HEADING.fullmatch(_clean(heading.get_text(" "))):
+            parent = heading.find_parent("section")
+            if parent and not any(p is parent for p in bibliography_zones):
+                bibliography_zones.append(parent)
+    entries = list(article.select(".ltx_bibitem, bibref[id], [role=doc-biblioentry]"))
+    for zone in bibliography_zones:
+        entries.extend(zone.select("li"))
+    matched = {}
+    for entry in entries:
+        entry_text = _clean(entry.get_text(" "))
+        ids = [entry.get("id"), *(child.get("id") for child in entry.select("[id]"))]
+        if _matches_reference(entry_text, work):
+            matched.update({key: entry_text for key in ids if key})
+    fallback_bib = next(iter(matched.values()), "")
+    author_year = _author_year_pattern(work, fallback_bib, default_surname)
+
+    paragraphs, slices = [], []
+    section = ""
+    for node in article.find_all([*headings, "p"]):
+        if any(parent is zone for parent in (node, *node.parents) for zone in bibliography_zones):
+            continue
+        if node.find_parent(["nav", "footer", "header", "aside", "figure"]):
+            continue
+        if node.find_parent(class_=("ltx_bibitem", "ltx_bibliography")):
+            continue
+        if node.name in headings:
+            section = _clean(node.get_text(" "))
+            continue
+        if _REFERENCE_HEADING.fullmatch(section):
+            continue
+        text = _clean(node.get_text())
+        if not text:
+            continue
+        paragraph = DocParagraph(para_idx=len(paragraphs), section_title=section, text=text)
+        paragraphs.append(paragraph)
+        links = node.select("a[href], cite, bibref, [data-bibref]")
+        anchors: dict[str, str] = {}
+        for link in links:
+            for key in sorted(_bib_keys(link) & matched.keys()):
+                anchor = _clean(link.get_text()) or key
+                anchors.setdefault(anchor, matched[key])
+        if anchors:
+            for anchor, entry in anchors.items():
+                _append_slice(paragraph, anchor, entry, slices, document_id)
+        elif not matched or not any(_bib_keys(link) for link in links):
+            # With an explicit DOM link, another bibliography item remains distinct
+            # even when the same author and year happen to appear in its label.
+            anchor = _fallback_anchor(text, work, author_year)
+            _append_slice(paragraph, anchor, fallback_bib, slices, document_id)
+    return paragraphs, slices
+
+
+def _column_order(blocks: list[tuple], width: float) -> list[tuple]:
+    halfway = width / 2
+    left = lambda block: block[2] <= halfway + 4
+    right = lambda block: block[0] >= halfway - 4
+    if sum(map(left, blocks)) < 2 or sum(map(right, blocks)) < 2:
+        return blocks
+    ordered, segment = [], []
+    for block in sorted(blocks, key=lambda b: (b[1], b[0])):
+        if left(block) or right(block):
+            segment.append(block)
+        else:
+            ordered.extend(sorted(segment, key=lambda b: (right(b), b[1], b[0])))
+            ordered.append(block)
+            segment.clear()
+    ordered.extend(sorted(segment, key=lambda b: (right(b), b[1], b[0])))
+    return ordered
+
+
+def _pdf_blocks(pdf: bytes) -> list[str]:
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+
+    pages = []
+    try:
+        with fitz.open(stream=pdf, filetype="pdf") as document:
+            for page in document:
+                blocks = [b for b in page.get_text("blocks", sort=True) if b[6] == 0]
+                pages.append((_column_order(blocks, page.rect.width), page.rect.height))
+    except (fitz.FileDataError, RuntimeError, ValueError):
+        return []
+    repeated = Counter()
+    for blocks, height in pages:
+        repeated.update({normalized_text(b[4]) for b in blocks if _in_margin(b, height)})
+    return [b[4].strip() for blocks, height in pages for b in blocks if b[4].strip()
+            and not (_in_margin(b, height) and
+                     (repeated[normalized_text(b[4])] > 1 or b[4].strip().isdigit()))]
+
+
+def _in_margin(block: tuple, height: float) -> bool:
+    return block[3] < 0.08 * height or block[1] > 0.94 * height
+
+
+def _pdf_structure(blocks: list[str]) -> tuple[list[DocParagraph], list[str]]:
+    paragraphs, references = [], []
+    section = ""
+    in_references = False
+    for raw in blocks:
+        lines = _WORD_BREAK.sub("", raw).splitlines()
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        if not lines:
+            continue
+        first = _clean(lines[0])
+        if _REFERENCE_HEADING.fullmatch(first):
+            in_references = True
+            lines = lines[1:]
+        elif in_references and _APPENDIX.fullmatch(first) and not _NUMERIC_ENTRY.match(first):
+            in_references = False
+            section, lines = first, lines[1:]
+        elif not in_references and (_STANDARD_HEADING.fullmatch(first)
+                                    or (_PDF_HEADING.fullmatch(first) and not first.endswith((".", "?", "!")))):
+            section, lines = first, lines[1:]
+        if in_references:
+            if lines:
+                references.append("\n".join(lines))
+            continue
+        text = _clean(" ".join(lines))
+        if text:
+            paragraphs.append(DocParagraph(para_idx=len(paragraphs), section_title=section, text=text))
+    return paragraphs, references
+
+
+def _numeric_references(blocks: list[str]) -> dict[int, str]:
+    entries: dict[int, list[str]] = {}
+    current = None
+    for block in blocks:
+        for line in block.splitlines():
+            if match := _NUMERIC_ENTRY.match(line):
+                current = int(match[1] or match[2])
+                entries[current] = [line]
+            elif current is not None:
+                entries[current].append(line)
+    return {number: _clean(" ".join(entry)) for number, entry in entries.items()}
+
+
+def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
+              default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+    paragraphs, references = _pdf_structure(_pdf_blocks(pdf))
+    if not paragraphs:
+        return [], []
+    numeric = {number: ref for number, ref in _numeric_references(references).items()
+               if _matches_reference(ref, work)}
+    bibliography = next(iter(numeric.values()), "") or next(
+        (_clean(ref) for ref in references if _matches_reference(ref, work)), ""
+    )
+    author_year = _author_year_pattern(work, bibliography, default_surname)
+    slices: list[CitationAnchorSlice] = []
+    for paragraph in paragraphs:
+        hits = {}
+        for marker in _NUMERIC_MARKERS.finditer(paragraph.text):
+            for number, ref in numeric.items():
+                if _label_matches(marker[0], number):
+                    hits.setdefault(marker[0], ref)
+        if hits:
+            for anchor, entry in hits.items():
+                _append_slice(paragraph, anchor, entry, slices, document_id)
+        else:
+            anchor = _fallback_anchor(paragraph.text, work, author_year)
+            _append_slice(paragraph, anchor, bibliography, slices, document_id)
+    return paragraphs, slices
