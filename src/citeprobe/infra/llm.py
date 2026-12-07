@@ -70,7 +70,7 @@ class LLMClient:
         reason_model: str | None = None,
         cache: SQLiteCache | None = None,
         max_calls: int = 60,
-        timeout_sec: float = 90.0,
+        timeout_sec: float | None = None,
     ) -> None:
         load_dotenv_if_exists()
         self.base_url = (base_url or os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1")).rstrip("/")
@@ -79,7 +79,12 @@ class LLMClient:
         self.reason_model = reason_model or os.getenv("LLM_REASON_MODEL", "deepseek-r1")
         self.cache = cache
         self.max_calls = max_calls
-        self.timeout_sec = timeout_sec
+        # deepseek-reasoner can spend a long time reasoning before emitting the final
+        # answer, so the default read timeout is generous and overridable via env.
+        self.timeout_sec = (
+            timeout_sec if timeout_sec is not None
+            else float(os.getenv("LLM_TIMEOUT_SEC", "180"))
+        )
         self.calls_used = 0
 
     def _headers(self) -> dict[str, str]:
@@ -124,10 +129,11 @@ class LLMClient:
         if use_cache and self.cache is not None:
             cached = self.cache.get("llm_chat", cache_key)
             if cached is not None:
-                return str(cached["content"])
-
-        if self.calls_used >= self.max_calls:
-            raise BudgetExceededError(f"LLM call budget exhausted ({self.calls_used}/{self.max_calls}).")
+                cached_content = cached.get("content") if isinstance(cached, dict) else cached
+                if cached_content is not None and str(cached_content).strip():
+                    return str(cached_content)
+                # Stale entry cached an empty/None body from an earlier failed call:
+                # fall through and re-fetch instead of replaying the failure.
 
         payload = {
             "model": model,
@@ -136,13 +142,32 @@ class LLMClient:
             "max_tokens": max_tokens,
         }
         url = f"{self.base_url}/chat/completions"
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.post(url, headers=self._headers(), json=payload)
-            resp.raise_for_status()
-            data = resp.json()
 
-        self.calls_used += 1
-        content = data["choices"][0]["message"]["content"]
+        content: str | None = None
+        for _attempt in range(3):
+            if self.calls_used >= self.max_calls:
+                raise BudgetExceededError(f"LLM call budget exhausted ({self.calls_used}/{self.max_calls}).")
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                resp = client.post(url, headers=self._headers(), json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            self.calls_used += 1
+            message = data["choices"][0]["message"]
+            content = message.get("content")
+            if content is None or not str(content).strip():
+                # Some reasoning deployments emit the final answer only in
+                # ``reasoning_content``; otherwise treat empty content as a
+                # transient failure and retry once more.
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                if reasoning and str(reasoning).strip():
+                    content = reasoning
+                    break
+                continue
+            break
+
+        if content is None or not str(content).strip():
+            raise RuntimeError("LLM returned empty content after retries.")
+
         if use_cache and self.cache is not None:
             self.cache.set("llm_chat", cache_key, {"content": content, "model": model})
         return str(content)
