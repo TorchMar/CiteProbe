@@ -15,6 +15,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
+from citeprobe.part_a._http import http_run
 from citeprobe.part_a.citation_collector import run_part_a_m2
 from citeprobe.part_a.fulltext_slicer import run_part_a_m3
 from citeprobe.part_a.scholar_profiler import run_part_a_m1
@@ -28,9 +29,10 @@ def run_part_a(
 ) -> dict[str, Path]:
     """Run M1 -> M2 -> M3 and save Part A artifacts into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    selection, t1_traces = run_part_a_m1(config=config, cache=cache, llm=llm)
-    pool = run_part_a_m2(config=config, selection=selection, cache=cache)
-    corpus, t3_traces = run_part_a_m3(config=config, selection=selection, pool=pool, cache=cache)
+    with http_run(cache, config.api_budget.max_http_requests):
+        selection, t1_traces = run_part_a_m1(config=config, cache=cache, llm=llm)
+        pool = run_part_a_m2(config=config, selection=selection, cache=cache)
+        corpus, t3_traces = run_part_a_m3(config=config, selection=selection, pool=pool, cache=cache)
 
     # Sanity check: ensure parsed corpus loads cleanly into CorpusStore
     _ = CorpusStore(corpus)

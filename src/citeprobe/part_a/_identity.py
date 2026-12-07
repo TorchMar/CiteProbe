@@ -1,0 +1,56 @@
+"""Normalization used for matching public bibliographic records."""
+
+import re
+import unicodedata
+from urllib.parse import unquote, urlsplit
+
+_DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
+_ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"
+
+
+def normalized_text(value: str) -> str:
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value).casefold())
+    return " ".join(words)
+
+
+def surname(name: str) -> str:
+    # DBLP disambiguation suffixes, e.g. "Rui Wang 0015", are not part of a name.
+    parts = normalized_text(name.split(",", 1)[0]).split()
+    return next((part for part in reversed(parts) if not part.isdecimal()), "")
+
+
+def doi_id(value: str | None) -> str:
+    if not value:
+        return ""
+    value = unquote(value).strip()
+    if value.startswith(("https://", "http://")):
+        value = urlsplit(value).path.lstrip("/")
+    match = _DOI.search(value)
+    return match.group().rstrip(".,;").lower() if match else ""
+
+
+def arxiv_id(value: str | None, *, versioned: bool = False) -> str:
+    if not value:
+        return ""
+    value = unquote(value).strip().lower()
+    if value.startswith(("https://", "http://")):
+        parsed = urlsplit(value)
+        if parsed.hostname not in {"arxiv.org", "export.arxiv.org", "www.arxiv.org",
+                                   "ar5iv.labs.arxiv.org", "ar5iv.org", "doi.org"}:
+            return ""
+        value = re.sub(r"^/(?:abs|pdf|html)/", "", parsed.path).removesuffix(".pdf")
+        value = value.removeprefix("/10.48550/arxiv.")
+    value = value.removeprefix("arxiv:").removeprefix("10.48550/arxiv.")
+    if not re.fullmatch(_ARXIV, value):
+        return ""
+    return value if versioned else re.sub(r"v\d+$", "", value)
+
+
+def token_overlap(left: str, right: str) -> float:
+    a, b = set(normalized_text(left).split()), set(normalized_text(right).split())
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def short_oa(value: str | None, kind: str) -> str:
+    value = (value or "").rstrip("/").rsplit("/", 1)[-1].upper()
+    return value if re.fullmatch(f"{kind}[0-9]+", value) else ""
