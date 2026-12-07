@@ -17,6 +17,7 @@ is hit even when the model is imperfect or offline.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -34,10 +35,12 @@ from citeprobe.contracts import (
     VerificationStatus,
     WorkSelectionResult,
 )
-from citeprobe.infra.cache import SQLiteCache
+from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.part_b.prestige_verifier import verify_notable_authors
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Deterministic signal lexicons (used for T2/T5 guards and offline fallback).
@@ -129,7 +132,6 @@ _METHOD_VERBS = [
     "adapting",
 ]
 _PRONOUN_HINTS = [
-    "following wang et al",
     "adapt their",
     "adapting their",
     "extend their",
@@ -141,6 +143,8 @@ _PRONOUN_HINTS = [
     "their framework",
     "their work",
 ]
+# Generic "Following <surname> et al." citation marker (scholar-agnostic).
+_FOLLOWING_ETAL_RE = re.compile(r"\bfollowing\s+\w[\w-]*\s+et\s+al", re.IGNORECASE)
 _AMBIGUITY_SECTION_HINTS = ["introduction", "overview", "related work"]
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -207,7 +211,9 @@ def _positive_eval_signal(text: str) -> bool:
 
 def _detect_ambiguity_text(text: str) -> bool:
     t = _lower(text)
-    return any(h in t for h in _PRONOUN_HINTS)
+    if any(h in t for h in _PRONOUN_HINTS):
+        return True
+    return bool(_FOLLOWING_ETAL_RE.search(t))
 
 
 def _detect_ambiguity(slices, text: str) -> bool:
@@ -368,12 +374,65 @@ def _call_classifier(
     try:
         result = llm.chat_json(messages, tier=tier)
         if not isinstance(result, dict):
+            logger.warning("LLM 分类返回非 dict，降级为确定性分类（%s）。", candidate.citing_work_id)
             return _deterministic_classify(work, candidate, context_text)
         return result
-    except BudgetExceededError:
+    except (BudgetExceededError, CacheMissInReplayError):
+        # Budget exhaustion and replay cache misses are hard errors, never silently degraded.
         raise
-    except Exception:
+    except RuntimeError as exc:
+        if "LLM_API_KEY" in str(exc):
+            # Missing API key is a configuration error, not a transient model failure.
+            raise
+        logger.warning("LLM 分类调用失败（%s），降级为确定性分类。", exc)
         return _deterministic_classify(work, candidate, context_text)
+    except Exception as exc:
+        logger.warning("LLM 分类调用失败（%s），降级为确定性分类。", exc)
+        return _deterministic_classify(work, candidate, context_text)
+
+
+def _llm_boundary_check(
+    llm: LLMClient,
+    work: RepresentativeWork,
+    candidate,
+    context_text: str,
+    current_category: CitationCategory,
+) -> dict:
+    """Reason-tier re-check of the method-vs-resource boundary (T5)."""
+    system = (
+        "你是引文边界复核器。判断施引论文究竟是「采用了目标代表作的核心方法」，"
+        "还是「仅复用了其配套数据集或评测基准」。必须依据核心方法锚点与配套资源锚点"
+        "比对正文证据后判断。只输出合法 JSON，不要输出其它文字。"
+    )
+    payload = {
+        "施引论文编号": candidate.citing_work_id,
+        "当前初判": current_category.value,
+        "核心方法锚点": work.core_method_anchors,
+        "配套资源锚点": work.resource_anchors,
+        "正文片段": context_text,
+        "输出JSON字段说明": {
+            "implements_core_method": "布尔值：正文是否真正实现或采用了核心方法",
+            "reuses_resource_only": "布尔值：是否仅复用配套资源而未实现核心方法",
+            "evidence": "一句话中文：支持判断的原文对比证据",
+        },
+    }
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+    try:
+        result = llm.chat_json(messages, tier="reason")
+        return result if isinstance(result, dict) else {}
+    except (BudgetExceededError, CacheMissInReplayError):
+        raise
+    except RuntimeError as exc:
+        if "LLM_API_KEY" in str(exc):
+            raise
+        logger.warning("T5 边界复核调用失败（%s），跳过。", exc)
+        return {}
+    except Exception as exc:
+        logger.warning("T5 边界复核调用失败（%s），跳过。", exc)
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -416,27 +475,43 @@ def _make_t6_trace(candidate, work: RepresentativeWork, reason: str) -> Decision
     )
 
 
-def _make_t2_trace(candidate, work: RepresentativeWork, reason: str) -> DecisionTraceEvent:
+def _make_t2_trace(
+    candidate,
+    work: RepresentativeWork,
+    reason: str,
+    before_category: CitationCategory,
+    expanded_sections: list[str],
+    after_category: CitationCategory,
+) -> DecisionTraceEvent:
+    sections = "、".join(expanded_sections) if expanded_sections else "无"
     return _make_trace(
         "B2",
         TriggerCode.T2_Context_Expansion,
         candidate,
         work,
-        gap=f"初始锚点切片语境含糊或过短：{reason or '含未指明指代词'}。",
-        action="扩展前后段落并跨章节检索方法与实验章节后二次定性。",
-        result="已基于扩展语境完成复核定性。",
+        gap=f"初始锚点切片语境含糊或过短：{reason or '含未指明指代词'}。初判为 {before_category.value}。",
+        action=f"扩展前后段落并检索章节（{sections}）后二次定性。",
+        result=f"扩读复核后由 {before_category.value} 修正为 {after_category.value}。",
         delta="若仅凭初始短句判断，可能将方法扩展误判为泛泛提及或漏判实质采用。",
     )
 
 
-def _make_t5_trace(candidate, work: RepresentativeWork, before: CitationCategory) -> DecisionTraceEvent:
+def _make_t5_trace(
+    candidate,
+    work: RepresentativeWork,
+    before: CitationCategory,
+    evidence: str = "",
+) -> DecisionTraceEvent:
+    gap = f"初判为 {before.value}，但正文仅命中配套资源锚点、未见核心算法实现。"
+    if evidence:
+        gap += f"对比证据：{evidence}"
     return _make_trace(
         "B5",
         TriggerCode.T5_Resource_Downgrade,
         candidate,
         work,
-        gap=f"初判为 {before.value}，但上下文仅命中配套资源锚点、未见核心算法实现。",
-        action="比对核心方法锚点与配套资源锚点，修正为仅资源复用。",
+        gap=gap,
+        action="比对核心方法锚点与配套资源锚点，确认未实现核心方法，修正为仅资源复用。",
         result="分类已降级为 Resource_Reuse_Only，且不计入正向实质影响。",
         delta="若保留原分类，将把仅复用评测集误写成采用原方法，违反 R2 红线。",
     )
@@ -470,6 +545,21 @@ def _expand_context(
     return [paras[k] for k in sorted(paras)]
 
 
+def _anchor_local_paras(
+    corpus_store: CorpusStore, citing_work_id: str, slices, window: int = 1
+) -> list:
+    """Narrow local context around citation anchors, without cross-section global expansion.
+
+    Used for the T5 boundary guard so that "dataset" and an unrelated "do not use"
+    phrase in distant sections cannot trigger a false Resource_Reuse_Only downgrade.
+    """
+    paras: dict[int, object] = {}
+    for s in slices:
+        for p in corpus_store.expand_context(citing_work_id, s.para_idx, window=window):
+            paras[p.para_idx] = p
+    return [paras[k] for k in sorted(paras)]
+
+
 def _build_mentions(
     classification: dict,
     slices,
@@ -481,6 +571,7 @@ def _build_mentions(
     mentions: list[MentionItem] = []
     seen: set[int] = set()
     anchor_by_para = {s.para_idx: s.anchor_text for s in slices}
+    initial_paras = {s.para_idx for s in doc.initial_slices}
 
     raw_mentions = classification.get("mentions") or []
     for rm in raw_mentions:
@@ -508,7 +599,7 @@ def _build_mentions(
                 location_label=f"Para {para_idx}",
                 para_idx=para_idx,
                 verbatim_quote=quote,
-                was_expanded=False,
+                was_expanded=para_idx not in initial_paras,
             )
         )
 
@@ -526,7 +617,7 @@ def _build_mentions(
                     location_label=f"Para {s.para_idx}",
                     para_idx=s.para_idx,
                     verbatim_quote=quote,
-                    was_expanded=False,
+                    was_expanded=s.para_idx not in initial_paras,
                 )
             )
     return mentions
@@ -617,30 +708,54 @@ def _process_candidate(
 
     expanded_text = context_text
     expansion_used = False
-    # State 3: context expansion (T2).
+    expanded_paras: list = []
+    # State 3: context expansion (T2). The trace is emitted AFTER re-classification so
+    # it can record the pre/post category change and the sections actually read.
     if is_ambiguous:
         expansion_used = True
-        t2 = _make_t2_trace(candidate, work, str(classification.get("ambiguity_reason", "")))
-        traces.append(t2)
+        before_category = _parse_category(classification.get("tentative_category"))
         expanded_paras = _expand_context(corpus_store, candidate.citing_work_id, slices)
         if expanded_paras:
             expanded_text = _paras_text(expanded_paras)
-        classification = _call_classifier(llm, work, candidate, expanded_text, tier="reason")
-        classification["is_ambiguous"] = False
+        re_classification = _call_classifier(llm, work, candidate, expanded_text, tier="reason")
+        re_classification["is_ambiguous"] = False
+        after_category = _parse_category(re_classification.get("tentative_category"))
+        expanded_sections = sorted({p.section_title for p in expanded_paras if p.section_title})
+        t2 = _make_t2_trace(
+            candidate,
+            work,
+            str(classification.get("ambiguity_reason", "")),
+            before_category,
+            expanded_sections,
+            after_category,
+        )
+        traces.append(t2)
+        classification = re_classification
 
     category = _parse_category(classification.get("tentative_category"))
     secondary_positive = bool(classification.get("secondary_positive_evaluation", False))
 
-    # State 4: method-vs-resource downgrade (T5 deterministic guard).
-    # Expand to full method/experiment context first: the "resource only" signal
-    # (e.g. "does not implement ... method") may live outside the initial slice.
-    if category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension) or _has_resource_noun(
-        expanded_text
-    ):
-        t5_paras = _expand_context(corpus_store, candidate.citing_work_id, slices)
-        t5_text = _paras_text(t5_paras) if t5_paras else expanded_text
-        if _explicit_resource_only(t5_text):
-            t5 = _make_t5_trace(candidate, work, category)
+    # State 4: method-vs-resource boundary (T5).
+    if category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension):
+        local_paras = _anchor_local_paras(corpus_store, candidate.citing_work_id, slices)
+        local_text = _paras_text(local_paras) if local_paras else expanded_text
+        matched_resources = classification.get("matched_resource_anchors") or []
+        has_resource_context = _has_resource_noun(local_text) or bool(matched_resources)
+
+        downgrade = False
+        evidence = ""
+        if _explicit_resource_only(local_text):
+            # Clear-cut deterministic signal confined to the anchor-local window.
+            downgrade = True
+            evidence = "锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。"
+        elif has_resource_context:
+            # Ambiguous boundary: reason-tier re-check against both anchor sets.
+            verdict = _llm_boundary_check(llm, work, candidate, expanded_text, category)
+            if verdict.get("reuses_resource_only") and not verdict.get("implements_core_method"):
+                downgrade = True
+                evidence = str(verdict.get("evidence", ""))
+        if downgrade:
+            t5 = _make_t5_trace(candidate, work, category, evidence=evidence)
             traces.append(t5)
             category = CitationCategory.Resource_Reuse_Only
             secondary_positive = False
@@ -734,6 +849,8 @@ def run_part_b_m4(
             record, traces = _process_candidate(
                 candidate, work, corpus_store, fellows_snapshot_path, cache, llm, counters
             )
+            records.append(record)
+            all_traces.extend(traces)
         except BudgetExceededError:
             budget_exhausted = True
             doc = corpus_store.get_doc(candidate.citing_work_id)
@@ -751,7 +868,7 @@ def run_part_b_m4(
                 rationale="LLM 调用预算耗尽，未能完成正文核查，归档为未知项。",
                 trace_ids=[t6.trace_id],
             )
-        records.append(record)
-        all_traces.extend(traces)
+            records.append(record)
+            continue
 
     return records, all_traces

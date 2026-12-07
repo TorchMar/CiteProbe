@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 from pathlib import Path
 
 from jinja2 import Template
+from markupsafe import Markup
 
 from citeprobe.contracts import (
     AuditReport,
@@ -31,8 +33,11 @@ from citeprobe.contracts import (
     WorkCoverageBreakdown,
     WorkSelectionResult,
 )
+from citeprobe.infra.cache import CacheMissInReplayError
 from citeprobe.infra.corpus_store import CorpusStore
-from citeprobe.infra.llm import LLMClient
+from citeprobe.infra.llm import BudgetExceededError, LLMClient
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Audit lexicons
@@ -55,6 +60,18 @@ TEAM_TERMS = ["团队", "课题组", "合著", "共同作者", "所在团队"]
 PERSONAL_TERMS = ["盛赞", "高度评价", "亲自采用", "本人", "亲自", "褒奖", "大力推荐"]
 
 _TAG_RE = re.compile(r"\[W\d+-E\d+\]")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+# 中文词后紧跟括号英文注释（如「机器翻译（Machine Translation）」），违反克制格式铁律。
+_CN_PAREN_EN_RE = re.compile(r"[一-鿿]\s*[（(][A-Za-z][A-Za-z\s-]{2,}[)）]")
+
+
+def _strip_think_and_fences(text: str) -> str:
+    """Strip reasoning <think> blocks and an outer Markdown code fence from raw LLM text."""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    fence = re.match(r"^```(?:markdown|md)?\s*\n(.*)\n```\s*$", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1).strip()
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +162,7 @@ class RestraintAuditor:
         violations += self._audit_hype(report_text)
         violations += self._audit_coauthor(report_text, evidence_records)
         violations += self._audit_resource(report_text, evidence_records)
+        violations += self._audit_cn_paren(report_text)
         return violations
 
     def _audit_tag(
@@ -225,16 +243,15 @@ class RestraintAuditor:
                 end = min(len(report_text), m.end() + 25)
                 window = report_text[start:end]
                 has_team = any(t in window for t in TEAM_TERMS)
-                has_personal = any(p in window for p in PERSONAL_TERMS)
-                if not has_team and has_personal:
+                if not has_team:
                     violations.append(
                         AuditViolation(
                             rule_id="AUD-COAUTHOR",
                             severity="error",
                             location=name,
                             message=(
-                                f"高声望学者「{name}」作为共同作者被个人化表述，"
-                                "须改写为「某某学者所在团队」等克制措辞。"
+                                f"高声望学者「{name}」作为共同作者被个人化表述（邻近 25 字内未见团队措辞），"
+                                "须改写为「某某学者所在团队」等克制表述。"
                             ),
                         )
                     )
@@ -283,6 +300,20 @@ class RestraintAuditor:
                             message=f"仅资源复用证据 [{eid}] 与「采用了原方法」表述混写于同一句。",
                         )
                     )
+        return violations
+
+    def _audit_cn_paren(self, report_text: str) -> list[AuditViolation]:
+        """Reject Chinese terms followed by a parenthetical English gloss (克制格式铁律)."""
+        violations: list[AuditViolation] = []
+        for m in _CN_PAREN_EN_RE.finditer(report_text):
+            violations.append(
+                AuditViolation(
+                    rule_id="AUD-CNFORMAT",
+                    severity="error",
+                    location=m.group(0),
+                    message=f"中文术语后紧跟括号英文注释「{m.group(0)}」，请改为中文表述或分列。",
+                )
+            )
         return violations
 
 
@@ -377,20 +408,36 @@ def _llm_report_section(
             "category": r.citation_category.value,
             "citing_title": r.citing_title,
             "rationale": r.decision_rationale,
+            "secondary_positive_evaluation": r.secondary_positive_evaluation,
+            "version_read": r.version_read.version_label,
+            "mentions": [
+                {"section_title": m.section_title, "verbatim_quote": m.verbatim_quote}
+                for m in r.mentions
+            ],
             "notable_authors": [
-                {"name": na.name, "role": na.author_role.value, "title": na.honor_title}
+                {
+                    "name": na.name,
+                    "role": na.author_role.value,
+                    "title": na.honor_title,
+                    "team_phrasing_required": na.team_phrasing_required,
+                }
                 for na in r.notable_authors
             ],
         }
         for r in records
         if r.target_work_id == work.work_id
     ]
+    section_title = f"{work.work_id} {work.title}（{work.year}）"
     system = (
         "你是学术影响力调研报告的撰写器（Writer）。只能依据提供的证据卡撰写，"
         "严禁引入证据卡之外的文献记忆或事实。必须克制客观：不得使用浮夸赞美词，"
         "不得在中文术语后补括号写英文原文；涉及多作者高声望学者一律写作「某某学者所在团队」。"
-        "输出 Markdown 格式，包含四块：代表作遴选依据与核心贡献拆解、正向实质学术影响核查结论、"
-        "配套资源复用独立说明、过滤项未知项与覆盖边界声明。每条正向事实末尾紧跟证据标签如 [W1-E01]。"
+        "输出 Markdown，标题层级严格固定："
+        f"小节标题必须是 `### {section_title}`；"
+        "其下依次使用四个 `####` 四级标题，标题名逐字等于："
+        "「#### 代表作遴选依据与核心贡献拆解」「#### 正向实质学术影响核查结论」"
+        "「#### 配套资源复用独立说明」「#### 过滤项、未知项与覆盖边界声明」。"
+        "禁止使用 ## 或加粗序号作标题。每条正向事实末尾紧跟证据标签如 [W1-E01]。"
     )
     payload = {
         "代表作": work.title,
@@ -405,11 +452,20 @@ def _llm_report_section(
     ]
     try:
         text = llm.chat(messages, tier="reason", max_tokens=4096)
-    except Exception:
+    except (BudgetExceededError, CacheMissInReplayError):
+        raise
+    except RuntimeError as exc:
+        if "LLM_API_KEY" in str(exc):
+            raise
+        logger.warning("报告生成调用失败（%s），回退确定性模板。", exc)
         return ""
-    if text and len(text.strip()) >= 50:
-        return text.strip()
-    return ""
+    except Exception as exc:
+        logger.warning("报告生成调用失败（%s），回退确定性模板。", exc)
+        return ""
+    if not text:
+        return ""
+    cleaned = _strip_think_and_fences(text)
+    return cleaned if len(cleaned.strip()) >= 50 else ""
 
 
 def _generate_report_body(
@@ -446,9 +502,20 @@ def _revise_report(
             tier="reason",
             max_tokens=4096,
         )
-    except Exception:
+    except (BudgetExceededError, CacheMissInReplayError):
+        raise
+    except RuntimeError as exc:
+        if "LLM_API_KEY" in str(exc):
+            raise
+        logger.warning("报告修订调用失败（%s），中止修订。", exc)
         return ""
-    return text.strip() if text and len(text.strip()) >= 50 else ""
+    except Exception as exc:
+        logger.warning("报告修订调用失败（%s），中止修订。", exc)
+        return ""
+    if not text:
+        return ""
+    cleaned = _strip_think_and_fences(text)
+    return cleaned if len(cleaned.strip()) >= 50 else ""
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +531,8 @@ def _render_markdown(
 ) -> str:
     header = (
         f"# 学者正向学术影响力调研报告\n\n"
-        f"- 目标学者：{config.scholar_name_zh}（{config.scholar_name_en}）\n"
+        f"- 目标学者：{config.scholar_name_zh}\n"
+        f"- 英文署名：{config.scholar_name_en}\n"
         f"- 生成时间：{stats.generated_at}\n\n"
     )
     coverage_lines = ["## 覆盖漏斗统计\n", "| 代表作 | 去重前 | 去重后 | 精查 | 未抽样 | 正向 | 方法采用 | 方法扩展 | 正面评价 | 资源复用 | 背景过滤 | 负向过滤 | 未知 |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -525,7 +593,7 @@ summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
 <body>
 <div class="wrap">
   <h1>学者正向学术影响力调研报告</h1>
-  <div class="meta">目标学者：{{ scholar_zh }}（{{ scholar_en }}） · 生成时间：{{ generated_at }}</div>
+  <div class="meta">目标学者：{{ scholar_zh }} · 英文署名：{{ scholar_en }} · 生成时间：{{ generated_at }}</div>
 
   <h2>覆盖漏斗统计</h2>
   <table>
@@ -572,7 +640,8 @@ summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
 </div>
 </body>
 </html>
-"""
+""",
+    autoescape=True,
 )
 
 
@@ -664,7 +733,7 @@ def _render_html(
         scholar_en=config.scholar_name_en,
         generated_at=stats.generated_at,
         breakdowns=[b.model_dump(mode="json") for b in stats.per_work],
-        body_html=_md_to_html(report_body),
+        body_html=Markup(_md_to_html(report_body)),
         records=records_view,
         traces=traces_view,
     )

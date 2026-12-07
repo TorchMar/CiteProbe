@@ -45,20 +45,34 @@ def _load_snapshot(path: Path) -> dict:
 
 
 def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None:
-    """Match an author against the snapshot, applying the anti-homonym affiliation check."""
+    """Match an author against the snapshot, applying the anti-homonym affiliation check.
+
+    When the author's affiliation is empty, a name hit is only trusted if the author
+    carries a strong h-index signal; otherwise it is treated as a likely homonym and
+    skipped. Trusted empty-affiliation matches are flagged for later review.
+    """
     author_name = _norm(author.name)
     author_affil = _norm(author.affiliation)
+    h_index = author.h_index or 0
     for scholar in scholars:
         names = [scholar.get("name", "")] + list(scholar.get("aliases", []))
         if any(_norm(n) == author_name for n in names):
             keywords = [k.strip().lower() for k in scholar.get("affiliation_keywords", [])]
+            needs_review = False
             if keywords:
-                # If we have affiliation info and none of the keywords match, treat as homonym.
-                if author_affil and not any(k in author_affil for k in keywords):
-                    continue
-                # If author affiliation is empty but we have a strong h-index signal,
-                # allow adoption and flag for later review in the snippet.
-            return scholar
+                if author_affil:
+                    # Known affiliation that matches none of the keywords -> homonym.
+                    if not any(k in author_affil for k in keywords):
+                        continue
+                else:
+                    # Empty affiliation: only adopt with a strong h-index signal, flagged.
+                    if h_index < _H_INDEX_THRESHOLD:
+                        continue
+                    needs_review = True
+            result = dict(scholar)
+            if needs_review:
+                result["_needs_affiliation_review"] = True
+            return result
     return None
 
 
@@ -106,6 +120,24 @@ def _make_t4_trace(
     )
 
 
+def _openalex_author_url(author: CitingAuthorRaw) -> str:
+    """Build a valid OpenAlex author URL from Part A's possibly short author ID.
+
+    Part A stores ``openalex_author_id`` as a short identifier like "A5023888391";
+    the legacy ``/author/{slug}`` path 404s, so normalize to the canonical
+    ``https://openalex.org/{A...}`` form.
+    """
+    raw = (author.openalex_author_id or "").strip()
+    if raw.startswith(("http://", "https://")):
+        return raw
+    if re.match(r"^A\d+$", raw, re.IGNORECASE):
+        return f"https://openalex.org/{raw.upper()}"
+    if raw:
+        return f"https://openalex.org/{raw}"
+    search = _norm(author.name).replace(" ", "+")
+    return f"https://openalex.org/authors?search={search}"
+
+
 def verify_notable_authors(
     candidate: CitingCandidate,
     fellows_snapshot_path: Path,
@@ -134,6 +166,9 @@ def verify_notable_authors(
             url = matched.get("official_verification_url", "")
             if not url.startswith(("http://", "https://")):
                 url = "https://www.aclweb.org/aclwiki/ACL_Fellows"
+            snippet = matched.get("verification_note", "Listed in the official fellows directory.")
+            if matched.get("_needs_affiliation_review"):
+                snippet += "（作者机构字段为空，机构待复核。）"
             notable.append(
                 NotableAuthor(
                     name=author.name,
@@ -142,9 +177,7 @@ def verify_notable_authors(
                     honor_title=honor,
                     verification_source_type="static_fellow_snapshot",
                     verification_url=url,
-                    verification_snippet=matched.get(
-                        "verification_note", "Listed in the official fellows directory."
-                    ),
+                    verification_snippet=snippet,
                     team_phrasing_required=team_phrasing,
                 )
             )
@@ -158,10 +191,7 @@ def verify_notable_authors(
         )
         if high_h or high_cite:
             honor = "高指标活跃学者（未命中本地会士快照）"
-            url = author.openalex_author_id or ""
-            if not url.startswith(("http://", "https://")):
-                slug = _norm(author.name).replace(" ", "")
-                url = f"https://openalex.org/author/{slug}"
+            url = _openalex_author_url(author)
             notable.append(
                 NotableAuthor(
                     name=author.name,

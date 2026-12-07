@@ -27,6 +27,7 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
+from citeprobe.infra.llm import BudgetExceededError
 from citeprobe.part_b.auditor_and_reporter import RestraintAuditor, run_part_b_m5
 from citeprobe.part_b.prestige_verifier import verify_notable_authors
 from citeprobe.part_b.verification_agent import run_part_b_m4
@@ -70,6 +71,16 @@ class FakeLLM:
     def chat(self, messages, tier: str = "reason", **kwargs) -> str:
         self.chat_calls.append(tier)
         return self.chat_reply
+
+
+class BudgetExhaustedLLM(FakeLLM):
+    """Simulates a fully exhausted LLM call budget on the very first request."""
+
+    def chat_json(self, messages, tier: str = "fast", **kwargs) -> dict:
+        raise BudgetExceededError("LLM call budget exhausted.")
+
+    def chat(self, messages, tier: str = "reason", **kwargs) -> str:
+        raise BudgetExceededError("LLM call budget exhausted.")
 
 
 def _make_classify_map(rewrite_w1c01: bool = False) -> dict:
@@ -267,6 +278,21 @@ class TestVerificationStateMachine(unittest.TestCase):
         self.assertTrue(len(c01.mentions) >= 1)
         for m in c01.mentions:
             self.assertTrue(store.verify_substring("W1-C01", m.verbatim_quote))
+
+    def test_budget_exhaustion_stops_gracefully(self) -> None:
+        store = CorpusStore(read_json_model(MOCK_DIR / "parsed_citations.json", ParsedCorpusResult))
+        llm = BudgetExhaustedLLM()
+        records, traces = _run_m4(llm, store)
+
+        # No UnboundLocalError / duplicate-trace bug: all 6 candidates become Unknown + T6.
+        self.assertEqual(len(records), 6)
+        for r in records:
+            self.assertEqual(r.citation_category, CitationCategory.Unknown_No_FullText)
+            self.assertEqual(r.verification_status, VerificationStatus.Unverified_No_FullText)
+
+        t6_ids = [t.trace_id for t in traces if t.trigger_code == TriggerCode.T6_Stop_Unknown_Or_Budget]
+        self.assertEqual(len(t6_ids), 6)
+        self.assertEqual(len(set(t6_ids)), 6)  # one unique T6 per candidate, no duplicates
 
 
 class TestRestraintAuditor(unittest.TestCase):
