@@ -321,6 +321,16 @@ class RestraintAuditor:
 # 3. Report body generation (LLM primary, deterministic fallback)
 # ---------------------------------------------------------------------------
 
+_REPORT_AUDIT_RULES = (
+    "任何中文字符后都不得用全角或半角括号夹注英文，即使中间有空格也不允许。"
+    "禁止使用「中文（English）」或「中文(English)」格式，例如「摘要（Summarization）」或「某学者（ACL Fellow）」，"
+    "可分别写为「摘要」或「某学者为 ACL Fellow，其所在团队……」。"
+    "每个计入正向实质学术影响的证据标签（格式为 [W\\d+-E\\d+]，如 [W1-E01]）都必须在对应代表作的"
+    "「#### 正向实质学术影响核查结论」小节内引用。"
+    "严禁在该小节引用任何 Resource_Reuse_Only 证据标签，须将此类标签单列于"
+    "「#### 配套资源复用独立说明」。"
+)
+
 
 def _actor_phrase(record: EvidenceRecord) -> str:
     for na in record.notable_authors:
@@ -406,6 +416,7 @@ def _llm_report_section(
         {
             "evidence_id": r.evidence_id,
             "category": r.citation_category.value,
+            "included_in_positive_impact": r.included_in_positive_impact,
             "citing_title": r.citing_title,
             "rationale": r.decision_rationale,
             "secondary_positive_evaluation": r.secondary_positive_evaluation,
@@ -429,16 +440,16 @@ def _llm_report_section(
     ]
     section_title = f"{work.work_id} {work.title}（{work.year}）"
     system = (
-        "你是学术影响力调研报告的撰写器（Writer）。只能依据提供的证据卡撰写，"
+        "你负责撰写学术影响力调研报告。只能依据提供的证据卡撰写，"
         "严禁引入证据卡之外的文献记忆或事实。必须克制客观：不得使用浮夸赞美词，"
-        "不得在中文术语后补括号写英文原文；涉及多作者高声望学者一律写作「某某学者所在团队」。"
+        "涉及多作者高声望学者一律写作「某某学者所在团队」。"
         "输出 Markdown，标题层级严格固定："
         f"小节标题必须是 `### {section_title}`；"
         "其下依次使用四个 `####` 四级标题，标题名逐字等于："
         "「#### 代表作遴选依据与核心贡献拆解」「#### 正向实质学术影响核查结论」"
         "「#### 配套资源复用独立说明」「#### 过滤项、未知项与覆盖边界声明」。"
-        "禁止使用 ## 或加粗序号作标题。每条正向事实末尾紧跟证据标签如 [W1-E01]。"
-    )
+        "禁止使用 ## 或加粗序号作标题。每条正向事实末尾紧跟证据标签。"
+    ) + _REPORT_AUDIT_RULES
     payload = {
         "代表作": work.title,
         "核心方法": work.core_method_anchors,
@@ -452,8 +463,11 @@ def _llm_report_section(
     ]
     try:
         text = llm.chat(messages, tier="reason", max_tokens=4096)
-    except (BudgetExceededError, CacheMissInReplayError):
+    except CacheMissInReplayError:
         raise
+    except BudgetExceededError as exc:
+        logger.warning("报告生成预算耗尽（%s），回退确定性模板。", exc)
+        return ""
     except RuntimeError as exc:
         if "LLM_API_KEY" in str(exc):
             raise
@@ -491,7 +505,7 @@ def _revise_report(
     system = (
         "你是报告修订器。根据给定的违规清单，定向修改报告相关段落以消除全部违规，"
         "保持克制客观，不引入新事实。输出修订后的完整 Markdown 报告。"
-    )
+    ) + _REPORT_AUDIT_RULES
     user = json.dumps(
         {"报告": report_text, "违规清单": [v.model_dump(mode="json") for v in violations]},
         ensure_ascii=False,
@@ -502,8 +516,11 @@ def _revise_report(
             tier="reason",
             max_tokens=4096,
         )
-    except (BudgetExceededError, CacheMissInReplayError):
+    except CacheMissInReplayError:
         raise
+    except BudgetExceededError as exc:
+        logger.warning("报告修订预算耗尽（%s），中止修订。", exc)
+        return ""
     except RuntimeError as exc:
         if "LLM_API_KEY" in str(exc):
             raise

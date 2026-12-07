@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 from pydantic import ValidationError
 
 from citeprobe.contracts import (
@@ -31,7 +34,7 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
-from citeprobe.infra.llm import extract_json_object
+from citeprobe.infra.llm import BudgetExceededError, LLMClient, extract_json_object
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
@@ -222,6 +225,161 @@ Let me inspect the citation carefully. It only uses the test split.
             self.assertEqual(replay_cache.get("dblp", key), {"pid": "162/0530-15"})
             with self.assertRaises(CacheMissInReplayError):
                 replay_cache.get("dblp", "nonexistent_key")
+
+
+class TestLLMClient(unittest.TestCase):
+    base_url = "https://models.sjtu.edu.cn/api/v1"
+    messages = [{"role": "user", "content": "Summarize this citation."}]
+
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ))
+        for name in tuple(os.environ):
+            if name.startswith("LLM_"):
+                del os.environ[name]
+        self.enterContext(patch("citeprobe.infra.llm.load_dotenv_if_exists"))
+        self.http_client = self.enterContext(patch("citeprobe.infra.llm.httpx.Client"))
+        self.http = self.http_client.return_value.__enter__.return_value
+
+    def _response(self, status: int = 200, *, headers=None, **message) -> httpx.Response:
+        return httpx.Response(
+            status,
+            request=httpx.Request("POST", f"{self.base_url}/chat/completions"),
+            headers=headers,
+            json={"choices": [{"message": message}]},
+        )
+
+    def _cache(self) -> SQLiteCache:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        return SQLiteCache(directory / "llm.sqlite3")
+
+    def _cache_key(self, llm: LLMClient) -> str:
+        return SQLiteCache.make_key({
+            "base_url": llm.base_url,
+            "model": llm.resolve_model("fast"),
+            "messages": self.messages,
+            "temperature": 0.1,
+            "max_tokens": 2048,
+        })
+
+    def test_env_float_defaults_and_valid_values(self) -> None:
+        for value in ("", " \t", "invalid", "-1", "nan", "inf", "0", "6.5"):
+            with self.subTest(value=value), patch.dict(os.environ, {
+                "LLM_TIMEOUT_SEC": value,
+                "LLM_MIN_INTERVAL_SEC": value,
+            }):
+                llm = LLMClient()
+                self.assertEqual(llm.timeout_sec, 6.5 if value == "6.5" else 180.0)
+                self.assertEqual(llm.min_interval_sec, 6.5 if value == "6.5" else 0.0)
+        llm = LLMClient()
+        self.assertEqual(llm.resolve_model("fast"), "deepseek-chat")
+        self.assertEqual(llm.resolve_model("reason"), "deepseek-reasoner")
+
+    def test_reasoning_without_content_retries_and_is_never_cached(self) -> None:
+        cache = self._cache()
+        for content in ("", None, " \n"):
+            with self.subTest(content=content):
+                llm = LLMClient(api_key="test-key", cache=cache)
+                self.http.post.reset_mock()
+                self.http.post.return_value = self._response(
+                    content=content, reasoning_content="internal thought", reasoning="other internal thought",
+                )
+                with self.assertRaisesRegex(RuntimeError, "LLM returned empty content after retries"):
+                    llm.chat(self.messages)
+                self.assertEqual(self.http.post.call_count, 3)
+                self.assertEqual(llm.calls_used, 3)
+                self.assertIsNone(cache.get("llm_chat", self._cache_key(llm)))
+
+    def test_empty_replay_entry_fails_before_http_or_rate_limiter(self) -> None:
+        cache = self._cache()
+        replay = SQLiteCache(cache.db_path, replay_only=True)
+        llm = LLMClient(api_key="test-key", cache=replay)
+        key = self._cache_key(llm)
+        with patch("citeprobe.infra.cache.RateLimiter.wait") as wait:
+            for entry in ({"content": ""}, {"content": None}, None):
+                with self.subTest(entry=entry):
+                    cache.set("llm_chat", key, entry)
+                    with self.assertRaisesRegex(CacheMissInReplayError, "Cached empty LLM response"):
+                        llm.chat(self.messages)
+        self.http_client.assert_not_called()
+        wait.assert_not_called()
+
+    def test_reason_token_floor_is_used_in_payload_and_cache_key(self) -> None:
+        cache = self._cache()
+        self.http.post.return_value = self._response(content="final answer")
+        os.environ["LLM_MIN_INTERVAL_SEC"] = "6.5"
+        with patch("citeprobe.infra.cache.RateLimiter.wait") as wait:
+            llm = LLMClient(api_key="test-key", cache=cache, max_calls=1)
+            self.assertEqual(llm.chat(self.messages, tier="reason", max_tokens=1024), "final answer")
+            self.assertEqual(self.http.post.call_args.kwargs["json"]["max_tokens"], 8192)
+            self.assertEqual(llm.chat(self.messages, tier="reason", max_tokens=8192), "final answer")
+            replay = SQLiteCache(cache.db_path, replay_only=True)
+            replay_llm = LLMClient(cache=replay, min_interval_sec=6.5, max_calls=0)
+            self.assertEqual(replay_llm.chat(self.messages, tier="reason"), "final answer")
+            with self.assertRaises(CacheMissInReplayError):
+                replay_llm.chat(self.messages, tier="reason", use_cache=False)
+        wait.assert_called_once_with()
+        self.http.post.assert_called_once()
+
+    def test_retries_rate_limit_server_and_transport_errors(self) -> None:
+        os.environ["LLM_MIN_INTERVAL_SEC"] = "6.5"
+        retry_cases = (
+            (self._response(429, headers={"Retry-After": "7.5"}), 7.5),
+            (self._response(429, headers={"Retry-After": "invalid"}), 6.5),
+            (self._response(503), 1.0),
+            (httpx.ReadTimeout("test timeout"), 1.0),
+            (httpx.ConnectError("test connection error"), 1.0),
+        )
+        for error, delay in retry_cases:
+            with self.subTest(error=error):
+                self.http.post.reset_mock()
+                self.http.post.side_effect = [error, self._response(content="final answer")]
+                with patch("time.sleep") as sleep, patch("citeprobe.infra.cache.RateLimiter.wait") as wait:
+                    llm = LLMClient(api_key="test-key", max_calls=1)
+                    self.assertEqual(llm.chat(self.messages), "final answer")
+                sleep.assert_called_once_with(delay)
+                self.assertEqual(wait.call_count, 2)
+                self.assertEqual(self.http.post.call_count, 2)
+                self.assertEqual(llm.calls_used, 1)
+
+    def test_empty_response_consumes_budget_before_retry(self) -> None:
+        llm = LLMClient(api_key="test-key", max_calls=1)
+        self.http.post.return_value = self._response(content="")
+        with self.assertRaises(BudgetExceededError):
+            llm.chat(self.messages)
+        self.http.post.assert_called_once()
+        self.assertEqual(llm.calls_used, 1)
+
+    def test_http_retries_stop_after_three_attempts(self) -> None:
+        llm = LLMClient(api_key="test-key")
+        self.http.post.return_value = self._response(502)
+        with patch("time.sleep") as sleep, self.assertRaises(httpx.HTTPStatusError):
+            llm.chat(self.messages)
+        self.assertEqual(self.http.post.call_count, 3)
+        self.assertEqual([entry.args for entry in sleep.call_args_list], [(1.0,), (2.0,)])
+        self.assertEqual(llm.calls_used, 0)
+
+    def test_proxy_policy_applies_to_ping_and_chat(self) -> None:
+        self.http.get.return_value = httpx.Response(
+            200, request=httpx.Request("GET", f"{self.base_url}/models"), json={"data": [{"id": "test-model"}]},
+        )
+        self.http.post.return_value = self._response(content="final answer")
+        cases = (
+            (self.base_url, "", False),
+            ("https://api.sjtu.edu.cn/v1", "false", False),
+            (self.base_url, " YeS ", True),
+            ("https://models.sjtu.edu.cn.example.test/v1", "", True),
+        )
+        for base_url, use_proxy, trust_env in cases:
+            with self.subTest(base_url=base_url, use_proxy=use_proxy), patch.dict(os.environ, {
+                "LLM_USE_PROXY": use_proxy,
+            }):
+                self.http_client.reset_mock()
+                llm = LLMClient(base_url=base_url, api_key="test-key", timeout_sec=17.0)
+                self.assertEqual(llm.ping_models(), ["test-model"])
+                self.assertEqual(llm.chat(self.messages), "final answer")
+                self.assertEqual(self.http_client.call_count, 2)
+                for client_call in self.http_client.call_args_list:
+                    self.assertEqual(client_call.kwargs, {"timeout": 17.0, "trust_env": trust_env})
 
 
 if __name__ == "__main__":

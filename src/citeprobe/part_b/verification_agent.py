@@ -502,7 +502,16 @@ def _make_t5_trace(
     before: CitationCategory,
     evidence: str = "",
 ) -> DecisionTraceEvent:
-    gap = f"初判为 {before.value}，但正文仅命中配套资源锚点、未见核心算法实现。"
+    if before == CitationCategory.Resource_Reuse_Only:
+        gap = "初判为 Resource_Reuse_Only，需核实核心方法锚点与配套资源锚点的引用边界。"
+        action = "结合锚点与分类依据核对方法和资源的引用边界，锁定为仅资源复用。"
+        result = "复核后锁定为 Resource_Reuse_Only，且不计入正向实质影响。"
+        delta = "若混淆两类锚点，将把仅复用配套资源误写成采用原方法，违反 R2 红线。"
+    else:
+        gap = f"初判为 {before.value}，但正文仅命中配套资源锚点、未见核心算法实现。"
+        action = "比对核心方法锚点与配套资源锚点，确认未实现核心方法，修正为仅资源复用。"
+        result = "分类已降级为 Resource_Reuse_Only，且不计入正向实质影响。"
+        delta = "若保留原分类，将把仅复用评测集误写成采用原方法，违反 R2 红线。"
     if evidence:
         gap += f"对比证据：{evidence}"
     return _make_trace(
@@ -511,9 +520,9 @@ def _make_t5_trace(
         candidate,
         work,
         gap=gap,
-        action="比对核心方法锚点与配套资源锚点，确认未实现核心方法，修正为仅资源复用。",
-        result="分类已降级为 Resource_Reuse_Only，且不计入正向实质影响。",
-        delta="若保留原分类，将把仅复用评测集误写成采用原方法，违反 R2 红线。",
+        action=action,
+        result=result,
+        delta=delta,
     )
 
 
@@ -736,28 +745,34 @@ def _process_candidate(
     secondary_positive = bool(classification.get("secondary_positive_evaluation", False))
 
     # State 4: method-vs-resource boundary (T5).
-    if category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension):
-        local_paras = _anchor_local_paras(corpus_store, candidate.citing_work_id, slices)
-        local_text = _paras_text(local_paras) if local_paras else expanded_text
+    local_paras = _anchor_local_paras(corpus_store, candidate.citing_work_id, slices, window=1)
+    local_text = _paras_text(local_paras) if local_paras else expanded_text
+    boundary_text = expanded_text if expansion_used else local_text
+    if category in (
+        CitationCategory.Method_Adoption,
+        CitationCategory.Method_Extension,
+        CitationCategory.Resource_Reuse_Only,
+    ):
+        before = category
         matched_resources = classification.get("matched_resource_anchors") or []
-        has_resource_context = _has_resource_noun(local_text) or bool(matched_resources)
-
-        downgrade = False
         evidence = ""
         if _explicit_resource_only(local_text):
             # Clear-cut deterministic signal confined to the anchor-local window.
-            downgrade = True
-            evidence = "锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。"
-        elif has_resource_context:
-            # Ambiguous boundary: reason-tier re-check against both anchor sets.
-            verdict = _llm_boundary_check(llm, work, candidate, expanded_text, category)
-            if verdict.get("reuses_resource_only") and not verdict.get("implements_core_method"):
-                downgrade = True
-                evidence = str(verdict.get("evidence", ""))
-        if downgrade:
-            t5 = _make_t5_trace(candidate, work, category, evidence=evidence)
-            traces.append(t5)
             category = CitationCategory.Resource_Reuse_Only
+            evidence = "锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。"
+        elif category == CitationCategory.Resource_Reuse_Only:
+            if matched_resources:
+                evidence = "命中配套资源锚点：" + "、".join(matched_resources)
+            else:
+                evidence = str(classification.get("decision_rationale", "")).strip()
+        elif _has_resource_noun(local_text) or matched_resources:
+            # Ambiguous boundary: reason-tier re-check against both anchor sets.
+            verdict = _llm_boundary_check(llm, work, candidate, boundary_text, category)
+            if verdict.get("reuses_resource_only") and not verdict.get("implements_core_method"):
+                category = CitationCategory.Resource_Reuse_Only
+                evidence = str(verdict.get("evidence", ""))
+        if category == CitationCategory.Resource_Reuse_Only:
+            traces.append(_make_t5_trace(candidate, work, before, evidence=evidence))
             secondary_positive = False
 
     # State 5: prestige verification (T4) + substring fidelity.

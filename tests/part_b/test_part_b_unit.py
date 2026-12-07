@@ -10,11 +10,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from citeprobe.contracts import (
+    AuditReport,
     AuthorRole,
     CandidatePoolResult,
     CitationCategory,
+    CoverageStats,
     DecisionTraceEvent,
     MentionItem,
     ParsedCorpusResult,
@@ -28,6 +31,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError
+from citeprobe.part_b import run_part_b
 from citeprobe.part_b.auditor_and_reporter import RestraintAuditor, run_part_b_m5
 from citeprobe.part_b.prestige_verifier import verify_notable_authors
 from citeprobe.part_b.verification_agent import run_part_b_m4
@@ -270,6 +274,62 @@ class TestVerificationStateMachine(unittest.TestCase):
                     f"{r.evidence_id} mention is not a real substring: {m.verbatim_quote!r}",
                 )
 
+    def test_direct_resource_reuse_emits_boundary_trace(self) -> None:
+        _, _, _, store, _ = _load_context()
+        classify_map = _make_classify_map()
+        classify_map[("W1-C03", "fast")].update(
+            tentative_category="Resource_Reuse_Only",
+            secondary_positive_evaluation=True,
+            decision_rationale="仅将配套测试集用于评测。",
+        )
+
+        records, traces = _run_m4(FakeLLM(classify_map=classify_map), store)
+
+        c03 = next(r for r in records if r.citing_work_id == "W1-C03")
+        self.assertEqual(c03.citation_category, CitationCategory.Resource_Reuse_Only)
+        self.assertFalse(c03.included_in_positive_impact)
+        self.assertFalse(c03.secondary_positive_evaluation)
+        boundary_traces = [
+            t for t in traces
+            if t.citing_work_id == "W1-C03" and t.trigger_code == TriggerCode.T5_Resource_Downgrade
+        ]
+        self.assertEqual(len(boundary_traces), 1)
+        trace = boundary_traces[0]
+        self.assertIn(trace.trace_id, c03.linked_trace_ids)
+        self.assertIn("锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。", trace.observed_gap)
+        self.assertIn("Resource_Reuse_Only", trace.action_result)
+        self.assertNotIn("Method_Adoption", trace.observed_gap + trace.action_taken + trace.action_result)
+
+    def test_unambiguous_resource_boundary_check_reads_neighbor_paragraph(self) -> None:
+        _, _, _, store, _ = _load_context()
+        llm = FakeLLM(classify_map=_make_classify_map())
+        with (
+            patch("citeprobe.part_b.verification_agent._explicit_resource_only", return_value=False),
+            patch(
+                "citeprobe.part_b.verification_agent._llm_boundary_check",
+                return_value={"reuses_resource_only": True, "implements_core_method": False},
+            ) as boundary_check,
+        ):
+            records, traces = _run_m4(llm, store)
+
+        self.assertFalse(
+            any(
+                t.citing_work_id == "W1-C03" and t.trigger_code == TriggerCode.T2_Context_Expansion
+                for t in traces
+            )
+        )
+        c03_checks = [
+            call.args for call in boundary_check.call_args_list if call.args[2].citing_work_id == "W1-C03"
+        ]
+        self.assertEqual(len(c03_checks), 1)
+        _, _, _, boundary_text, category = c03_checks[0]
+        self.assertEqual(category, CitationCategory.Method_Adoption)
+        self.assertIn("4.1 Evaluation Benchmarks", boundary_text)
+        self.assertIn("4.2 Experimental Setup", boundary_text)
+        self.assertIn("does not implement", boundary_text)
+        c03 = next(r for r in records if r.citing_work_id == "W1-C03")
+        self.assertEqual(c03.citation_category, CitationCategory.Resource_Reuse_Only)
+
     def test_rewritten_quote_falls_back_to_real_sentence(self) -> None:
         store = CorpusStore(read_json_model(MOCK_DIR / "parsed_citations.json", ParsedCorpusResult))
         llm = FakeLLM(classify_map=_make_classify_map(rewrite_w1c01=True))
@@ -376,6 +436,77 @@ class TestReportAndAuditPipeline(unittest.TestCase):
             html_text = paths["survey_report_html"].read_text(encoding="utf-8")
             self.assertIn("CiteProbe", html_text)
             self.assertNotIn("cdn.", html_text)  # no external CDN dependency
+
+    def test_exhausted_budget_persists_passed_audit_and_reports(self) -> None:
+        config, _, _, _, _ = _load_context()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            paths = run_part_b(
+                config=config,
+                part_a_dir=MOCK_DIR,
+                out_dir=out_dir,
+                fellows_snapshot_path=FELLOWS,
+                cache=SQLiteCache(root / "cache.sqlite3"),
+                llm=BudgetExhaustedLLM(),
+            )
+
+            stats = read_json_model(out_dir / "coverage_stats.json", CoverageStats)
+            self.assertEqual(stats.per_work[0].selected_for_fulltext, 6)
+            self.assertEqual(stats.per_work[0].unknown_no_fulltext_count, 6)
+            audit = read_json_model(out_dir / "audit_report.json", AuditReport)
+            self.assertTrue(audit.passed, audit.violations)
+            self.assertEqual(audit.revision_rounds, 0)
+            for key, filename in (
+                ("survey_report_md", "survey_report.md"),
+                ("survey_report_html", "survey_report.html"),
+            ):
+                with self.subTest(filename=filename):
+                    self.assertEqual(paths[key], out_dir / filename)
+                    report = paths[key].read_text(encoding="utf-8")
+                    self.assertIn("本次核查范围内未发现可计入正向实质影响的证据。", report)
+
+    def test_revision_budget_exhaustion_keeps_original_report_and_audit(self) -> None:
+        config, selection, pool, store, _ = _load_context()
+        llm = FakeLLM(classify_map=_make_classify_map())
+        records, traces = _run_m4(llm, store)
+        original = (
+            "#### 正向实质学术影响核查结论\n"
+            "- 已有工作采用了原方法以生成摘要（Summarization） [W1-E01]。\n"
+            "- 另一项研究将核心方法扩展至跨语言对话摘要场景 [W1-E02]。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            llm, "chat", side_effect=[original, BudgetExceededError("LLM call budget exhausted.")]
+        ) as chat:
+            _, audit, paths = run_part_b_m5(
+                config=config,
+                selection=selection,
+                pool=pool,
+                corpus_store=store,
+                evidence_records=records,
+                all_traces=traces,
+                out_dir=Path(tmp),
+                llm=llm,
+            )
+
+            self.assertEqual(chat.call_count, 2)
+            self.assertFalse(audit.passed)
+            self.assertEqual(audit.revision_rounds, 0)
+            self.assertEqual({v.rule_id for v in audit.violations}, {"AUD-CNFORMAT"})
+            self.assertIn(original, paths["survey_report_md"].read_text(encoding="utf-8"))
+            for call in chat.call_args_list:
+                system = call.args[0][0]["content"]
+                for instruction in (
+                    "中文（English）",
+                    "中文(English)",
+                    "摘要（Summarization）",
+                    "某学者（ACL Fellow）",
+                    "某学者为 ACL Fellow",
+                    "#### 正向实质学术影响核查结论",
+                    "[W1-E01]",
+                    "Resource_Reuse_Only",
+                ):
+                    self.assertIn(instruction, system)
 
 
 if __name__ == "__main__":
