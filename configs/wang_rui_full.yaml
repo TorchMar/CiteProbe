@@ -7,7 +7,8 @@ affiliation_history:
   - "NICT"
   - "CNRS"
 disambiguation_ids:
-  dblp_pid: "162/0530-15"
+  dblp_pid: "w/RuiWang15"
+  orcid: "0000-0001-8007-2503"
   google_scholar_id: "nQv9D1YAAAAJ"
   homepage_url: "https://wangruinlp.github.io/"
 core_coauthors:
@@ -23,7 +24,7 @@ max_representative_works: 4
 max_citing_per_work: 18
 api_budget:
   max_llm_calls: 300
-  max_http_requests: 600
+  max_http_requests: 900
 focus_questions:
   - "代表作方法在后续神经机器翻译、句法表征与大模型摘要翻译研究中的直接采用、改进扩展与正面评价"
   - "严格区分核心算法采用与评测集、数据资源复用，并核实高声望学者所在团队的参与角色"
@@ -39,9 +40,9 @@ pinned_works:
   - work_id: "W2"
     title: "SG-Net: Syntax Guided Transformer for Language Representation"
     year: 2020
-    venue: "IEEE TPAMI / AAAI 2020"
-    doi: "10.1109/TPAMI.2020.3046848"
-    arxiv_id: "1908.05147"
+    venue: "IEEE TPAMI"
+    doi: "10.1109/TPAMI.2020.3046683"
+    arxiv_id: "2012.13915"
     selection_rationale: "句法引导预训练语言表征高被引代表作，典型覆盖 IEEE 出版链接受阻后回退至 arXiv 公开预印本的场景。"
   - work_id: "W3"
     title: "Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method"

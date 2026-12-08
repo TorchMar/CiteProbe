@@ -1,7 +1,7 @@
 {
   "metadata": {
-    "version": "0.1.0-seed",
-    "description": "可审计高声望学者种子名录快照，供第一阶段 MVP 快速精确核验；第二阶段可通过公开名录抓取脚本持续扩充。",
+    "version": "0.2.0-stage2",
+    "description": "可审计高声望学者静态名录快照（阶段二扩充版），覆盖历年 ACL、IEEE、ACM、AAAI、ISCA 会士及两院院士，供高精度防重名身份核验使用。",
     "matching_policy": "命中姓名或别名后，必须至少核对机构关键词或学术领域一致，防止同名异人误判。"
   },
   "scholars": [
@@ -191,11 +191,379 @@
     },
     {
       "name": "Minlie Huang",
-      "aliases": ["M. Huang"],
+      "aliases": ["M. Huang", "Min-Lie Huang"],
       "affiliation_keywords": ["Tsinghua"],
       "honor_title": "IEEE Fellow / ACL Fellow",
       "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
       "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Yue Zhang",
+      "aliases": ["Y. Zhang"],
+      "affiliation_keywords": ["Westlake", "SUTD", "Singapore University of Technology and Design", "Oxford", "Cambridge"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) for contributions to structured prediction and generalization in NLP."
+    },
+    {
+      "name": "Min Zhang",
+      "aliases": ["M. Zhang"],
+      "affiliation_keywords": ["Harbin Institute of Technology", "HIT", "Soochow", "Institute for Infocomm Research"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2024 class) for contributions to machine translation and parsing."
+    },
+    {
+      "name": "Jianfeng Gao",
+      "aliases": ["J. Gao", "Jian-Feng Gao"],
+      "affiliation_keywords": ["Microsoft"],
+      "honor_title": "ACL Fellow / IEEE Fellow / ACM Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2024 class) and IEEE/ACM Fellows directories."
+    },
+    {
+      "name": "Jimmy Lin",
+      "aliases": ["J. Lin", "Jimmy J. Lin"],
+      "affiliation_keywords": ["Waterloo", "Maryland"],
+      "honor_title": "ACL Fellow / ACM Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2024 class) for question answering and information retrieval."
+    },
+    {
+      "name": "Hanna Hajishirzi",
+      "aliases": ["H. Hajishirzi"],
+      "affiliation_keywords": ["Washington", "Allen Institute", "AI2"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) for question answering and open language models."
+    },
+    {
+      "name": "Rada Mihalcea",
+      "aliases": ["R. Mihalcea"],
+      "affiliation_keywords": ["Michigan", "North Texas"],
+      "honor_title": "ACL Fellow / ACM Fellow / AAAI Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) and ACM/AAAI Fellows directories."
+    },
+    {
+      "name": "Sadao Kurohashi",
+      "aliases": ["S. Kurohashi"],
+      "affiliation_keywords": ["Kyoto", "National Institute of Informatics", "NII"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) for Japanese NLP and machine translation."
+    },
+    {
+      "name": "Lori Levin",
+      "aliases": ["Lori S. Levin", "L. Levin"],
+      "affiliation_keywords": ["Carnegie Mellon", "CMU"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) for syntax and machine translation."
+    },
+    {
+      "name": "Alexander Koller",
+      "aliases": ["A. Koller"],
+      "affiliation_keywords": ["Saarland"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2025 class) for computational semantics and grammar formalisms."
+    },
+    {
+      "name": "Dilek Hakkani-Tur",
+      "aliases": ["Dilek Hakkani-Tür", "D. Hakkani-Tur"],
+      "affiliation_keywords": ["Illinois", "UIUC", "Amazon", "Google", "Microsoft"],
+      "honor_title": "ACL Fellow / IEEE Fellow / ISCA Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2024 class), IEEE Fellows, and ISCA Fellows directories."
+    },
+    {
+      "name": "Lucy Vanderwende",
+      "aliases": ["L. Vanderwende"],
+      "affiliation_keywords": ["Microsoft", "Washington"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2024 class) for summarization and semantic knowledge acquisition."
+    },
+    {
+      "name": "Mona Diab",
+      "aliases": ["Mona T. Diab", "M. Diab"],
+      "affiliation_keywords": ["Carnegie Mellon", "CMU", "George Washington", "Meta"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2023 class)."
+    },
+    {
+      "name": "Anna Korhonen",
+      "aliases": ["A. Korhonen"],
+      "affiliation_keywords": ["Cambridge"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2023 class)."
+    },
+    {
+      "name": "Roberto Navigli",
+      "aliases": ["R. Navigli"],
+      "affiliation_keywords": ["Sapienza", "Rome"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2023 class)."
+    },
+    {
+      "name": "Hinrich Schütze",
+      "aliases": ["Hinrich Schutze", "H. Schütze", "H. Schutze"],
+      "affiliation_keywords": ["LMU", "Munich", "Stuttgart", "Stanford"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2022 class) for language representation models."
+    },
+    {
+      "name": "Marti Hearst",
+      "aliases": ["Marti A. Hearst", "M. Hearst"],
+      "affiliation_keywords": ["Berkeley", "UC Berkeley"],
+      "honor_title": "ACL Fellow / ACM Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2022 class) and ACM Fellows directory."
+    },
+    {
+      "name": "Claire Gardent",
+      "aliases": ["C. Gardent"],
+      "affiliation_keywords": ["CNRS", "LORIA"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory (2022 class) for natural language generation and semantic parsing."
+    },
+    {
+      "name": "Eiichiro Sumita",
+      "aliases": ["E. Sumita"],
+      "affiliation_keywords": ["NICT", "National Institute of Information and Communications Technology", "ATR"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory for machine translation and multilingual NLP."
+    },
+    {
+      "name": "Haizhou Li",
+      "aliases": ["H. Li", "Hai-Zhou Li"],
+      "affiliation_keywords": ["Chinese University of Hong Kong", "CUHK", "National University of Singapore", "NUS", "Institute for Infocomm Research"],
+      "honor_title": "ACL Fellow / IEEE Fellow / ISCA Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows, IEEE Fellows, and ISCA Fellows directories."
+    },
+    {
+      "name": "Hwee Tou Ng",
+      "aliases": ["H. T. Ng"],
+      "affiliation_keywords": ["National University of Singapore", "NUS"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Bonnie Webber",
+      "aliases": ["Bonnie L. Webber", "B. Webber"],
+      "affiliation_keywords": ["Edinburgh", "Pennsylvania"],
+      "honor_title": "ACL Fellow / AAAI Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Claire Cardie",
+      "aliases": ["C. Cardie"],
+      "affiliation_keywords": ["Cornell"],
+      "honor_title": "ACL Fellow / ACM Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows and ACM Fellows directories."
+    },
+    {
+      "name": "Dan Roth",
+      "aliases": ["D. Roth"],
+      "affiliation_keywords": ["Pennsylvania", "UPenn", "Illinois", "UIUC"],
+      "honor_title": "ACL Fellow / ACM Fellow / AAAI Fellow / IEEE Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL, ACM, AAAI, and IEEE Fellows directories."
+    },
+    {
+      "name": "Regina Barzilay",
+      "aliases": ["R. Barzilay"],
+      "affiliation_keywords": ["Massachusetts Institute of Technology", "MIT"],
+      "honor_title": "ACL Fellow / ACM Fellow / AAAI Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Michael Collins",
+      "aliases": ["Michael J. Collins", "M. Collins"],
+      "affiliation_keywords": ["Columbia", "MIT", "Google"],
+      "honor_title": "ACL Fellow / ACM Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows and ACM Fellows directories."
+    },
+    {
+      "name": "Percy Liang",
+      "aliases": ["P. Liang"],
+      "affiliation_keywords": ["Stanford"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Luke Zettlemoyer",
+      "aliases": ["Luke S. Zettlemoyer", "L. Zettlemoyer"],
+      "affiliation_keywords": ["Washington", "Meta"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Hal Daumé III",
+      "aliases": ["Hal Daume III", "Hal Daumé", "Hal Daume"],
+      "affiliation_keywords": ["Maryland", "Microsoft"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Jason Eisner",
+      "aliases": ["J. Eisner"],
+      "affiliation_keywords": ["Johns Hopkins", "JHU"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Joakim Nivre",
+      "aliases": ["J. Nivre"],
+      "affiliation_keywords": ["Uppsala"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory for dependency parsing."
+    },
+    {
+      "name": "Timothy Baldwin",
+      "aliases": ["Tim Baldwin", "T. Baldwin"],
+      "affiliation_keywords": ["MBZUAI", "Melbourne"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Pascale Fung",
+      "aliases": ["P. Fung"],
+      "affiliation_keywords": ["Hong Kong University of Science and Technology", "HKUST", "Meta"],
+      "honor_title": "ACL Fellow / IEEE Fellow / ISCA Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL, IEEE, and ISCA Fellows directories."
+    },
+    {
+      "name": "Kam-Fai Wong",
+      "aliases": ["K. F. Wong", "Kam Fai Wong"],
+      "affiliation_keywords": ["Chinese University of Hong Kong", "CUHK"],
+      "honor_title": "ACL Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL Fellows directory."
+    },
+    {
+      "name": "Mari Ostendorf",
+      "aliases": ["M. Ostendorf"],
+      "affiliation_keywords": ["Washington"],
+      "honor_title": "ACL Fellow / IEEE Fellow / ISCA Fellow",
+      "official_verification_url": "https://www.aclweb.org/aclwiki/ACL_Fellows",
+      "verification_note": "Listed on the official ACL, IEEE, and ISCA Fellows directories."
+    },
+    {
+      "name": "Kai Yu",
+      "aliases": ["K. Yu"],
+      "affiliation_keywords": ["Shanghai Jiao Tong", "SJTU", "AISpeech", "Cambridge"],
+      "honor_title": "IEEE Fellow / ISCA Fellow",
+      "official_verification_url": "https://www.isca-archive.org/isca_fellows",
+      "verification_note": "Listed on the official ISCA Fellows and IEEE Fellows directories."
+    },
+    {
+      "name": "Steve Young",
+      "aliases": ["Steve J. Young", "S. Young"],
+      "affiliation_keywords": ["Cambridge"],
+      "honor_title": "IEEE Fellow / ISCA Fellow / FRS",
+      "official_verification_url": "https://www.isca-archive.org/isca_fellows",
+      "verification_note": "Listed on the official ISCA Fellows and IEEE Fellows directories."
+    },
+    {
+      "name": "Jie Tang",
+      "aliases": ["J. Tang"],
+      "affiliation_keywords": ["Tsinghua"],
+      "honor_title": "ACM Fellow / IEEE Fellow / AAAI Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows directory."
+    },
+    {
+      "name": "Zhi-Hua Zhou",
+      "aliases": ["Zhihua Zhou", "Z. Zhou"],
+      "affiliation_keywords": ["Nanjing University", "NJU"],
+      "honor_title": "ACM Fellow / IEEE Fellow / AAAI Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows directory."
+    },
+    {
+      "name": "Tie-Yan Liu",
+      "aliases": ["Tieyan Liu", "T. Liu"],
+      "affiliation_keywords": ["Microsoft"],
+      "honor_title": "ACM Fellow / IEEE Fellow / AAAI Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows directory."
+    },
+    {
+      "name": "Maarten de Rijke",
+      "aliases": ["M. de Rijke"],
+      "affiliation_keywords": ["Amsterdam"],
+      "honor_title": "ACM Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows directory for information retrieval."
+    },
+    {
+      "name": "ChengXiang Zhai",
+      "aliases": ["Chengxiang Zhai", "C. Zhai"],
+      "affiliation_keywords": ["Illinois", "UIUC"],
+      "honor_title": "ACM Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows directory."
+    },
+    {
+      "name": "Jiawei Han",
+      "aliases": ["J. Han", "Jia-Wei Han"],
+      "affiliation_keywords": ["Illinois", "UIUC"],
+      "honor_title": "ACM Fellow / IEEE Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Listed on the official ACM Fellows and IEEE Fellows directories."
+    },
+    {
+      "name": "Yoshua Bengio",
+      "aliases": ["Y. Bengio"],
+      "affiliation_keywords": ["Montreal", "Mila"],
+      "honor_title": "ACM Turing Award / ACM Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "ACM A.M. Turing Award recipient and ACM Fellow."
+    },
+    {
+      "name": "Bo Zhang",
+      "aliases": ["张钹"],
+      "affiliation_keywords": ["Tsinghua"],
+      "honor_title": "中国科学院院士",
+      "official_verification_url": "https://www.casad.cas.cn/",
+      "verification_note": "Member of the Chinese Academy of Sciences."
+    },
+    {
+      "name": "Wen Gao",
+      "aliases": ["高文"],
+      "affiliation_keywords": ["Peking University", "PKU", "Peng Cheng"],
+      "honor_title": "中国工程院院士 / ACM Fellow / IEEE Fellow",
+      "official_verification_url": "https://awards.acm.org/fellows",
+      "verification_note": "Member of the Chinese Academy of Engineering, ACM Fellow, and IEEE Fellow."
+    },
+    {
+      "name": "Hong Mei",
+      "aliases": ["梅宏"],
+      "affiliation_keywords": ["Peking University", "PKU", "Shanghai Jiao Tong", "Beijing Institute of Technology"],
+      "honor_title": "中国科学院院士 / IEEE Fellow",
+      "official_verification_url": "https://www.casad.cas.cn/",
+      "verification_note": "Member of the Chinese Academy of Sciences and IEEE Fellow."
     }
   ]
 }

@@ -17,33 +17,36 @@
 
 ## 二、四阶段推进路线图（2026.12.05 – 2026.12.20）
 
-### 阶段一：48 小时快速 MVP 小 Demo（12.05 – 12.07，当前最高优先级）
+### 阶段一：48 小时快速 MVP 小 Demo（12.05 – 12.07，已完成）
 
-本阶段唯一目标是**以最短时间端到端跑通一条真实闭环**，先见真实产出，再集中打磨小细节。
+本阶段已顺利合入 `feat/part-a-gpt` 与 `feat/part-b-deepseek` 两条开发分支并清理远端旧分支，全仓库 39 项单元测试全绿，并在 `runs/mvp_stage1_raw/` 冻结产出首份真实端到端结果：
 
-- **锁定范围**：配置文件 `configs/wang_rui_mvp.yaml`。仅核查王瑞老师 **1 篇旗舰代表作**：
-  - `W1`：*Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method*，ACL 2023，`DOI: 10.18653/v1/2023.acl-long.482`，`arXiv: 2305.13412`。
-  - 选型理由：该论文同时包含核心方法 `SumCoT` 与配套专家对齐评测数据集，且 2023–2026 年后续施引开放获取率极高，单篇即可完整检验全部核心机制。
-- **抽样规模**：分层抽样精查 **8 篇**施引文献，调用上限设为 60 次大模型请求。
-- **阶段验收标准**：
-  1. GPT 在 `feat/part-a-gpt` 跑通 `python -m citeprobe run --config configs/wang_rui_mvp.yaml --part a`，产出通过 Pydantic 校验的 `representative_works.json`、`citing_candidates.json`、`parsed_citations.json` 与 `part_a_traces.jsonl`。
-  2. DeepSeek 在 `feat/part-b-deepseek` 先在 `tests/fixtures/mvp_mock` 上 100% 通过 6 篇全场景基准测试与审计零报错。
-  3. 总负责人将两条分支合入 `main`，一键跑通 `--part all`，在 `runs/<run_id>_raw/` 中产出首份基于王瑞老师真实施引文献的证据表、闭合覆盖漏斗、至少包含 3 类自主触发动作的决策日志、审计报告及中文调研报告。
+- **实际运行结果**：王瑞老师 ACL 2023 代表作 `W1` 双库采集 155 条施引，去重合并为 142 篇独立施引，分层精查 8 篇（其中 7 篇命中 `L1_arxiv_html`、1 篇 IEEE 论文合规归档 `L4_none`），最终识别 1 篇跨任务方法扩展、过滤 6 篇背景提及、归档 1 篇全文缺失未知项，`audit_report.json` 以 0 违规通过。
+- **复盘暴露的四大调优项**（直接驱动阶段二双轨任务）：
+  1. 共享配置与名录层面：`wang_rui_full.yaml` 中 `W2` 的旧 DOI `3046848` 与预印本 `1908.05147` 有误，且两份配置沿用旧 DBLP 标识 `162/0530-15`；静态会士快照仅 24 条种子。总负责人已在 `main` 分支先行修正配置并扩充至 70 位已核验会士与两院院士。
+  2. Part A 层面：Semantic Scholar 渠道命中的候选施引缺少 OpenAlex 作者 ID 与 `h_index` 指标，导致真实样本零触发 `T4_Prestige_Verification`；L3 预印本精确标题检索对期刊改名过于敏感；四篇全量还需补齐多版本施引并集与可选 GROBID 解析。
+  3. Part B 层面：提示词未附带 `[Para idx]` 导致 `evidence_table.json` 中出现相对段落序号错位及 `W1-E03` 误抽 `Pu et al., 2023` 等无关引文句；`T2_Context_Expansion` 对纯 `Related Work` 背景提及过度触发（7 篇中触发 5 次均无分类翻转）；需补齐连字符姓名归一化与受控主页核验。
 
-### 阶段二：Demo 复盘调优与 4 篇代表作全量冻结（12.08 – 12.11）
+### 阶段二：Demo 复盘调优与 4 篇代表作全量冻结（12.08 – 12.11，当前最高优先级）
 
-在拿到 MVP 真实输出后，团队围绕实际暴露出的具体细节集中完善，随后切换到全量配置 `configs/wang_rui_full.yaml`：
+本阶段围绕第一阶段真实运行暴露的精确缺陷开展**双轨零冲突定点升级**，完成后合入 `main` 并切换至全量配置 `configs/wang_rui_full.yaml` 冻结不可变全量运行目录 `runs/final_raw/`：
 
-- **重点细化清单**（根据 Demo 结果按需勾选）：
-  - 优化 `PyMuPDF` 对跨栏段落、数字区间角标如 `[10-14]` 与参考文献映射的召回率，必要时为本地 Docker 环境接入可选 `GROBID` 解析适配。
-  - 扩充 `data/fellows_snapshot_seed.json` 为更完整的 ACL、IEEE、ACM、AAAI、ISCA 会士与两院院士静态快照，并补充对未命中高潜学者的受控官方主页核验分支。
-  - 根据真实误判案例微调 `T2` 扩读触发条件与 `T5` 方法/资源边界提示词。
+- **总负责人前置底座已就绪**（位于 `main`）：
+  - `configs/wang_rui_mvp.yaml` 与 `configs/wang_rui_full.yaml` 已更新为真实 DBLP 标识 `w/RuiWang15` 与 ORCID `0000-0001-8007-2503`；
+  - `configs/wang_rui_full.yaml` 中 `W2` 已修正为 IEEE TPAMI 真实 DOI `10.1109/TPAMI.2020.3046683` 与预印本 `2012.13915`，总 HTTP 预算上调至 `900`；
+  - `data/fellows_snapshot_seed.json` 已由 24 条扩充至 70 条经官方名录核验的 ACL、IEEE、ACM、AAAI、ISCA 会士与两院院士（覆盖 2025 年 ACL Fellow `Yue Zhang` 等关键学者）。
+- **双轨分工与阶段二实验指导书**：
+  - **Part A（GPT，分支 `feat/stage2-part-a-gpt`）**：严格按 [docs/LAB_STAGE2_PART_A_GPT.md](LAB_STAGE2_PART_A_GPT.md) 执行——补齐四篇代表作双锚点、落地 OpenAlex 单作品免费补全与 Semantic Scholar `POST /author/batch` 双通道作者声望补齐、合并代表作双版本 OpenAlex 施引、增强 L2/L3 预印本二次检索与可选 GROBID 解析适配器。
+  - **Part B（DeepSeek，分支 `feat/stage2-part-b-deepseek`）**：严格按 [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](LAB_STAGE2_PART_B_DEEPSEEK.md) 执行——修复 `[Para idx]` 段落真值绑定与无关引文句过滤、收敛 `T2` 触发阈值并聚焦长文扩读、升级连字符与中间名归一化及受控 `official_homepage` 核验、为四篇全量报告增加确定性漏斗合计行与合著者别名审计。
 - **全量 4 篇代表作覆盖王瑞老师三阶段研究脉络**：
-  - `W1`：*Instance Weighting for Neural Machine Translation Domain Adaptation*，EMNLP 2017（验证 NICT 时期跨机构消歧与国际机器翻译领军团队正向引用）。
-  - `W2`：*SG-Net: Syntax Guided Transformer for Language Representation*，IEEE TPAMI / AAAI 2020（验证 IEEE 付费墙受阻后触发 `T3` 回退公开预印本）。
-  - `W3`：*Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method*，ACL 2023（验证方法采用与仅资源复用的克制分流）。
-  - `W4`：*Exploring Human-Like Translation Strategy with Large Language Models*，TACL 2024（验证大模型时代高频开放获取施引）。
-- **阶段交付物**：每篇精查 15–18 篇施引，总计约 65–72 篇全文精读，冻结保存不可修改的原始系统运行目录 `runs/final_raw/`。
+  - `W1`：*Instance Weighting for Neural Machine Translation Domain Adaptation*，EMNLP 2017，`DOI: 10.18653/v1/D17-1155`（验证 NICT 时期跨机构消歧与国际机器翻译领军团队正向引用）。
+  - `W2`：*SG-Net: Syntax Guided Transformer for Language Representation*，IEEE TPAMI，`DOI: 10.1109/TPAMI.2020.3046683`，`arXiv: 2012.13915`（验证 IEEE 付费墙受阻后触发 `T3` 回退公开预印本）。
+  - `W3`：*Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method*，ACL 2023，`DOI: 10.18653/v1/2023.acl-long.482`，`arXiv: 2305.13412`（验证方法采用与仅资源复用的克制分流）。
+  - `W4`：*Exploring Human-Like Translation Strategy with Large Language Models*，TACL 2024，`DOI: 10.1162/tacl_a_00642`，`arXiv: 2305.04118`（验证大模型时代高频开放获取施引）。
+- **阶段二合入与封版验收红线**：
+  1. 两条分支各自满足零领地越界与全套单元测试通过；
+  2. 合入 `main` 后一键执行 `python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final`，在 `runs/final_raw/` 冻结 4 篇代表作总计约 65–72 篇全文精查原始产物；
+  3. `runs/final_raw/` 须满足：四篇漏斗与合计行 100% 闭合；真实触发 `T1`–`T6` 中至少 5 类高质量自主决策（必含 `T1`、`T2`、`T3`、`T4`、`T6`，并力争覆盖真实 `T5`）；每条证据的 `para_idx` 与 `verbatim_quote` 精确可回查；`audit_report.json` 中 `passed` 为 `true` 且支持 `--replay-from-cache` 零外网完整重放。
 
 ### 阶段三：三大加分项落地与人工误差审计（12.12 – 12.16）
 
@@ -102,9 +105,37 @@ Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部�
 
 ---
 
-## 六、可直接复制给两位开发助手的启动指令
+## 六、可直接复制给两位开发助手的阶段二启动指令（当前执行）
 
-### 发给 GPT 的 Part A 启动指令
+### 发给 GPT 的阶段二 Part A 启动指令
+
+```text
+你是 CiteProbe 项目的 Part A 核心工程师。阶段一 MVP 已合入 main 并清理旧分支，现在正式进入阶段二（Demo 复盘调优与王瑞老师 4 篇代表作全量检索）。
+请先完整阅读仓库内的 `docs/LAB_STAGE2_PART_A_GPT.md`、`docs/MASTER_PLAN.md` 和 `src/citeprobe/contracts.py`。
+严格约束：
+1. 从最新 `main` 切出新分支 `feat/stage2-part-a-gpt`，只允许修改 `src/citeprobe/part_a/` 和 `tests/part_a/`，严禁触碰 `contracts.py`、`infra/`、`cli.py`、`configs/`、`data/`、`part_b/` 与 `tests/fixtures/`（`configs/` 与 `data/` 已由总负责人更新完毕）。
+2. 按 `docs/LAB_STAGE2_PART_A_GPT.md` 的 Task 1 到 Task 4 逐项落实：补齐 W1–W4 四篇代表作互斥双锚点、落地 OpenAlex 单作品补全加 Semantic Scholar `POST /author/batch` 双通道作者声望指标补齐（彻底解决阶段一真实样本零触发 T4 的短板）、合并目标代表作双版本 OpenAlex 施引、增强 L2/L3 预印本二次检索与可选 GROBID TEI-XML 适配，并补齐离线单元测试。
+3. 所有新增外部 HTTP 请求必须通过 `PublicHTTP` 接入 `SQLiteCache` 与限流重试，严格兼容 `--replay-from-cache` 断网重放。
+4. 完成后运行全套单元测试与 `configs/wang_rui_full.yaml --part a` 真实检索验收，清理临时缓存文件后推送 `origin feat/stage2-part-a-gpt` 并发起 PR，汇报 4 篇代表作的施引漏斗、作者指标补全覆盖率、全文获取率与真实触发的 T1/T3 案例。
+```
+
+### 发给 DeepSeek 的阶段二 Part B 启动指令
+
+```text
+你是 CiteProbe 项目的 Part B 核心工程师。阶段一 MVP 已合入 main 并清理旧分支，现在正式进入阶段二（Demo 复盘调优与 4 篇代表作全量核查报告）。
+请先完整阅读仓库内的 `docs/LAB_STAGE2_PART_B_DEEPSEEK.md`、`docs/MASTER_PLAN.md` 和 `src/citeprobe/contracts.py`。
+严格约束：
+1. 从最新 `main` 切出新分支 `feat/stage2-part-b-deepseek`，只允许修改 `src/citeprobe/part_b/` 和 `tests/part_b/`，严禁触碰 `contracts.py`、`infra/`、`cli.py`、`configs/`、`data/`、`part_a/` 与 `tests/fixtures/`（`data/fellows_snapshot_seed.json` 已由总负责人扩充至 70 位已核验学者）。
+2. 无需等待 Part A，直接使用 `tests/fixtures/mvp_mock/` 与第一阶段真实切片 `runs/mvp_stage1_raw/part_a/` 并行开发调试。
+3. 按 `docs/LAB_STAGE2_PART_B_DEEPSEEK.md` 的 Task 1 到 Task 4 逐项落实：在送入模型的片段中显式注入 `[Para idx]` 并在 `_build_mentions` 做段落级归位与无关引文句过滤（彻底修复 `W1-E03` 误抽 `Pu et al., 2023` 与 `para_idx` 失真问题）、收敛 `T2_Context_Expansion` 触发条件避免纯相关工作背景提及空转推理模型、聚焦长文档扩读上下文、增强 `prestige_verifier.py` 的连字符与中间名归一化及缓存受控 `official_homepage` 分支、为多篇代表作漏斗表增加确定性合计行并补齐回归单测。
+4. 保持既有 `mvp_mock` 6 篇真值表 100% 命中、`RestraintAuditor` 零违规及中文正文零括号英文译注规范；完成后运行全套单元测试及 `mvp_mock`、`runs/mvp_stage1_raw/part_a` 两套验收，清理临时缓存后推送 `origin feat/stage2-part-b-deepseek` 并发起 PR，汇报修复前后对比与测试结果。
+```
+
+---
+
+## 七、阶段一归档启动指令（已完成，仅留档参考）
+
+### 阶段一 Part A 启动指令（已归档）
 
 ```text
 你是 CiteProbe 项目的 Part A 核心工程师。请先完整阅读仓库内的 `docs/LAB_PART_A_GPT.md` 和 `src/citeprobe/contracts.py`。
@@ -115,7 +146,7 @@ Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部�
 3. 严格按照 `docs/LAB_PART_A_GPT.md` 的 Task 1 到 Task 4 逐步实现并补全 `tests/part_a/` 单元测试，最后运行指导书中的全部验收命令确认通过并汇总产出路径与触发的 T1/T3 案例。
 ```
 
-### 发给 DeepSeek 的 Part B 启动指令
+### 阶段一 Part B 启动指令（已归档）
 
 ```text
 你是 CiteProbe 项目的 Part B 核心工程师。请先完整阅读仓库内的 `docs/LAB_PART_B_DEEPSEEK.md` 和 `src/citeprobe/contracts.py`。

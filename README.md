@@ -55,17 +55,22 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yam
 # 仅运行 Part B（基于黄金模拟数据集离线/连 API 独立调试）
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yaml --part b --from-dir tests/fixtures/mvp_mock
 
-# 全链路端到端运行
+# 全链路端到端运行（阶段一单篇 MVP）
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yaml --part all
+
+# 全链路端到端运行（阶段二四篇代表作全量冻结）
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final
 ```
 
 ## 仓库目录与协作文档导航
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 全局开发规划、四阶段推进表、双轨文件领地矩阵与直接可复制的启动指令 |
-| [docs/LAB_PART_A_GPT.md](docs/LAB_PART_A_GPT.md) | 交给 GPT 的 Part A 实验指导书（M1 学者消歧、M2 施引采集去重、M3 四级全文切片） |
-| [docs/LAB_PART_B_DEEPSEEK.md](docs/LAB_PART_B_DEEPSEEK.md) | 交给 DeepSeek 的 Part B 实验指导书（M4 证据状态机与身份核验、M5 审计与报告生成） |
+| [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 全局开发规划、四阶段推进表、双轨文件领地矩阵与阶段二直接可复制的启动指令 |
+| [docs/LAB_STAGE2_PART_A_GPT.md](docs/LAB_STAGE2_PART_A_GPT.md) | 阶段二交给 GPT 的 Part A 调优与四篇全量指导书（双通道作者指标补全、L3 预印本回退增强与可选 GROBID） |
+| [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](docs/LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二交给 DeepSeek 的 Part B 调优与四篇全量指导书（段落真值归位、`T2` 触发收敛、会士变体核验与汇总漏斗） |
+| [docs/LAB_PART_A_GPT.md](docs/LAB_PART_A_GPT.md) | 阶段一 Part A 实验指导书（已完成归档） |
+| [docs/LAB_PART_B_DEEPSEEK.md](docs/LAB_PART_B_DEEPSEEK.md) | 阶段一 Part B 实验指导书（已完成归档） |
 | `src/citeprobe/contracts.py` | 已冻结的 Pydantic v2 全链路数据契约与硬约束校验器 |
 | `src/citeprobe/infra/` | 共享底座：`SQLiteCache`、`LLMClient` 与 `CorpusStore` |
 | `src/citeprobe/part_a/` | Part A 独占实现目录，由 GPT 维护 |
