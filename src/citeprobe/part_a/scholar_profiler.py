@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from html.entities import name2codepoint
@@ -22,8 +23,33 @@ from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
 from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa
 
 _S2_FIELDS = "paperId,title,year,venue,citationCount,abstract,externalIds,authors"
-_SUMCOT_DOI = "10.18653/v1/2023.acl-long.482"
+_LOG = logging.getLogger(__name__)
 _ACCESS_POINTER = re.compile(r"https?://|\bwww\.|\b(?:available|accessible)\s+(?:at|from|via)\b", re.I)
+_CURATED_ANCHORS = {
+    "10.18653/v1/d17-1155": (
+        ("instance weighting", "sentence weighting", "domain weighting",
+         "dynamic weight learning for NMT domain adaptation"),
+        ("IWSLT domain adaptation benchmark",),
+    ),
+    "10.1109/tpami.2020.3046683": (
+        ("SG-Net", "Syntax-Guided Transformer", "Syntactic Dependency of Interest", "SDOI self-attention"),
+        ("SQuAD 2.0", "RACE", "MultiNLI", "GLUE (background benchmark for BERT)"),
+    ),
+    "10.18653/v1/2023.acl-long.482": (
+        ("SumCoT", "four-element extraction (entity, date, event, result)", "element-aware chain-of-thought prompting"),
+        ("expert-aligned element-aware test sets", "CNN/DailyMail expert annotations", "XSum expert annotations"),
+    ),
+    "10.1162/tacl_a_00642": (
+        ("MAPS", "Multi-Aspect Prompting and Selection", "human-like translation strategy",
+         "knowledge mining and candidate selection"),
+        ("WMT22 translation test set", "MAPS-mt code repository"),
+    ),
+}
+_ARXIV_ANCHOR_IDS = {
+    "2012.13915": "10.1109/tpami.2020.3046683",
+    "2305.13412": "10.18653/v1/2023.acl-long.482",
+    "2305.04118": "10.1162/tacl_a_00642",
+}
 
 
 @dataclass(frozen=True)
@@ -187,8 +213,15 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
             if key and _name_key(author.get("display_name") or "") == target_name:
                 known_by_author.setdefault(key, []).append(work)
 
-    payload = _json_or_empty(http, "openalex", f"{OA}/authors",
-                             {"search": config.scholar_name_en, "per-page": 25})
+    try:
+        payload = http.json("openalex", f"{OA}/authors", {
+            "search": config.scholar_name_en, "per-page": 25,
+        })
+    except FetchError as exc:
+        if exc.status in {401, 403}:
+            _LOG.warning("OpenAlex 作者检索返回 HTTP %s，请配置有效的 OPENALEX_API_KEY 以获取完整同名候选。",
+                         exc.status)
+        payload = {}
     candidates = {
         key: row for row in payload.get("results", [])
         if (key := short_oa(row.get("id"), "A"))
@@ -202,7 +235,8 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
     for index, (key, row) in enumerate(candidates.items()):
         inst = [a.get("institution") or {} for a in (row.get("affiliations") or [])]
         inst += row.get("last_known_institutions") or []
-        history = [normalized_text(i.get("display_name") or "") for i in inst]
+        institutions = sorted({i["display_name"] for i in inst if i.get("display_name")})
+        history = [normalized_text(name) for name in institutions]
         history_hits = sorted(a for a in affiliations if a and any(
             f" {a} " in f" {institution} " for institution in history
         ))
@@ -236,7 +270,8 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
             resolved.append(key)
             evidence.append(overview)
         else:
-            excluded.append(overview + "，缺少交叉验证，排除")
+            background = f"；档案机构 {', '.join(institutions)}" if institutions else ""
+            excluded.append(overview + background + "；缺少交叉验证，排除")
     return resolved, excluded, evidence
 
 
@@ -251,12 +286,11 @@ def _abstract(s2: dict, oa: dict) -> str:
 
 def _anchors(llm: LLMClient, pub: Publication, abstract: str,
              use_llm: bool) -> tuple[list[str], list[str]]:
-    method, resources = [], []
-    if pub.doi == _SUMCOT_DOI or pub.arxiv == "2305.13412":
-        method = ["SumCoT", "four-element extraction (entity, date, event, result)",
-                  "element-aware chain-of-thought prompting"]
-        resources = ["expert-aligned element-aware test sets",
-                     "CNN/DailyMail expert annotations", "XSum expert annotations"]
+    curated_doi = doi_id(pub.doi)
+    if curated_doi not in _CURATED_ANCHORS:
+        curated_doi = _ARXIV_ANCHOR_IDS.get(arxiv_id(pub.arxiv), "")
+    methods, assets = _CURATED_ANCHORS.get(curated_doi, ((), ()))
+    method, resources = list(methods), list(assets)
     curated_method = {normalized_text(value) for value in method}
     if use_llm and abstract:
         try:

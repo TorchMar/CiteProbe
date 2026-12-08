@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup, Tag
 
@@ -25,6 +26,8 @@ _NUMERIC_MARKERS = re.compile(r"\[\s*\d+(?:\s*(?:[,;–—−-])\s*\d+)*\s*\]")
 _NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d+)\]\s*|(\d+)[.)]\s+(?=[A-Z]))")
 _DASH = re.compile(r"\s*[–—−-]\s*")
 _WORD_BREAK = re.compile(r"(?<=[A-Za-z])[-\u00ad]\s*\n\s*(?=[a-z])")
+_TEI = "{http://www.tei-c.org/ns/1.0}"
+_XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
 
 
 def _clean(text: str) -> str:
@@ -134,6 +137,59 @@ def _bib_keys(node: Tag) -> set[str]:
                 value = urlsplit(value).fragment
             refs.extend(unquote(value).split())
     return {key.lstrip("#") for key in refs}
+
+
+def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
+                     default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+    try:
+        document = ElementTree.fromstring(xml)
+    except ElementTree.ParseError:
+        return [], []
+    body = document.find(f"{_TEI}text/{_TEI}body")
+    if body is None:
+        return [], []
+
+    bibliography = {}
+    for reference in document.iter(f"{_TEI}biblStruct"):
+        identifier = reference.get(_XML_ID)
+        # Publication dates in GROBID are often attributes without text.
+        text = _clean(" ".join((*reference.itertext(),
+                                *(date.get("when", "") for date in reference.iter(f"{_TEI}date")))))
+        if identifier and _matches_reference(text, work):
+            bibliography[identifier] = text
+
+    paragraphs, slices = [], []
+    primary_reference = next(iter(bibliography.values()), "")
+    author_year = _author_year_pattern(work, primary_reference, default_surname)
+
+    def read(node: ElementTree.Element, section: str) -> None:
+        heading = node.find(f"{_TEI}head")
+        if heading is not None:
+            section = _clean("".join(heading.itertext())) or section
+        if node.tag not in {f"{_TEI}p", f"{_TEI}ab"}:
+            for child in node:
+                read(child, section)
+            return
+        text = _clean("".join(node.itertext()))
+        if not text:
+            return
+        paragraph = DocParagraph(para_idx=len(paragraphs), section_title=section, text=text)
+        paragraphs.append(paragraph)
+        refs = [ref for ref in node.iter(f"{_TEI}ref") if ref.get("type") == "bibr"]
+        anchors = {}
+        for ref in refs:
+            marker = _clean("".join(ref.itertext()))
+            for target in ref.get("target", "").split():
+                if marker and (reference := bibliography.get(target.lstrip("#"))):
+                    anchors.setdefault(marker, reference)
+        for marker, reference in anchors.items():
+            _append_slice(paragraph, marker, reference, slices, document_id)
+        if not anchors and not any(ref.get("target") for ref in refs):
+            _append_slice(paragraph, _fallback_anchor(text, work, author_year),
+                          primary_reference, slices, document_id)
+
+    read(body, "")
+    return paragraphs, slices
 
 
 def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
@@ -268,6 +324,18 @@ def _pdf_structure(blocks: list[str]) -> tuple[list[DocParagraph], list[str]]:
             continue
         text = _clean(" ".join(lines))
         if text:
+            if paragraphs and paragraphs[-1].section_title == section:
+                previous = paragraphs[-1]
+                if re.search(r"[A-Za-z]{2}-$", previous.text) and re.match(r"[a-z]{2}", text):
+                    previous.text = previous.text[:-1] + text
+                    continue
+                numeric_wrap = (re.search(r"\[\s*\d[\d\s,;–—−-]*$", previous.text)
+                                and re.match(r"[\d,;–—−\s-]+\]", text))
+                year_wrap = (re.search(r"\([^()]{0,150}\b(?:19|20)\d\d[a-z]?\s*;\s*$", previous.text)
+                             and re.match(r"[^()]{0,150}\b(?:19|20)\d\d[a-z]?\)", text))
+                if numeric_wrap or year_wrap:
+                    previous.text += " " + text
+                    continue
             paragraphs.append(DocParagraph(para_idx=len(paragraphs), section_title=section, text=text))
     return paragraphs, references
 
@@ -303,10 +371,12 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
             for number, ref in numeric.items():
                 if _label_matches(marker[0], number):
                     hits.setdefault(marker[0], ref)
-        if hits:
-            for anchor, entry in hits.items():
-                _append_slice(paragraph, anchor, entry, slices, document_id)
-        else:
+        if author_year:
+            for match in author_year.finditer(paragraph.text):
+                hits.setdefault(match[0], bibliography)
+        if not hits:
             anchor = _fallback_anchor(paragraph.text, work, author_year)
-            _append_slice(paragraph, anchor, bibliography, slices, document_id)
+            hits[anchor] = bibliography
+        for anchor, entry in hits.items():
+            _append_slice(paragraph, anchor, entry, slices, document_id)
     return paragraphs, slices

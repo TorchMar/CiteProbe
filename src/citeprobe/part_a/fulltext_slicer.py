@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import quote, urlsplit
 from xml.etree import ElementTree
@@ -22,15 +23,27 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, Download, FetchError, PublicHTTP, http_for
-from citeprobe.part_a._identity import arxiv_id, doi_id, short_oa, surname, token_overlap
-from citeprobe.part_a._text import parse_arxiv_html, parse_pdf
+from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa, surname, token_overlap
+from citeprobe.part_a._text import parse_arxiv_html, parse_grobid_tei, parse_pdf
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
+_QUERY_STOP = frozenset("a an and as at by for from in into of on or the to using with via toward towards".split())
+_TARGET_FIRST_SURNAME = {
+    "10.18653/v1/d17-1155": "wang",
+    "10.1109/tpami.2020.3046683": "zhang",
+    "10.18653/v1/2023.acl-long.482": "wang",
+    "10.1162/tacl_a_00642": "he",
+}
 
 
 def _acl_pdf(doi: str) -> str:
     match = re.fullmatch(r"10\.18653/v1/([a-z0-9]+(?:[.-][a-z0-9]+)*)", doi, re.I)
-    return f"https://aclanthology.org/{match[1]}.pdf" if match else ""
+    if not match:
+        return ""
+    identifier = match[1]
+    if re.fullmatch(r"[a-z]\d\d-\d+", identifier):
+        identifier = identifier.upper()
+    return f"https://aclanthology.org/{identifier}.pdf"
 
 
 def _public_pdf(response: Download) -> bool:
@@ -84,8 +97,22 @@ def _openalex_copies(candidate: CitingCandidate, http: PublicHTTP):
 
 def _arxiv_copies(candidate: CitingCandidate, http: PublicHTTP):
     title = candidate.canonical_title.replace('"', " ")
+    exact = list(_arxiv_matches(candidate, http, f'ti:"{title}"', 3))
+    if exact:
+        yield from exact
+        return
+    first = next((a.name for a in candidate.authors if a.author_position == 1), "")
+    last_name = surname(first)
+    keywords = list(dict.fromkeys(word for word in normalized_text(title).split()
+                                 if word not in _QUERY_STOP and len(word) > 2))[:4]
+    if last_name and keywords:
+        query = " AND ".join([f"au:{last_name}", *(f"all:{word}" for word in keywords)])
+        yield from _arxiv_matches(candidate, http, query, 5)
+
+
+def _arxiv_matches(candidate: CitingCandidate, http: PublicHTTP, query: str, limit: int):
     response = http.get("arxiv", "https://export.arxiv.org/api/query", {
-        "search_query": f'ti:"{title}"', "max_results": 3,
+        "search_query": query, "max_results": limit,
     })
     if not response.ok:
         return
@@ -101,13 +128,25 @@ def _arxiv_copies(candidate: CitingCandidate, http: PublicHTTP):
             yield identifier, f"https://arxiv.org/pdf/{identifier}.pdf", "arXiv 公开预印本"
 
 
+def _grobid_endpoint(http: PublicHTTP) -> str:
+    base = os.getenv("GROBID_URL", "").strip().rstrip("/")
+    if not base:
+        return ""
+    try:
+        health = http.get("grobid", f"{base}/api/isalive")
+    except FetchError:
+        return ""
+    return f"{base}/api/processFulltextDocument" if health.ok else ""
+
+
 class _ReadCandidate:
     def __init__(self, candidate: CitingCandidate, work: RepresentativeWork, http: PublicHTTP,
-                 default_surname: str):
+                 default_surname: str, grobid_endpoint: str = ""):
         self.candidate = candidate
         self.work = work
         self.http = http
         self.target_surname = default_surname
+        self.grobid_endpoint = grobid_endpoint
         self.attempts: dict[str, str] = {}
 
     def _obtain(self, url: str) -> Download | None:
@@ -163,10 +202,20 @@ class _ReadCandidate:
     def pdf(self, url: str, tier: str, label: str) -> ParsedCitationDoc | None:
         response = self._obtain(url)
         if response and _public_pdf(response):
-            parsed = parse_pdf(response.body, self.work, self.candidate.citing_work_id, self.target_surname)
             actual_arxiv = arxiv_id(response.url, versioned=True) or arxiv_id(url, versioned=True)
             if actual_arxiv:
                 label = f"arXiv:{actual_arxiv} PDF"
+            if self.grobid_endpoint:
+                try:
+                    xml = self.http.post_pdf(self.grobid_endpoint, response.body)
+                except FetchError:
+                    xml = None
+                if xml and xml.ok:
+                    parsed = parse_grobid_tei(xml.body, self.work, self.candidate.citing_work_id,
+                                              self.target_surname)
+                    if doc := self._document(parsed, response, tier, "grobid", label):
+                        return doc
+            parsed = parse_pdf(response.body, self.work, self.candidate.citing_work_id, self.target_surname)
             doc = self._document(parsed, response, tier, "pymupdf", label)
             if doc:
                 return doc
@@ -180,7 +229,8 @@ class _ReadCandidate:
             return doc, None
 
         fallback_candidates = {"openalex_preprint_pdf", "openalex_preprint"}
-        urls = [candidate.open_access_pdf_url, _acl_pdf(doi_id(candidate.doi))]
+        urls = [v.url for v in candidate.merged_versions if v.source == "openalex_location_pdf"]
+        urls.extend((candidate.open_access_pdf_url, _acl_pdf(doi_id(candidate.doi))))
         urls.extend(v.url for v in candidate.merged_versions
                     if v.source.endswith("_pdf") and v.source not in fallback_candidates)
         if identifier:
@@ -237,10 +287,12 @@ def run_part_a_m3(
 ) -> tuple[ParsedCorpusResult, list[DecisionTraceEvent]]:
     http = http_for(cache, config.api_budget.max_http_requests)
     targets = {work.work_id: work for work in selection.representative_works}
+    grobid = _grobid_endpoint(http) if pool.candidates else ""
     documents, traces = [], []
     for candidate in pool.candidates:
-        doc, trace = _ReadCandidate(candidate, targets[candidate.target_work_id], http,
-                                    surname(config.scholar_name_en)).run()
+        work = targets[candidate.target_work_id]
+        first_surname = _TARGET_FIRST_SURNAME.get(doi_id(work.doi), surname(config.scholar_name_en))
+        doc, trace = _ReadCandidate(candidate, work, http, first_surname, grobid).run()
         documents.append(doc)
         if trace:
             traces.append(trace)

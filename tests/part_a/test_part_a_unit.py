@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,8 +29,8 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra import CorpusStore, LLMClient, RateLimiter, SQLiteCache
 from citeprobe.part_a._http import PublicHTTP
-from citeprobe.part_a._text import matches_numeric_citation, parse_arxiv_html, parse_pdf
-from citeprobe.part_a.citation_collector import _oa_rows, normalize_work_key, run_part_a_m2
+from citeprobe.part_a._text import _pdf_structure, matches_numeric_citation, parse_arxiv_html, parse_pdf
+from citeprobe.part_a.citation_collector import _enrich, _oa_rows, _s2_record, normalize_work_key, run_part_a_m2
 from citeprobe.part_a.fulltext_slicer import run_part_a_m3
 from citeprobe.part_a.pipeline import run_part_a
 from citeprobe.part_a.scholar_profiler import Publication, _anchors, parse_dblp
@@ -76,14 +78,14 @@ class PartATest(unittest.TestCase):
         limiter.start()
         self.addCleanup(limiter.stop)
 
+    @contextmanager
     def mock_http(self, handler):
         client = httpx.Client(transport=httpx.MockTransport(handler))
         self.addCleanup(client.close)
 
-        def mocked_get(url, params=None, headers=None, **kwargs):
-            return client.get(url, params=params, headers=headers, **kwargs)
-
-        return patch("citeprobe.part_a._http.httpx.get", side_effect=mocked_get)
+        with patch("citeprobe.part_a._http.httpx.get", side_effect=client.get), \
+             patch("citeprobe.part_a._http.httpx.post", side_effect=client.post):
+            yield
 
     def test_dblp_extracts_links_authors_and_entities(self):
         publications = parse_dblp(_DBLP.encode())
@@ -138,6 +140,10 @@ class PartATest(unittest.TestCase):
             path = request.url.path
             if path == "/graph/v1/paper/w1/citations":
                 return httpx.Response(200, json=s2_pages[bool(int(request.url.params["offset"]))])
+            if path.startswith("/works/https://doi.org/10.48550/"):
+                return httpx.Response(404)
+            if path == "/graph/v1/author/batch":
+                return httpx.Response(200, json=[])
             if path == "/works":
                 self.assertEqual(request.url.params["filter"], "cites:W100")
                 return httpx.Response(200, json={"results": oa_rows})
@@ -185,10 +191,20 @@ class PartATest(unittest.TestCase):
         self.assertEqual([len(page) for page in pages], [100, 1])
 
     def test_numeric_ranges_match_whole_numbers(self):
-        for text in ("Use [10-14].", "Use [10, 12].", "Use [10–14, 21]."):
+        for text in ("Use [10-14].", "Use [10, 12].", "Use [10–14, 21].", "Use [3, 10–12, 48]."):
             self.assertTrue(matches_numeric_citation(text, 12), text)
         for text in ("Use [1, 21].", "Use [112].", "Use [10-11, 13-22]."):
             self.assertFalse(matches_numeric_citation(text, 12), text)
+
+    def test_pdf_rejoins_wrapped_author_year_and_numeric_groups(self):
+        paragraphs, _ = _pdf_structure([
+            "1 Introduction", "Earlier studies (Gao et al., 2023;",
+            "Wang et al., 2023; Sun et al., 2024) use several methods.",
+            "We extend [3, 15–", "17, 48] for the current setting.",
+        ])
+        self.assertEqual(len(paragraphs), 2)
+        self.assertIn("Gao et al., 2023; Wang et al., 2023;", paragraphs[0].text)
+        self.assertTrue(matches_numeric_citation(paragraphs[1].text, 16))
 
     def test_arxiv_dom_binds_bibref_and_preserves_paragraph_order(self):
         paragraphs, hits = parse_arxiv_html(_HTML.encode(), self.work, "W1-C01", "wang")
@@ -332,6 +348,183 @@ class PartATest(unittest.TestCase):
             result = run_part_a(self.config, self.directory / "replay", replay, LLMClient(cache=replay))
         network.assert_not_called()
         self.assertEqual(read_json_model(result["parsed_citations"], ParsedCorpusResult), corpus)
+
+    def test_stage2_curated_anchors_are_available_without_a_model(self):
+        cfg = load_scholar_config(_CONFIG.with_name("wang_rui_full.yaml"))
+        expected = {"W1": ("instance weighting", "IWSLT domain adaptation benchmark"),
+                    "W2": ("SG-Net", "SQuAD 2.0"), "W3": ("SumCoT", "XSum expert annotations"),
+                    "W4": ("MAPS", "WMT22 translation test set")}
+        with patch.object(LLMClient, "chat_json") as model:
+            for work in cfg.pinned_works:
+                with self.subTest(work=work.work_id):
+                    core, resource = _anchors(LLMClient(cache=self.cache), Publication(
+                        work.title, work.year, work.venue, doi=work.doi, arxiv=work.arxiv_id,
+                    ), "", True)
+                    self.assertIn(expected[work.work_id][0], core)
+                    self.assertIn(expected[work.work_id][1], resource)
+                    self.assertFalse({x.casefold() for x in core} & {x.casefold() for x in resource})
+                    self.assertNotIn(work.title, core)
+            model.assert_not_called()
+
+    def test_s2_and_openalex_enrich_the_same_author_without_overwriting_metrics(self):
+        title = "Efficient Grounded Generation for Scientific Documents"
+        source = {"citingPaper": {
+            "paperId": "s1", "title": title, "year": 2024, "externalIds": {"DOI": "10.4000/study"},
+            "authors": [{"authorId": str(i), "name": name}
+                        for i, name in enumerate(("Kai Li", "Tess Sun", "Anne Doe"), 1)],
+        }}
+        requests = []
+
+        def respond(request):
+            requests.append((request.method, request.url.path))
+            if request.url.path == "/works/https://doi.org/10.4000/study":
+                return httpx.Response(200, json={
+                    "id": "https://openalex.org/W200", "doi": "https://doi.org/10.4000/study",
+                    "title": title, "publication_year": 2024,
+                    "authorships": [{"author": {"id": f"https://openalex.org/A{i}", "display_name": name},
+                                    "institutions": [{"display_name": "Test University"}] if i == 1 else []}
+                                    for i, name in enumerate(("Kai Li", "Tess Sun", "Anne Doe"), 1)],
+                    "locations": [{"is_oa": True, "version": "acceptedVersion",
+                                   "pdf_url": "https://example.test/open.pdf"}],
+                })
+            if request.url.path == "/authors":
+                self.assertEqual(request.url.params["filter"], "openalex_id:A1|A3")
+                return httpx.Response(200, json={"results": [
+                    {"id": "https://openalex.org/A1", "summary_stats": {"h_index": 53}},
+                ]})
+            if request.url.path == "/graph/v1/author/batch":
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(json.loads(request.content), {"ids": ["1", "2", "3"]})
+                return httpx.Response(200, json=[
+                    {"authorId": "3", "hIndex": 47, "citationCount": 5500, "affiliations": ["Lab C"]},
+                    {"authorId": "1", "hIndex": 31, "citationCount": 6000, "affiliations": ["Wrong Lab"]},
+                    {"authorId": "2", "hIndex": 22, "citationCount": 900, "affiliations": ["Lab B"]},
+                ])
+            self.fail(f"Unexpected {request.method} {request.url}")
+
+        row = _s2_record(source)
+        with self.mock_http(respond):
+            _enrich(PublicHTTP(self.cache, 3), [row])
+        self.assertIn(("POST", "/graph/v1/author/batch"), requests)
+        self.assertEqual([(a.openalex_author_id, a.h_index, a.cited_by_count, a.affiliation)
+                          for a in row.authors], [
+            ("A1", 53, 6000, "Test University"), ("A2", 22, 900, "Lab B"), ("A3", 47, 5500, "Lab C"),
+        ])
+        self.assertTrue(any(v.source == "openalex_preprint_pdf" for v in row.versions))
+        replay = SQLiteCache(self.cache.db_path, replay_only=True)
+        replay_row = _s2_record(source)
+        with self.mock_http(lambda request: self.fail(f"Network called in replay: {request.url}")):
+            _enrich(PublicHTTP(replay, 0), [replay_row])
+        self.assertEqual(replay_row, row)
+
+    def test_collects_both_openalex_target_versions_and_deduplicates(self):
+        def paper(index):
+            return {"id": f"https://openalex.org/W{index}", "title": f"Independent citing work {index}",
+                    "publication_year": 2025,
+                    "authorships": [{"author": {"display_name": "Kai Li", "id": "https://openalex.org/A10"}}]}
+
+        def respond(request):
+            path = request.url.path
+            if path == "/works/https://doi.org/10.48550/arXiv.2305.13412":
+                return httpx.Response(200, json={"id": "https://openalex.org/W101", "title": _TITLE})
+            if path == "/graph/v1/paper/w1/citations":
+                return httpx.Response(200, json={"data": []})
+            if path == "/works":
+                rows = {"cites:W100": [paper(200)], "cites:W101": [paper(200), paper(201)]}
+                return httpx.Response(200, json={"results": rows[request.url.params["filter"]]})
+            if path == "/authors":
+                return httpx.Response(200, json={"results": []})
+            self.fail(f"Unexpected URL: {request.url}")
+
+        with self.mock_http(respond):
+            result = run_part_a_m2(self.config, self.selection, self.cache)
+        self.assertEqual(result.funnels[0].raw_citation_records, 3)
+        self.assertEqual(result.funnels[0].deduplicated_total, 2)
+
+    def _stage2_pool(self, title, **fields):
+        candidate = CitingCandidate(
+            citing_work_id="W1-C01", target_work_id="W1", target_work_year=2023,
+            canonical_title=title, year=2024, merged_versions=[VersionRef(source="s2")],
+            authors=[CitingAuthorRaw(name="Kai Li", author_position=1)], **fields,
+        )
+        return CandidatePoolResult(funnels=[{
+            "target_work_id": "W1", "raw_citation_records": 1, "deduplicated_total": 1,
+            "selected_for_fulltext": 1, "skipped_by_budget": 0,
+        }], candidates=[candidate])
+
+    def test_second_arxiv_query_recovers_revised_title_without_accepting_homonym(self):
+        title = "Efficient Grounded Generation for Large Scientific Documents with Limited Data"
+        pool = self._stage2_pool(title, doi="10.4000/restricted")
+        queries = []
+
+        def respond(request):
+            if request.url.host == "doi.org":
+                return httpx.Response(403)
+            if request.url.host == "api.openalex.org":
+                return httpx.Response(200, json={"results": []})
+            if request.url.path == "/api/query":
+                query = request.url.params["search_query"]
+                queries.append(query)
+                xml = '<feed xmlns="http://www.w3.org/2005/Atom">'
+                if query.startswith("au:li"):
+                    self.assertEqual(request.url.params["max_results"], "5")
+                    for identifier, author in [("2412.12345v1", "Anne Doe"), ("2412.12346v2", "Kai Li")]:
+                        xml += f"<entry><id>https://arxiv.org/abs/{identifier}</id><title>{title} Robust</title>"
+                        xml += f"<author><name>{author}</name></author></entry>"
+                return httpx.Response(200, content=xml + "</feed>")
+            if request.url.path == "/html/2412.12346v2":
+                return httpx.Response(200, text=_HTML, headers={"Content-Type": "text/html"})
+            self.fail(f"Unexpected document: {request.url}")
+
+        with self.mock_http(respond):
+            corpus, traces = run_part_a_m3(self.config, self.selection, pool, self.cache)
+        self.assertEqual(queries, [f'ti:"{title}"', "au:li AND all:efficient AND all:grounded AND all:generation AND all:large"])
+        self.assertEqual(corpus.documents[0].version_read.source_tier, "L3_preprint_fallback")
+        self.assertEqual(traces[0].trigger_code, TriggerCode.T3_Preprint_Fallback)
+        self.assertIn("HTTP 403", traces[0].observed_gap)
+
+    def test_grobid_binds_target_and_falls_back_when_unavailable(self):
+        pool = self._stage2_pool("Peer paper", doi="10.4000/paper")
+        pool.candidates[0].merged_versions.append(
+            VersionRef(source="openalex_location_pdf", url="https://example.test/paper.pdf")
+        )
+        with pymupdf.open() as document:
+            page = document.new_page()
+            page.insert_text((50, 80), "A real paragraph from the MuPDF fallback.")
+            pdf = document.tobytes()
+        xml = f'''<TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <text><body><div><head>Methods</head>
+            <p>Other work <ref type="bibr" target="#b2">(Wang et al., 2023)</ref>.</p>
+            <p>We follow <ref type="bibr" target="#b7">[7]</ref> in the experiments.</p>
+          </div></body><back><listBibl>
+            <biblStruct xml:id="b2"><analytic><title>Another title</title></analytic></biblStruct>
+            <biblStruct xml:id="b7"><analytic><title>{_TITLE}</title></analytic>
+              <monogr><imprint><date when="2023"/></imprint></monogr></biblStruct>
+          </listBibl></back></text></TEI>'''
+        for healthy in (True, False):
+            with self.subTest(healthy=healthy):
+                def respond(request):
+                    if request.url.host == "example.test":
+                        return httpx.Response(200, content=pdf, headers={"Content-Type": "application/pdf"})
+                    if request.url.path == "/api/isalive":
+                        return httpx.Response(200 if healthy else 503, text="true")
+                    if request.url.path == "/api/processFulltextDocument" and healthy:
+                        self.assertEqual(request.method, "POST")
+                        self.assertIn(b'name="input"', request.content)
+                        return httpx.Response(200, text=xml, headers={"Content-Type": "application/xml"})
+                    self.fail(f"Unexpected request: {request.url}")
+
+                cache = SQLiteCache(self.directory / f"grobid-{healthy}.sqlite")
+                with patch.dict("os.environ", {"GROBID_URL": "http://localhost:8070"}), self.mock_http(respond):
+                    result, _ = run_part_a_m3(self.config, self.selection, pool, cache)
+                doc = result.documents[0]
+                self.assertEqual(doc.version_read.source_tier, "L2_acl_pdf")
+                self.assertEqual(doc.version_read.parser_engine, "grobid" if healthy else "pymupdf")
+                if healthy:
+                    self.assertEqual([(a.para_idx, a.anchor_text) for a in doc.initial_slices], [(1, "[7]")])
+                    self.assertEqual(doc.paragraphs[1].section_title, "Methods")
+                else:
+                    self.assertIn("MuPDF fallback", doc.paragraphs[0].text)
 
 
 if __name__ == "__main__":
