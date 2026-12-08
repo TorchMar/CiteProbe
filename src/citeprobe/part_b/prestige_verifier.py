@@ -16,7 +16,12 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+from bs4 import BeautifulSoup
 
 from citeprobe.contracts import (
     AuthorRole,
@@ -26,7 +31,7 @@ from citeprobe.contracts import (
     NotableAuthor,
     TriggerCode,
 )
-from citeprobe.infra.cache import SQLiteCache
+from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 
 _WS_RE = re.compile(r"\s+")
 
@@ -37,6 +42,13 @@ _CITED_BY_THRESHOLD = 5000
 
 def _norm(name: str) -> str:
     return _WS_RE.sub(" ", name or "").strip().lower()
+
+
+def _name_key(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name.casefold())
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    normalized = normalized.replace("-", "").replace(".", "")
+    return " ".join(part for part in normalized.split() if len(part) > 1)
 
 
 def _load_snapshot(path: Path) -> dict:
@@ -56,7 +68,8 @@ def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None
     h_index = author.h_index or 0
     for scholar in scholars:
         names = [scholar.get("name", "")] + list(scholar.get("aliases", []))
-        if any(_norm(n) == author_name for n in names):
+        normalized_name = _name_key(author.name)
+        if any(_norm(n) == author_name or (len(normalized_name.split()) >= 2 and _name_key(n) == normalized_name) for n in names):
             keywords = [k.strip().lower() for k in scholar.get("affiliation_keywords", [])]
             needs_review = False
             if keywords:
@@ -138,6 +151,43 @@ def _openalex_author_url(author: CitingAuthorRaw) -> str:
     return f"https://openalex.org/authors?search={search}"
 
 
+def _verify_official_homepage(author: CitingAuthorRaw, cache: SQLiteCache) -> tuple[str, str, str] | None:
+    """Verify a title only on an explicitly supplied academic homepage."""
+    if (author.h_index or 0) < 45 and (author.cited_by_count or 0) < 8000:
+        return None
+    match = re.search(r"https://[^\s,;]+", author.affiliation)
+    if not match:
+        return None
+    url = match.group().rstrip("./)")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not (host.endswith((".edu", ".org")) or re.search(r"\.ac\.[a-z]{2}$", host)):
+        return None
+    key = cache.make_key(url)
+    try:
+        cached = cache.get("official_homepage", key)
+    except CacheMissInReplayError:
+        return None
+    if cached is None:
+        try:
+            response = httpx.get(url, timeout=15, follow_redirects=False)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            return None
+        cached = {"text": BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True)}
+        cache.set("official_homepage", key, cached)
+    page = cached.get("text", "")
+    if _norm(author.name) not in _norm(page):
+        return None
+    title = re.search(r"\b(?:ACL|IEEE|ACM|AAAI|ISCA)\s+Fellow\b|(?:中国科学院|中国工程院)院士", page, re.IGNORECASE)
+    if not title:
+        return None
+    snippet = page[max(0, title.start()-200):title.end()+200]
+    if _norm(author.name) not in _norm(snippet):
+        return None
+    return url, title.group(), snippet
+
+
 def verify_notable_authors(
     candidate: CitingCandidate,
     fellows_snapshot_path: Path,
@@ -148,7 +198,6 @@ def verify_notable_authors(
     Must enforce R3 (team_phrasing_required=True for all co-authored papers) and
     record T4 trace events for every accepted notable author.
     """
-    del cache  # snapshot is a small static file; read it directly (kept in signature for contract stability).
     snapshot = _load_snapshot(fellows_snapshot_path)
     scholars: list[dict] = snapshot.get("scholars", [])
     total_authors = len(candidate.authors)
@@ -175,7 +224,7 @@ def verify_notable_authors(
                     author_role=role,
                     affiliation=author.affiliation,
                     honor_title=honor,
-                    verification_source_type="static_fellow_snapshot",
+                    verification_source_type=matched.get("verification_source_type", "static_fellow_snapshot"),
                     verification_url=url,
                     verification_snippet=snippet,
                     team_phrasing_required=team_phrasing,
@@ -190,6 +239,14 @@ def verify_notable_authors(
             author.cited_by_count is not None and author.cited_by_count >= _CITED_BY_THRESHOLD
         )
         if high_h or high_cite:
+            homepage = _verify_official_homepage(author, cache)
+            if homepage:
+                url, honor, snippet = homepage
+                notable.append(NotableAuthor(name=author.name, author_role=role, affiliation=author.affiliation,
+                    honor_title=honor, verification_source_type="official_homepage", verification_url=url,
+                    verification_snippet=snippet, team_phrasing_required=team_phrasing))
+                traces.append(_make_t4_trace(candidate, author, role, honor, url))
+                continue
             honor = "高指标活跃学者（未命中本地会士快照）"
             url = _openalex_author_url(author)
             notable.append(

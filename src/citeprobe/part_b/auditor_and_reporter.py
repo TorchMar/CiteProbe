@@ -79,6 +79,11 @@ def _strip_think_and_fences(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _coverage_total(stats: CoverageStats) -> dict:
+    fields = [name for name in WorkCoverageBreakdown.model_fields if name != "target_work_id"]
+    return {"target_work_id": "合计", **{name: sum(getattr(b, name) for b in stats.per_work) for name in fields}}
+
+
 def _compute_coverage_stats(
     selection: WorkSelectionResult,
     pool: CandidatePoolResult,
@@ -238,7 +243,8 @@ class RestraintAuditor:
                 if na.team_phrasing_required:
                     names.add(na.name)
         for name in names:
-            for m in re.finditer(re.escape(name), report_text):
+            pattern = re.escape(name).replace(r"\-", "-?")
+            for m in re.finditer(pattern, report_text, flags=re.IGNORECASE):
                 start = max(0, m.start() - 25)
                 end = min(len(report_text), m.end() + 25)
                 window = report_text[start:end]
@@ -561,6 +567,9 @@ def _render_markdown(
             f"{b.resource_reuse_only_count} | {b.background_filtered_count} | "
             f"{b.negative_filtered_count} | {b.unknown_no_fulltext_count} |"
         )
+    if len(stats.per_work) > 1:
+        totals = _coverage_total(stats)
+        coverage_lines.append("| " + " | ".join(str(value) for value in totals.values()) + " |")
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
     evidence_lines = ["## 证据表\n", "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 高声望学者 |", "|---|---|---|---|---|---|---|"]
@@ -749,7 +758,8 @@ def _render_html(
         scholar_zh=config.scholar_name_zh,
         scholar_en=config.scholar_name_en,
         generated_at=stats.generated_at,
-        breakdowns=[b.model_dump(mode="json") for b in stats.per_work],
+        breakdowns=[b.model_dump(mode="json") for b in stats.per_work]
+        + ([_coverage_total(stats)] if len(stats.per_work) > 1 else []),
         body_html=Markup(_md_to_html(report_body)),
         records=records_view,
         traces=traces_view,
