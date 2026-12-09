@@ -21,7 +21,7 @@ from citeprobe.contracts import (
     WorkSelectionResult,
 )
 from citeprobe.infra import SQLiteCache
-from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
+from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
     arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
 )
@@ -88,7 +88,7 @@ def _s2_record(row: dict) -> _Citation | None:
     doi = doi_id(ids.get("DOI"))
     id_arxiv = arxiv_id(ids.get("ArXiv")) or arxiv_id(doi)
     doi = "" if arxiv_id(doi) else doi
-    pdf = (paper.get("openAccessPdf") or {}).get("url") or ""
+    pdf = safe_source_url((paper.get("openAccessPdf") or {}).get("url") or "", reject_signed=True)
     venue = paper.get("venue") or ""
     published = bool((doi or venue) and not re.search(r"\barxiv\b|\bcorr\b", venue, re.I))
     refs = []
@@ -119,7 +119,7 @@ def _oa_record(paper: dict) -> _Citation | None:
     published = paper.get("type") not in {"preprint", "posted-content"} and bool(
         doi or primary.get("version") == "publishedVersion"
     )
-    oa_url = paper.get("id") or ""
+    oa_url = safe_source_url(paper.get("id") or "")
     refs = [VersionRef(source="openalex", url=oa_url, year=year, doi=doi, venue=venue)] if oa_url else []
     authors = _position_authors([
         ((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "",
@@ -133,7 +133,8 @@ def _oa_record(paper: dict) -> _Citation | None:
     pdf = ""
     locations = [paper.get("best_oa_location") or {}, primary, *(paper.get("locations") or [])]
     for loc in locations:
-        landing, copy_pdf = loc.get("landing_page_url") or "", loc.get("pdf_url") or ""
+        landing = safe_source_url(loc.get("landing_page_url") or "", reject_signed=True)
+        copy_pdf = safe_source_url(loc.get("pdf_url") or "", reject_signed=True)
         copy_arxiv = arxiv_id(landing) or arxiv_id(copy_pdf)
         id_arxiv = id_arxiv or copy_arxiv
         preprint = is_preprint_location(loc)
@@ -303,7 +304,7 @@ def _merge(group: list[_Citation]) -> _Citation:
     for row in ranked:
         versions.extend(row.versions)
         if row.doi:
-            versions.append(VersionRef(source="doi", url=f"https://doi.org/{row.doi}",
+            versions.append(VersionRef(source="doi", url=f"https://doi.org/{quote(row.doi, safe='/')}",
                                        doi=row.doi, year=row.year, venue=row.venue))
         if row.arxiv:
             versions.append(VersionRef(source="arxiv", url=f"https://arxiv.org/abs/{row.arxiv}",
@@ -350,22 +351,35 @@ def _oa_doi_work(http: PublicHTTP, doi: str) -> dict:
     return http.json("openalex", f"{OA}/works/https://doi.org/{quote(doi, safe='/')}")
 
 
+def _work_matches_lookup(paper: dict, requested: str) -> bool:
+    returned = doi_id(paper.get("doi") or (paper.get("ids") or {}).get("doi"))
+    if returned == doi_id(requested):
+        return True
+    expected_arxiv = arxiv_id(requested)
+    if not expected_arxiv or arxiv_id(returned):
+        return False
+    locations = [paper.get("primary_location") or {}, paper.get("best_oa_location") or {},
+                 *(paper.get("locations") or [])]
+    return any(arxiv_id(location.get(field)) == expected_arxiv for location in locations
+               for field in ("landing_page_url", "pdf_url"))
+
+
 def _target_openalex_ids(http: PublicHTTP, work: RepresentativeWork) -> list[str]:
     ids = [identifier for identifier in (short_oa(work.openalex_id, "W"),) if identifier]
     preprint = arxiv_id(work.arxiv_id)
     if not (work.doi and preprint):
         return ids
+    requested = f"10.48550/arXiv.{preprint}"
     try:
-        row = _oa_doi_work(http, f"10.48550/arXiv.{preprint}")
+        row = _oa_doi_work(http, requested)
     except FetchError as exc:
         if exc.status != 404:
             _LOG.warning("%s OpenAlex preprint lookup unavailable: %s", work.work_id, exc)
         return ids
     alternate = short_oa(row.get("id"), "W")
     title = row.get("title") or row.get("display_name") or ""
-    if alternate and alternate not in ids and (
-        arxiv_id(row.get("doi")) == preprint or token_overlap(title, work.title) >= 0.85
-    ):
+    if (alternate and alternate not in ids and _work_matches_lookup(row, requested)
+            and token_overlap(title, work.title) >= 0.85):
         ids.append(alternate)
     return ids
 
@@ -382,24 +396,32 @@ def _add_openalex_work(http: PublicHTTP, row: _Citation) -> None:
         identifiers.append(f"10.48550/arXiv.{row.arxiv}")
     for doi in identifiers:
         try:
-            alternate = _oa_record(_oa_doi_work(http, doi))
+            paper = _oa_doi_work(http, doi)
         except FetchError as exc:
             if exc.status in {401, 403, 429}:
                 return
             continue
-        if alternate is None or token_overlap(alternate.title, row.title) < 0.80:
+        if not _work_matches_lookup(paper, doi) or (alternate := _oa_record(paper)) is None:
+            continue
+        first = next((surname(a.name) for a in row.authors if a.author_position == 1), "")
+        alt_first = next((surname(a.name) for a in alternate.authors if a.author_position == 1), "")
+        if not first or first != alt_first or token_overlap(alternate.title, row.title) < 0.85:
             continue
         by_name = _authors_by_name(alternate.authors)
+        row_by_name = _authors_by_name(row.authors)
         alternate_by_position = {author.author_position: author for author in alternate.authors}
         for author in row.authors:
-            match = by_name.get(_author_name_key(author.name))
+            key = _author_name_key(author.name)
+            if row_by_name.get(key) is not author:
+                continue
+            match = by_name.get(key)
             if match is None and len(row.authors) == len(alternate.authors):
                 positional = alternate_by_position.get(author.author_position)
-                if positional:
+                if positional and by_name.get(_author_name_key(positional.name)) is positional:
                     left, right = normalized_text(author.name).split(), normalized_text(positional.name).split()
-                    if len(left) > 1 and len(right) > 1 and left[-1] == right[-1] and (
-                        left[0] == right[0] or min(len(left[0]), len(right[0])) == 1
-                        and left[0][0] == right[0][0]
+                    if len(left) == len(right) > 1 and left[-1] == right[-1] and all(
+                        a == b or min(len(a), len(b)) == 1 and a[0] == b[0]
+                        for a, b in zip(left[:-1], right[:-1])
                     ):
                         match = positional
             if match:

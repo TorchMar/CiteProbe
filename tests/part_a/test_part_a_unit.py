@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 try:
@@ -28,8 +28,8 @@ from citeprobe.contracts import (
     read_jsonl_models,
 )
 from citeprobe.infra import CacheMissInReplayError, CorpusStore, LLMClient, RateLimiter, SQLiteCache
-from citeprobe.part_a._http import FetchError, PublicHTTP
-from citeprobe.part_a._text import _pdf_structure, matches_numeric_citation, parse_arxiv_html, parse_pdf
+from citeprobe.part_a._http import FetchError, PublicHTTP, _document_client, safe_source_url
+from citeprobe.part_a._text import _pdf_structure, matches_numeric_citation, parse_arxiv_html, parse_grobid_tei, parse_pdf
 from citeprobe.part_a.citation_collector import (
     _add_openalex_work, _enrich, _oa_rows, _s2_record, normalize_work_key, run_part_a_m2,
 )
@@ -81,12 +81,18 @@ class PartATest(unittest.TestCase):
         self.addCleanup(limiter.stop)
 
     @contextmanager
-    def mock_http(self, handler):
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        self.addCleanup(client.close)
+    def mock_http(self, handler, *, pin_public_ip=False):
+        client_type = httpx.Client
+        transport = httpx.MockTransport(handler)
 
-        with patch("citeprobe.part_a._http.httpx.get", side_effect=client.get), \
-             patch("citeprobe.part_a._http.httpx.post", side_effect=client.post):
+        def client(*args, **kwargs):
+            return client_type(transport=transport)
+
+        resolver = nullcontext() if pin_public_ip else patch(
+            "citeprobe.part_a._http._public_destination", side_effect=lambda url: url,
+        )
+        with patch("citeprobe.part_a._http.httpx.Client", side_effect=client), \
+             patch("citeprobe.part_a._http._document_client", side_effect=client), resolver:
             yield
 
     def test_dblp_extracts_links_authors_and_entities(self):
@@ -269,9 +275,92 @@ class PartATest(unittest.TestCase):
                              {"results": []})
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
         replay = SQLiteCache(self.cache.db_path, replay_only=True)
-        with patch("citeprobe.part_a._http.httpx.get") as network:
+        with patch("citeprobe.part_a._http.httpx.Client") as network:
             self.assertEqual(PublicHTTP(replay, 1).json("s2", str(hits[0].url)), {"results": []})
             network.assert_not_called()
+
+    def test_public_download_pins_address_and_validates_each_redirect(self):
+        seen = []
+
+        def resolve(host, *_args, **_kwargs):
+            addresses = {"paper.test": ["1.1.1.1"], "copy.test": ["8.8.8.8"],
+                         "mixed.test": ["8.8.8.8", "192.168.1.1"]}
+            return [(2, 1, 6, "", (address, 443)) for address in addresses[host]]
+
+        def respond(request):
+            host = request.headers["host"]
+            seen.append((host, request.url.host, request.extensions["sni_hostname"]))
+            if host == "paper.test":
+                destination = {"/blocked": "https://127.0.0.1/paper", "/public": "https://copy.test/paper"}
+                return httpx.Response(302, headers={"Location": destination[request.url.path]})
+            return httpx.Response(200, content=b"public control")
+
+        with self.mock_http(respond, pin_public_ip=True), \
+             patch("citeprobe.part_a._http.socket.getaddrinfo", side_effect=resolve):
+            http = PublicHTTP(self.cache, 4)
+            self.assertFalse(http.get("public", "https://paper.test/blocked").ok)
+            self.assertFalse(http.get("public", "https://mixed.test/paper").ok)
+            public = http.get("public", "https://paper.test/public")
+            self.assertEqual((public.url, public.body), ("https://copy.test/paper", b"public control"))
+            self.assertEqual(http.remaining, 0)
+        self.assertEqual(seen, [("paper.test", "1.1.1.1", "paper.test"),
+                                ("paper.test", "1.1.1.1", "paper.test"), ("copy.test", "8.8.8.8", "copy.test")])
+        replay = SQLiteCache(self.cache.db_path, replay_only=True)
+        with patch("citeprobe.part_a._http.socket.getaddrinfo") as resolver:
+            self.assertEqual(PublicHTTP(replay, 4).get("public", "https://paper.test/public"), public)
+            resolver.assert_not_called()
+
+    def test_auth_headers_stay_on_the_configured_api_origin(self):
+        def respond(request):
+            self.assertEqual(request.url.host, "api.semanticscholar.org")
+            self.assertEqual(request.headers["x-api-key"], "test-key")
+            if request.url.path.endswith("/author/batch"):
+                return httpx.Response(307, headers={"Location": "https://other.test/collect"})
+            return httpx.Response(200, json={"results": []})
+
+        with patch.dict("os.environ", {"S2_API_KEY": "test-key"}), self.mock_http(respond):
+            public = PublicHTTP(self.cache, 2)
+            with self.assertRaises(FetchError):
+                public.post_json("s2", "https://api.semanticscholar.org/graph/v1/author/batch", {}, {"ids": ["a"]})
+            with self.assertRaises(FetchError):
+                public.json("s2", "https://other.test/graph/v1/paper/a")
+            self.assertEqual(public.json("s2", "https://api.semanticscholar.org/graph/v1/paper/a"), {"results": []})
+
+    def test_https_proxy_authenticates_the_public_hostname_in_tls_and_tls_in_tls(self):
+        tls = Mock()
+        raw_socket, raw_bio = tls.wrap_socket, tls.wrap_bio
+        with patch("citeprobe.part_a._http.proxy_bypass", return_value=False), \
+             patch("citeprobe.part_a._http.getproxies", return_value={"https": "https://proxy.test"}), \
+             patch("citeprobe.part_a._http.httpx.create_ssl_context", return_value=tls), \
+             patch("citeprobe.part_a._http.httpx.Client") as client:
+            _document_client(httpx.URL("https://paper.test"))
+            tls.wrap_socket("socket", server_hostname="1.1.1.1")
+            tls.wrap_bio("incoming", "outgoing", server_hostname="1.1.1.1")
+        raw_socket.assert_called_once_with("socket", server_hostname="paper.test")
+        raw_bio.assert_called_once_with("incoming", "outgoing", server_hostname="paper.test")
+        self.assertIs(client.call_args.kwargs["verify"], tls)
+
+    def test_http_body_limit_stops_stream_and_provenance_omits_secrets(self):
+        class OversizedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"A" * 65536
+                yield b"B" * 65536
+                raise AssertionError("Read beyond the size limit")
+
+        def respond(request):
+            if request.url.path == "/large":
+                return httpx.Response(200, stream=OversizedStream())
+            return httpx.Response(200, content=b"ok")
+
+        with self.mock_http(respond), patch("citeprobe.part_a._http._DATA_LIMIT", 65536):
+            http = PublicHTTP(self.cache, 2)
+            self.assertFalse(http.get("public", "https://paper.test/large").ok)
+            control = http.get("public", "https://paper.test/small?X-Amz-Signature=test-signature")
+            self.assertEqual((control.body, control.url), (b"ok", "https://paper.test/small"))
+        for unsafe in ("javascript:void(0)", "https://user:password@paper.test/paper", "http://[broken",
+                       "http://[::1]/paper"):
+            self.assertEqual(safe_source_url(unsafe), "")
+        self.assertEqual(safe_source_url("https://paper.test/paper?id=other&sig=value", reject_signed=True), "")
 
     def test_exhausted_http_budget_replays_m3_l4_without_hiding_misses(self):
         config = self.config.model_copy(update={"api_budget": self.config.api_budget.model_copy(
@@ -406,7 +495,7 @@ class PartATest(unittest.TestCase):
         self.assertEqual(traces[0].trigger_code, TriggerCode.T1_Disambiguation)
         self.assertIn("NICT", traces[0].conclusion_delta)
         replay = SQLiteCache(self.cache.db_path, replay_only=True)
-        with patch("citeprobe.part_a._http.httpx.get") as network:
+        with patch("citeprobe.part_a._http.httpx.Client") as network:
             result = run_part_a(self.config, self.directory / "replay", replay, LLMClient(cache=replay))
         network.assert_not_called()
         self.assertEqual(read_json_model(result["parsed_citations"], ParsedCorpusResult), corpus)
@@ -485,6 +574,18 @@ class PartATest(unittest.TestCase):
             _enrich(http, [replay_row])
         self.assertEqual(replay_row, row)
 
+    def test_openalex_enrichment_rejects_same_title_with_another_identity(self):
+        title = "A Syntax Guided Model for Scientific Documents"
+        row = _s2_record({"citingPaper": {"title": title, "year": 2024,
+                         "externalIds": {"DOI": "10.4000/expected"}, "authors": [{"name": "Kai Li"}]}})
+        conflicting = {"id": "https://openalex.org/W900", "title": title, "publication_year": 2024,
+                       "doi": "10.4000/different", "authorships": [
+                           {"author": {"display_name": "Kai Li", "id": "https://openalex.org/A900"}},
+                       ], "locations": [{"is_oa": True, "pdf_url": "https://arxiv.org/pdf/2412.99999"}]}
+        with self.mock_http(lambda request: httpx.Response(200, json=conflicting)):
+            _add_openalex_work(PublicHTTP(self.cache, 1), row)
+        self.assertEqual((row.arxiv, row.pdf, row.authors[0].openalex_author_id), ("", "", ""))
+
     def test_collects_both_openalex_target_versions_and_deduplicates(self):
         def paper(index):
             return {"id": f"https://openalex.org/W{index}", "title": f"Independent citing work {index}",
@@ -494,7 +595,8 @@ class PartATest(unittest.TestCase):
         def respond(request):
             path = request.url.path
             if path == "/works/https://doi.org/10.48550/arXiv.2305.13412":
-                return httpx.Response(200, json={"id": "https://openalex.org/W101", "title": _TITLE})
+                return httpx.Response(200, json={"id": "https://openalex.org/W101", "title": _TITLE,
+                                                "doi": "https://doi.org/10.48550/arXiv.2305.13412"})
             if path == "/graph/v1/paper/w1/citations":
                 return httpx.Response(200, json={"data": []})
             if path == "/works":
@@ -599,7 +701,10 @@ class PartATest(unittest.TestCase):
                 return httpx.Response(200, json=record("https://example.test/blocked.pdf", "acceptedVersion"))
             if request.url.path == "/works":
                 self.assertEqual(request.url.params["search"], title)
-                return httpx.Response(200, json={"results": [record("https://example.test/open.pdf", "publishedVersion")]})
+                return httpx.Response(200, json={"results": [
+                    {**record("https://example.test/unrelated.pdf", "publishedVersion"), "doi": "10.4000/different"},
+                    record("https://example.test/open.pdf", "publishedVersion"),
+                ]})
             if request.url.path == "/open.pdf":
                 return httpx.Response(200, content=pdf, headers={"Content-Type": "application/pdf"})
             if request.url.host == "doi.org" or request.url.path == "/blocked.pdf":
@@ -611,6 +716,34 @@ class PartATest(unittest.TestCase):
         self.assertEqual(corpus.documents[0].version_read.source_tier, "L2_acl_pdf")
         self.assertEqual(corpus.documents[0].version_read.read_url, "https://example.test/open.pdf")
         self.assertEqual(traces, [])
+
+    def test_m3_rejects_cross_paper_redirects_and_unsafe_report_links(self):
+        pool = self._stage2_pool("Peer paper", doi="10.4000/closed", arxiv_id="2412.12345",
+                                 open_access_pdf_url="javascript:void(0)")
+
+        def respond(request):
+            if request.url.host == "doi.org" or request.url.path == "/html/2412.12345":
+                return httpx.Response(302, headers={"Location": "https://arxiv.org/html/2412.12346"})
+            if request.url.path == "/html/2412.12346":
+                return httpx.Response(200, text=_HTML, headers={"Content-Type": "text/html"})
+            return httpx.Response(404)
+
+        with self.mock_http(respond):
+            corpus, traces = run_part_a_m3(self.config, self.selection, pool, self.cache)
+        document = corpus.documents[0]
+        self.assertFalse(document.has_fulltext)
+        self.assertEqual(traces, [])
+        self.assertEqual(document.version_read.read_url, "https://doi.org/10.4000/closed")
+        self.assertNotIn("javascript:", document.fallback_notes)
+
+    def test_grobid_rejects_deep_or_dtd_documents(self):
+        namespace = 'xmlns="http://www.tei-c.org/ns/1.0"'
+        deep = f'<TEI {namespace}><text><body>' + '<div>' * 260 + '<p>test</p>' + '</div>' * 260
+        deep += '</body></text></TEI>'
+        dtd = f'<!DOCTYPE TEI [<!ENTITY sample "text">]><TEI {namespace}><text><body><p>&sample;</p>'
+        dtd += '</body></text></TEI>'
+        for content in (deep.encode(), dtd.encode('utf-16')):
+            self.assertEqual(parse_grobid_tei(content, self.work, "W1-C01"), ([], []))
 
     def test_second_arxiv_query_recovers_revised_title_without_accepting_homonym(self):
         title = "Efficient Grounded Generation for Large Scientific Documents with Limited Data"

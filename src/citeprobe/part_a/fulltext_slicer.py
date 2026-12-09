@@ -22,7 +22,7 @@ from citeprobe.contracts import (
     WorkSelectionResult,
 )
 from citeprobe.infra import SQLiteCache
-from citeprobe.part_a._http import OA, Download, FetchError, PublicHTTP, http_for
+from citeprobe.part_a._http import OA, Download, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
     arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
 )
@@ -76,6 +76,10 @@ def _openalex_copies(candidate: CitingCandidate, http: PublicHTTP):
         rows = result.get("results", []) if params else [result]
         valid = []
         for row in rows:
+            row_doi = doi_id(row.get("doi") or (row.get("ids") or {}).get("doi"))
+            if (bibliographic_id and row_doi and not arxiv_id(bibliographic_id)
+                    and not arxiv_id(row_doi) and row_doi != bibliographic_id):
+                continue
             authors = row.get("authorships") or []
             author = (authors[0].get("author") or {}).get("display_name") or "" if authors else ""
             title = row.get("title") or row.get("display_name") or ""
@@ -90,6 +94,8 @@ def _openalex_copies(candidate: CitingCandidate, http: PublicHTTP):
                     continue
                 landing = location.get("landing_page_url") or ""
                 pdf = location.get("pdf_url") or ""
+                landing = landing if safe_source_url(landing) else ""
+                pdf = pdf if safe_source_url(pdf) else ""
                 identifier = arxiv_id(landing, versioned=True) or arxiv_id(pdf, versioned=True)
                 if pdf or landing:
                     copies.append((is_preprint_location(location), identifier, pdf or landing))
@@ -116,7 +122,7 @@ def _arxiv_matches(candidate: CitingCandidate, http: PublicHTTP, query: str, lim
         return
     try:
         feed = ElementTree.fromstring(response.body)
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):
         return
     for entry in feed.findall(f"{_ATOM}entry"):
         first = entry.findtext(f"{_ATOM}author/{_ATOM}name", "")
@@ -147,14 +153,18 @@ class _ReadCandidate:
         self.grobid_endpoint = grobid_endpoint
         self.attempts: dict[str, str] = {}
         doi = doi_id(candidate.doi)
-        self.doi_url = f"https://doi.org/{doi}" if doi and not arxiv_id(doi) else ""
+        self.doi_url = f"https://doi.org/{quote(doi, safe='/')}" if doi and not arxiv_id(doi) else ""
         self.acl_pdf = _acl_pdf(doi)
         self.formal_first = bool(self.doi_url and not self.acl_pdf)
         self.arxiv_redirects: dict[str, str] = {}
         self.deferred_pdfs: dict[str, Download] = {}
+        self.known_preprints = {identifier for value in (
+            candidate.arxiv_id, candidate.doi, candidate.open_access_pdf_url,
+            *(v.arxiv_id or v.url for v in candidate.merged_versions),
+        ) if (identifier := arxiv_id(value))}
 
     def _obtain(self, url: str) -> Download | None:
-        if not url or url in self.attempts:
+        if not safe_source_url(url) or url in self.attempts:
             return None
         host = urlsplit(url).hostname or ""
         source = "arxiv" if host in {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org",
@@ -189,11 +199,17 @@ class _ReadCandidate:
             url = f"https://{domain}/html/{identifier}"
             response = self._obtain(url)
             if response and response.ok and response.content_type in {"text/html", "application/xhtml+xml"}:
+                if arxiv_id(response.url) != arxiv_id(identifier):
+                    self.attempts[url] += "，最终地址未核验为同一 arXiv 论文"
+                    continue
                 version_match = re.search(
                     rb'id="watermark[^"]*"[^>]*>\s*arXiv:([^\s<]+)', response.body[:100_000], re.I,
                 )
                 reported = arxiv_id(version_match[1].decode("ascii", "ignore"), versioned=True) if version_match else ""
-                version = reported if arxiv_id(reported) == arxiv_id(identifier) else identifier
+                if version_match and arxiv_id(reported) != arxiv_id(identifier):
+                    self.attempts[url] += "，正文标识与 arXiv 论文编号不一致"
+                    continue
+                version = reported or arxiv_id(response.url, versioned=True) or identifier
                 doc = self._document(
                     parse_arxiv_html(response.body, self.work, self.candidate.citing_work_id, self.target_surname),
                     response, tier, "arxiv_html", f"arXiv:{version} HTML",
@@ -203,11 +219,19 @@ class _ReadCandidate:
                 self.attempts[url] += "，无可解析正文"
         return None
 
-    def pdf(self, url: str, tier: str, label: str) -> ParsedCitationDoc | None:
+    def pdf(self, url: str, tier: str, label: str, identifier: str = "") -> ParsedCitationDoc | None:
         response = self.deferred_pdfs.pop(url, None) or self._obtain(url)
         if not response:
             return None
-        actual_arxiv = arxiv_id(response.url, versioned=True) or arxiv_id(url, versioned=True)
+        actual_arxiv = arxiv_id(response.url, versioned=True)
+        requested_arxiv = arxiv_id(url)
+        expected_arxiv = requested_arxiv or arxiv_id(identifier)
+        verified = {expected_arxiv} if expected_arxiv else self.known_preprints
+        if (requested_arxiv and arxiv_id(actual_arxiv) != requested_arxiv) or (
+            actual_arxiv and arxiv_id(actual_arxiv) not in verified
+        ):
+            self.attempts[url] += "，最终 arXiv 地址与已核验标识不符"
+            return None
         if self.formal_first and tier == "L2_acl_pdf" and actual_arxiv:
             self.arxiv_redirects[url] = actual_arxiv
             self.attempts[url] = f"指向 arXiv:{actual_arxiv} 预印本"
@@ -240,9 +264,9 @@ class _ReadCandidate:
         doc = self.html(identifier, tier) if identifier else None
         if doc is None:
             if identifier and url not in self.deferred_pdfs:
-                doc = self.pdf(f"https://arxiv.org/pdf/{identifier}.pdf", tier, label)
+                doc = self.pdf(f"https://arxiv.org/pdf/{identifier}.pdf", tier, label, identifier)
             if doc is None:
-                doc = self.pdf(url, tier, label)
+                doc = self.pdf(url, tier, label, identifier)
         if doc is None:
             return None
         doc.fallback_notes = (f"正式版探测结果：{failure}。读取 {doc.version_read.read_url}。"
@@ -280,8 +304,9 @@ class _ReadCandidate:
             if (doc := self.pdf(url, "L2_acl_pdf", label)):
                 return doc, None
 
-        formal = self.doi_url or next(iter(filter(None, urls)), "")
-        failure = f"{formal}（{self.attempts.get(formal, '未获正文')}）" if formal else "未取得正式版链接"
+        formal = self.doi_url or next((url for url in urls if safe_source_url(url)), "")
+        failure = (f"{safe_source_url(formal)}（{self.attempts.get(formal, '未获正文')}）"
+                   if formal else "未取得正式版链接")
         associated = {**self.arxiv_redirects, **associated}
         if identifier:
             associated.setdefault(f"https://arxiv.org/pdf/{identifier}.pdf", identifier)
@@ -313,12 +338,14 @@ class _ReadCandidate:
             pass
 
         notes = "已依次尝试公开通道未获全文"
-        if self.attempts:
-            notes += "。尝试结果：" + "；".join(f"{url}（{status}）" for url, status in self.attempts.items())
+        public_attempts = [f"{safe_url}（{status}）" for url, status in self.attempts.items()
+                           if (safe_url := safe_source_url(url))]
+        if public_attempts:
+            notes += "。尝试结果：" + "；".join(public_attempts)
         return ParsedCitationDoc(
             citing_work_id=candidate.citing_work_id, target_work_id=self.work.work_id, has_fulltext=False,
             version_read=VersionReadInfo(source_tier="L4_none", parser_engine="none",
-                                        read_url=formal, version_label="无合法公开全文"),
+                                        read_url=safe_source_url(self.doi_url), version_label="无合法公开全文"),
             fallback_notes=notes,
         ), None
 

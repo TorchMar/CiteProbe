@@ -22,8 +22,8 @@ _STANDARD_HEADING = re.compile(
     r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
 )
 _APPENDIX = re.compile(r"^(?:Appendix\b.{0,85}|[A-Z](?:\.\d+)*\.?\s+[A-Z][^.!?]{2,75})$")
-_NUMERIC_MARKERS = re.compile(r"\[\s*\d+(?:\s*(?:[,;–—−-])\s*\d+)*\s*\]")
-_NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d+)\]\s*|(\d+)[.)]\s+(?=[A-Z]))")
+_NUMERIC_MARKERS = re.compile(r"\[\s*\d{1,6}(?:\s*[,;–—−-]\s*\d{1,6})*\s*\]")
+_NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d{1,6})\]\s*|(\d{1,6})[.)]\s+(?=[A-Z]))")
 _DASH = re.compile(r"\s*[–—−-]\s*")
 _WORD_BREAK = re.compile(r"(?<=[A-Za-z])[-\u00ad]\s*\n\s*(?=[a-z])")
 _TEI = "{http://www.tei-c.org/ns/1.0}"
@@ -135,16 +135,40 @@ def _bib_keys(node: Tag) -> set[str]:
         value = node.get(attribute)
         if isinstance(value, str):
             if attribute == "href":
-                value = urlsplit(value).fragment
+                try:
+                    value = urlsplit(value).fragment
+                except ValueError:
+                    continue
             refs.extend(unquote(value).split())
     return {key.lstrip("#") for key in refs}
+
+
+class _TEITree(ElementTree.TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.nodes = 0
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.nodes += 1
+        if self.depth > 128 or self.nodes > 100_000:
+            raise ValueError("TEI exceeds structural limits")
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+    def doctype(self, *_args):
+        raise ValueError("TEI document type declarations are disabled")
 
 
 def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
                      default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     try:
-        document = ElementTree.fromstring(xml)
-    except ElementTree.ParseError:
+        document = ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=_TEITree()))
+    except (ElementTree.ParseError, LookupError, ValueError):
         return [], []
     body = document.find(f"{_TEI}text/{_TEI}body")
     if body is None:
@@ -280,10 +304,16 @@ def _pdf_blocks(pdf: bytes) -> list[str]:
         import fitz
 
     pages = []
+    characters = 0
     try:
         with fitz.open(stream=pdf, filetype="pdf") as document:
+            if document.page_count > 300:
+                return []
             for page in document:
                 blocks = [b for b in page.get_text("blocks", sort=True) if b[6] == 0]
+                characters += sum(len(block[4]) for block in blocks)
+                if characters > 2_000_000:
+                    return []
                 pages.append((_column_order(blocks, page.rect.width), page.rect.height))
     except (fitz.FileDataError, RuntimeError, ValueError):
         return []
