@@ -14,13 +14,37 @@ from citeprobe.part_b.auditor_and_reporter import (
     RestraintAuditor, _coverage_total, _deterministic_section, _render_html, _render_markdown,
 )
 from citeprobe.contracts import CoverageStats, WorkCoverageBreakdown, load_scholar_config
-from citeprobe.part_b.verification_agent import _build_mentions, _detect_ambiguity, _expand_context, _slices_text
+from citeprobe.part_b.verification_agent import (
+    _build_mentions, _detect_ambiguity, _expand_context, _linked_cot_limitation, _slices_text,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
 class StageTwoTests(unittest.TestCase):
+    def test_linked_cot_limitation_requires_target_reference_and_same_task(self):
+        store = CorpusStore.from_json(FIXTURES / "parsed_citations.json")
+        work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+        method = DocParagraph(
+            para_idx=39, section_title="Method",
+            text="We utilize the CoT steps in code summarization as previous work does (Wang et al., 2023).",
+        )
+        result = DocParagraph(
+            para_idx=52, section_title="4.1. RQ1",
+            text="In code summarization, CoT produced limited gains on reasoning models.",
+        )
+        anchor = store.get_doc("W1-C01").initial_slices[0].model_copy(update={
+            "para_idx": 39, "anchor_text": "Wang et al., 2023", "bib_entry_matched": work.title,
+        })
+        decision = _linked_cot_limitation(work, [anchor], [method, result])
+        self.assertEqual(decision["tentative_category"], CitationCategory.Negative_Or_Limitation.value)
+        self.assertEqual([item["para_idx"] for item in decision["mentions"]], [39, 52])
+        other_task = result.model_copy(update={"text": result.text.replace("summarization", "generation")})
+        self.assertIsNone(_linked_cot_limitation(work, [anchor], [method, other_task]))
+        other_reference = anchor.model_copy(update={"bib_entry_matched": "An unrelated CoT paper"})
+        self.assertIsNone(_linked_cot_limitation(work, [other_reference], [method, result]))
+
     def test_real_paragraph_number_and_quote_relocation(self):
         corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
         work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]

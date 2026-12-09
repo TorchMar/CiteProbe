@@ -179,6 +179,18 @@ _EXPANDED_GUIDANCE = (
     "只有具体实现与同一任务的实验结论能对应才这样定性。"
     "分别逐字引用实现句和结果句，省略没有实际方法信息的背景枚举。"
 )
+_COT_STEP_USE = re.compile(
+    r"\bwe\s+(?:use|utilize|adopt|adapt|implement|reproduce)\s+(?:the\s+)?"
+    r"(?:CoT|chain[- ]of[- ]thought)\s+steps\s+(?:in|for)\s+(?P<task>[\w -]+?)\s+"
+    r"(?:as\s+previous\s+work\s+does|following|from)\b",
+    re.IGNORECASE,
+)
+_COT_ABBREVIATION = re.compile(r"\b(?:CoT|chain[- ]of[- ]thought)\b", re.IGNORECASE)
+_COT_LIMITATION = re.compile(
+    r"\b(?:diminishing returns|(?:smaller|reduced|limited) (?:gains|improvements)|"
+    r"little (?:benefit|improvement)|no (?:measurable )?improvement)\b",
+    re.IGNORECASE,
+)
 
 
 def _lower(text: str) -> str:
@@ -668,6 +680,51 @@ def _anchor_local_paras(
     return [paras[k] for k in sorted(paras)]
 
 
+def _linked_cot_limitation(work: RepresentativeWork, slices, paragraphs) -> dict | None:
+    """Link a cited CoT implementation to a reported limitation on the same task."""
+    if not any("chain-of-thought" in anchor.lower() for anchor in work.core_method_anchors):
+        return None
+    by_index = {p.para_idx: p for p in paragraphs}
+    for anchor in slices:
+        method_para = by_index.get(anchor.para_idx)
+        if method_para is None or not _matches_anchor(anchor.bib_entry_matched, work.title):
+            continue
+        for sentence in _split_sentences(method_para.text):
+            use = _COT_STEP_USE.search(sentence)
+            if not use or not _matches_anchor(sentence, anchor.anchor_text):
+                continue
+            task = use["task"]
+            for result in paragraphs:
+                if not re.search(r"\b(?:rq\d*|results?|findings?|analysis|discussion)\b", result.section_title, re.I):
+                    continue
+                statements = _split_sentences(result.text)
+                for index, statement in enumerate(statements):
+                    if not (_matches_anchor(statement, task) and _COT_ABBREVIATION.search(statement)):
+                        continue
+                    following = statements[index + 1] if index + 1 < len(statements) else ""
+                    direct_limitation = _COT_LIMITATION.search(statement)
+                    if not (direct_limitation or (
+                        re.search(r"\boutperform\w*\b", statement, re.I) and _COT_LIMITATION.search(following)
+                    )):
+                        continue
+                    result_mentions = [{"para_idx": result.para_idx, "verbatim_quote": statement}]
+                    if not direct_limitation:
+                        result_mentions.append({"para_idx": result.para_idx, "verbatim_quote": following})
+                    return {
+                        "tentative_category": CitationCategory.Negative_Or_Limitation.value,
+                        "secondary_positive_evaluation": False,
+                        "decision_rationale": (
+                            f"Para {method_para.para_idx} 明确将目标引文列为 CoT 步骤的来源，"
+                            f"Para {result.para_idx} 在同一任务的实证比较中报告收益受限。"
+                        ),
+                        "mentions": [
+                            {"para_idx": method_para.para_idx, "verbatim_quote": sentence},
+                            *result_mentions,
+                        ],
+                    }
+    return None
+
+
 def _build_mentions(
     classification: dict,
     slices,
@@ -876,6 +933,10 @@ def _process_candidate(
             method_paras = {s.para_idx for s in slices if _explicit_method_use(s.initial_text, s.anchor_text)}
             expanded_text = _paras_text(sorted(expanded_paras, key=lambda p: p.para_idx not in method_paras))
         re_classification = _call_classifier(llm, work, candidate, expanded_text, tier="reason")
+        if _parse_category(re_classification.get("tentative_category")) == CitationCategory.Background_Mention:
+            linked_limitation = _linked_cot_limitation(work, slices, expanded_paras)
+            if linked_limitation:
+                re_classification = linked_limitation
         re_classification["is_ambiguous"] = False
         after_category = _parse_category(re_classification.get("tentative_category"))
         expanded_sections = sorted({p.section_title for p in expanded_paras if p.section_title})
