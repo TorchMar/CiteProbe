@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from citeprobe.infra import RateLimiter, SQLiteCache
+from citeprobe.infra import CacheMissInReplayError, RateLimiter, SQLiteCache
 
 S2 = "https://api.semanticscholar.org/graph/v1"
 OA = "https://api.openalex.org"
@@ -52,6 +52,7 @@ class Download:
 class PublicHTTP:
     def __init__(self, cache: SQLiteCache, budget: int):
         self.cache = cache
+        self.budget = budget
         self.remaining = budget
 
     def get(self, source: str, url: str, params: dict | None = None) -> Download:
@@ -82,11 +83,24 @@ class PublicHTTP:
         if pdf is not None:
             request_key["pdf_sha256"] = hashlib.sha256(pdf).hexdigest()
         key = self.cache.make_key(request_key)
-        cached = self.cache.get(namespace, key)
+        budget_namespace = f"{namespace}_budget_{self.budget}"
+        budget_error = "Part A HTTP request budget exhausted"
+        try:
+            cached = self.cache.get(namespace, key)
+        except CacheMissInReplayError:
+            if self.remaining <= 0 or self._budget_denied(budget_namespace, key):
+                raise FetchError(budget_error) from None
+            raise
         retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex"} else _RETRYABLE
-        if cached is not None and (self.cache.replay_only or cached["status"] not in retryable):
-            return Download(cached["url"], cached["status"], cached["content_type"],
-                            base64.b64decode(cached["body"]))
+        if cached is not None:
+            if cached["status"] not in retryable:
+                return Download(cached["url"], cached["status"], cached["content_type"],
+                                base64.b64decode(cached["body"]))
+            if self.cache.replay_only:
+                if self._budget_denied(budget_namespace, key):
+                    raise FetchError(budget_error)
+                return Download(cached["url"], cached["status"], cached["content_type"],
+                                base64.b64decode(cached["body"]))
 
         headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)"}
         if source == "grobid" and pdf is not None:
@@ -101,7 +115,10 @@ class PublicHTTP:
                    "follow_redirects": source != "grobid"}
         for attempt in range(attempts):
             if self.remaining <= 0:
-                raise FetchError("Part A HTTP request budget exhausted")
+                # Cache hits spend no budget. Record the denied requests so replay
+                # can reproduce them without guessing which earlier hits used HTTP.
+                self.cache.set(budget_namespace, key, True)
+                raise FetchError(budget_error)
             self.remaining -= 1
             _LIMITERS[source].wait()
             try:
@@ -130,7 +147,15 @@ class PublicHTTP:
             "url": result.url, "status": result.status, "content_type": result.content_type,
             "body": base64.b64encode(result.body).decode("ascii"),
         })
+        if result.status in retryable and self._budget_denied(budget_namespace, key):
+            self.cache.set(budget_namespace, key, False)
         return result
+
+    def _budget_denied(self, namespace: str, key: str) -> bool:
+        try:
+            return self.cache.get(namespace, key) is True
+        except CacheMissInReplayError:
+            return False
 
     def json(self, source: str, url: str, params: dict | None = None) -> dict:
         data = self._decode_json(source, url, self.get(source, url, params))

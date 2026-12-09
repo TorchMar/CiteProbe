@@ -46,6 +46,15 @@ def arxiv_id(value: str | None, *, versioned: bool = False) -> str:
     return value if versioned else re.sub(r"v\d+$", "", value)
 
 
+def is_preprint_location(location: dict) -> bool:
+    if arxiv_id(location.get("landing_page_url")) or arxiv_id(location.get("pdf_url")):
+        return True
+    version = location.get("version")
+    return version in {"acceptedVersion", "submittedVersion"} or (
+        version != "publishedVersion" and (location.get("source") or {}).get("type") == "repository"
+    )
+
+
 def token_overlap(left: str, right: str) -> float:
     a, b = set(normalized_text(left).split()), set(normalized_text(right).split())
     return len(a & b) / len(a | b) if a and b else 0.0

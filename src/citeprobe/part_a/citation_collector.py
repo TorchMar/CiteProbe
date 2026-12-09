@@ -22,7 +22,9 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
-from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa, surname, token_overlap
+from citeprobe.part_a._identity import (
+    arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
+)
 
 _LOG = logging.getLogger(__name__)
 _S2_CITATION_FIELDS = (
@@ -134,8 +136,7 @@ def _oa_record(paper: dict) -> _Citation | None:
         landing, copy_pdf = loc.get("landing_page_url") or "", loc.get("pdf_url") or ""
         copy_arxiv = arxiv_id(landing) or arxiv_id(copy_pdf)
         id_arxiv = id_arxiv or copy_arxiv
-        preprint = bool(copy_arxiv or loc.get("version") in {"submittedVersion", "acceptedVersion"}
-                        or (loc.get("source") or {}).get("type") == "repository")
+        preprint = is_preprint_location(loc)
         role = "openalex_preprint" if preprint else "openalex_location"
         if landing:
             refs.append(VersionRef(source=role if loc.get("is_oa") else "openalex_location",
@@ -224,7 +225,7 @@ def _forward(row: _Citation, work: RepresentativeWork) -> bool:
     return not (month and int(month[:4]) <= work.year and row.date and row.date[:7] < month)
 
 
-def _groups(rows: list[_Citation]) -> list[list[_Citation]]:
+def _groups(rows: list[_Citation], *, identifiers_only: bool = False) -> list[list[_Citation]]:
     parents = list(range(len(rows)))
 
     def root(index: int) -> int:
@@ -242,11 +243,15 @@ def _groups(rows: list[_Citation]) -> list[list[_Citation]]:
     titles: dict[str, dict[str, int]] = defaultdict(dict)
     authors: dict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
     for index, row in enumerate(rows):
+        for marker, values in (("doi", (row.doi, *(version.doi for version in row.versions))),
+                               ("arxiv", (row.arxiv, *(version.arxiv_id for version in row.versions)))):
+            for value in values:
+                if value:
+                    join(index, identifiers.setdefault((marker, value), index))
+        if identifiers_only:
+            continue
         author = next((a for a in row.authors if a.author_position == 1), None)
         title, name, year = normalize_work_key(row.title, surname(author.name) if author else "", row.year)
-        for marker, value in (("doi", row.doi), ("arxiv", row.arxiv)):
-            if value:
-                join(index, identifiers.setdefault((marker, value), index))
         join(index, titles[title].setdefault(name, index))
         if name:
             for other_year in range(year - 1, year + 2):
@@ -268,12 +273,32 @@ def _groups(rows: list[_Citation]) -> list[list[_Citation]]:
     return list(grouped.values())
 
 
+def _author_name_key(name: str) -> tuple[str, str]:
+    parts = normalized_text(name).split()
+    return ("".join(parts[:-1]), parts[-1]) if parts else ("", "")
+
+
+def _authors_by_name(authors: list[CitingAuthorRaw]) -> dict[tuple[str, str], CitingAuthorRaw]:
+    groups = defaultdict(list)
+    for author in authors:
+        groups[_author_name_key(author.name)].append(author)
+    return {key: group[0] for key, group in groups.items() if len(group) == 1}
+
+
+def _merge_versions(versions: list[VersionRef]) -> list[VersionRef]:
+    unique = {version.url: version for version in reversed(versions) if version.url}
+    for version in versions:
+        if version.url and version.source.startswith("openalex_preprint"):
+            unique[version.url] = version
+    return list(unique.values())
+
+
 def _merge(group: list[_Citation]) -> _Citation:
     ranked = sorted(group, key=lambda row: (not row.published, -row.year, not row.doi,
                                             not row.venue, normalized_text(row.title), row.doi))
     main = ranked[0]
     authors = [a.model_copy() for a in next((row.authors for row in ranked if row.authors), [])]
-    index = {normalized_text(a.name): a for a in authors}
+    index = _authors_by_name(authors)
     versions = []
     for row in ranked:
         versions.extend(row.versions)
@@ -283,18 +308,17 @@ def _merge(group: list[_Citation]) -> _Citation:
         if row.arxiv:
             versions.append(VersionRef(source="arxiv", url=f"https://arxiv.org/abs/{row.arxiv}",
                                        arxiv_id=row.arxiv, year=_arxiv_year(row.arxiv)))
-        for author in row.authors:
-            match = index.get(normalized_text(author.name))
+        for key, author in _authors_by_name(row.authors).items():
+            match = index.get(key)
             if match:
                 match.openalex_author_id = match.openalex_author_id or author.openalex_author_id
                 match.s2_author_id = match.s2_author_id or author.s2_author_id
                 match.affiliation = match.affiliation or author.affiliation
 
-    unique = {version.url: version for version in reversed(versions) if version.url}
     return _Citation(
         main.title, main.year, main.venue, next((r.doi for r in ranked if r.doi), ""),
         next((r.arxiv for r in ranked if r.arxiv), ""), next((r.pdf for r in ranked if r.pdf), ""),
-        main.date, list(unique.values()) or [VersionRef(source="citation_index", year=main.year)],
+        main.date, _merge_versions(versions) or [VersionRef(source="citation_index", year=main.year)],
         authors, any(row.influential for row in group),
         sorted({intent for row in group for intent in row.intents if isinstance(intent, str) and intent}),
         list(dict.fromkeys(ctx for row in group for ctx in row.contexts if isinstance(ctx, str) and ctx)),
@@ -365,15 +389,14 @@ def _add_openalex_work(http: PublicHTTP, row: _Citation) -> None:
             continue
         if alternate is None or token_overlap(alternate.title, row.title) < 0.80:
             continue
-        by_name = {normalized_text(author.name): author for author in alternate.authors}
+        by_name = _authors_by_name(alternate.authors)
         alternate_by_position = {author.author_position: author for author in alternate.authors}
         for author in row.authors:
-            key = normalized_text(author.name)
-            match = by_name.get(key)
+            match = by_name.get(_author_name_key(author.name))
             if match is None and len(row.authors) == len(alternate.authors):
                 positional = alternate_by_position.get(author.author_position)
                 if positional:
-                    left, right = key.split(), normalized_text(positional.name).split()
+                    left, right = normalized_text(author.name).split(), normalized_text(positional.name).split()
                     if len(left) > 1 and len(right) > 1 and left[-1] == right[-1] and (
                         left[0] == right[0] or min(len(left[0]), len(right[0])) == 1
                         and left[0][0] == right[0][0]
@@ -382,11 +405,7 @@ def _add_openalex_work(http: PublicHTTP, row: _Citation) -> None:
             if match:
                 author.openalex_author_id = author.openalex_author_id or match.openalex_author_id
                 author.affiliation = author.affiliation or match.affiliation
-        known_urls = {version.url for version in row.versions}
-        for version in alternate.versions:
-            if version.url and version.url not in known_urls:
-                known_urls.add(version.url)
-                row.versions.append(version)
+        row.versions = _merge_versions([*row.versions, *alternate.versions]) or row.versions
         row.pdf = row.pdf or alternate.pdf
         row.arxiv = row.arxiv or alternate.arxiv
         if all(author.openalex_author_id for author in row.authors if author.role_hint in _KEY_ROLES):
@@ -396,7 +415,6 @@ def _add_openalex_work(http: PublicHTTP, row: _Citation) -> None:
 def _add_openalex_metrics(http: PublicHTTP, authors: list[CitingAuthorRaw]) -> None:
     ids = sorted({a.openalex_author_id for a in authors if a.openalex_author_id})
     metrics = {}
-    single_entities_unavailable = False
     for start in range(0, len(ids), 50):
         batch = ids[start:start + 50]
         try:
@@ -407,22 +425,8 @@ def _add_openalex_metrics(http: PublicHTTP, authors: list[CitingAuthorRaw]) -> N
             profiles = data.get("results") or []
         except FetchError as exc:
             _LOG.warning("OpenAlex author batch unavailable: %s", exc)
-            if exc.status not in {401, 403}:
-                break
-            # Single entities remain available under the anonymous access policy.
-            profiles = []
-            for identifier in batch:
-                try:
-                    profiles.append(http.json("openalex", f"{OA}/authors/{identifier}", {
-                        "select": _OA_AUTHOR_FIELDS,
-                    }))
-                except FetchError as single:
-                    if single.status in {None, 401, 403, 429}:
-                        single_entities_unavailable = True
-                        break
-        metrics.update({short_oa(a.get("id"), "A"): a for a in profiles})
-        if single_entities_unavailable:
             break
+        metrics.update({short_oa(a.get("id"), "A"): a for a in profiles})
     for author in authors:
         if data := metrics.get(author.openalex_author_id):
             author.h_index = (data.get("summary_stats") or {}).get("h_index")
@@ -461,9 +465,7 @@ def _add_s2_metrics(http: PublicHTTP, authors: list[CitingAuthorRaw]) -> None:
                                               if isinstance(text, str) and text.strip())
 
 
-def _enrich(http: PublicHTTP, rows: list[_Citation], *, work_lookup_limit: int = _SHORTLIST_SIZE) -> None:
-    for row in rows[:work_lookup_limit]:
-        _add_openalex_work(http, row)
+def _enrich(http: PublicHTTP, rows: list[_Citation]) -> None:
     _add_openalex_metrics(http, _key_authors(rows))
     # All possible final selections are in this pool. A single normal-sized
     # S2 batch covers their coauthors before prestige-dependent sampling.
@@ -545,6 +547,11 @@ def run_part_a_m2(
         merged = [row for group in _groups(rows) if (row := _merge(group)).authors]
         merged.sort(key=_priority)
         sample_cap = config.max_citing_per_work
+        for row in merged[:_SHORTLIST_SIZE]:
+            _add_openalex_work(http, row)
+        merged = [group[0] if len(group) == 1 else _merge(group)
+                  for group in _groups(merged, identifiers_only=True)]
+        merged.sort(key=_priority)
         shortlist = merged[:max(_SHORTLIST_SIZE, sample_cap)]
         shortlisted = {id(row) for row in shortlist}
         shortlist.extend(row for row, _ in _sample(merged, sample_cap) if id(row) not in shortlisted)

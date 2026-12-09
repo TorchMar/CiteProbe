@@ -18,7 +18,7 @@ from citeprobe.contracts import (
     TriggerCode,
     WorkSelectionResult,
 )
-from citeprobe.infra import BudgetExceededError, LLMClient, SQLiteCache
+from citeprobe.infra import BudgetExceededError, CacheMissInReplayError, LLMClient, SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
 from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa
 
@@ -33,7 +33,7 @@ _CURATED_ANCHORS = {
     ),
     "10.1109/tpami.2020.3046683": (
         ("SG-Net", "Syntax-Guided Transformer", "Syntactic Dependency of Interest", "SDOI self-attention"),
-        ("SQuAD 2.0", "RACE", "MultiNLI", "GLUE (background benchmark for BERT)"),
+        ("SQuAD 2.0", "RACE", "MultiNLI", "GLUE"),
     ),
     "10.18653/v1/2023.acl-long.482": (
         ("SumCoT", "four-element extraction (entity, date, event, result)", "element-aware chain-of-thought prompting"),
@@ -317,10 +317,10 @@ def _anchors(llm: LLMClient, pub: Publication, abstract: str,
                     phrase = " ".join(value.split())
                     if 0 < len(phrase.split()) <= 18 and not _ACCESS_POINTER.search(phrase):
                         target.append(phrase)
+        except CacheMissInReplayError:
+            raise
         except (ValueError, httpx.HTTPError, BudgetExceededError, RuntimeError):
-            # A missing or unusable model result also uses the bibliographic
-            # fallback during offline replay. The shared client never contacts
-            # the model on a replay cache miss.
+            # A model response that cannot supply anchors leaves the curated list intact.
             pass
     resources = [value for value in resources if normalized_text(value) not in curated_method]
     resource_keys = {normalized_text(value) for value in resources}

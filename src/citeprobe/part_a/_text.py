@@ -49,6 +49,8 @@ def matches_numeric_citation(text: str, target: int) -> bool:
 def _citation_years(work: RepresentativeWork) -> set[int]:
     stem = work.arxiv_id.rsplit("/", 1)[-1][:2]
     years = {work.year}
+    if work.arxiv_id or (work.doi and not work.doi.casefold().startswith("10.18653/")):
+        years.update((work.year + 1, work.year + 2))
     if (len(stem) == 2 and stem.isdecimal()):
         year = int(stem) + (1900 if int(stem) >= 91 else 2000)
         if 0 <= work.year - year <= 3:
@@ -110,9 +112,8 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
 def _fallback_anchor(text: str, work: RepresentativeWork, author_year) -> str:
     if author_year and (match := author_year.search(text)):
         return match[0]
-    if any(anchor.casefold() == "sumcot" for anchor in work.core_method_anchors):
-        match = re.search(r"\bSumCoT\b", text, re.I)
-        if match:
+    for anchor in work.core_method_anchors:
+        if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, re.I):
             return match[0]
     title = re.search(re.escape(work.title), text, re.I)
     return title[0] if title else ""
@@ -363,20 +364,20 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
     bibliography = next(iter(numeric.values()), "") or next(
         (_clean(ref) for ref in references if _matches_reference(ref, work)), ""
     )
-    author_year = _author_year_pattern(work, bibliography, default_surname)
     slices: list[CitationAnchorSlice] = []
+    if numeric:
+        for paragraph in paragraphs:
+            for marker in dict.fromkeys(_NUMERIC_MARKERS.findall(paragraph.text)):
+                if entry := next((ref for number, ref in numeric.items() if _label_matches(marker, number)), ""):
+                    _append_slice(paragraph, marker, entry, slices, document_id)
+        if slices:
+            return paragraphs, slices
+
+    author_year = _author_year_pattern(work, bibliography, default_surname)
     for paragraph in paragraphs:
-        hits = {}
-        for marker in _NUMERIC_MARKERS.finditer(paragraph.text):
-            for number, ref in numeric.items():
-                if _label_matches(marker[0], number):
-                    hits.setdefault(marker[0], ref)
-        if author_year:
-            for match in author_year.finditer(paragraph.text):
-                hits.setdefault(match[0], bibliography)
+        hits = dict.fromkeys(author_year.findall(paragraph.text)) if author_year else {}
         if not hits:
-            anchor = _fallback_anchor(paragraph.text, work, author_year)
-            hits[anchor] = bibliography
-        for anchor, entry in hits.items():
-            _append_slice(paragraph, anchor, entry, slices, document_id)
+            hits = {_fallback_anchor(paragraph.text, work, None): None}
+        for anchor in hits:
+            _append_slice(paragraph, anchor, bibliography, slices, document_id)
     return paragraphs, slices
