@@ -27,10 +27,13 @@ _LIMITERS = {
     "arxiv": RateLimiter(3.0),
     "public": RateLimiter(0.3),
     "grobid": RateLimiter(0.3),
+    "github": RateLimiter(0.4),
+    "huggingface": RateLimiter(0.3),
 }
 _RETRYABLE = {0, 429, 500, 502, 503, 504}
 _SERVICE_HOSTS = {"s2": {"api.semanticscholar.org"}, "openalex": {"api.openalex.org"},
-                  "dblp": {"dblp.org", "sparql.dblp.org"}}
+                  "dblp": {"dblp.org", "sparql.dblp.org"}, "github": {"api.github.com"},
+                  "huggingface": {"huggingface.co"}}
 _PUBLIC_SOURCES = {"arxiv", "public"}
 _ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org", "ar5iv.org", "export.arxiv.org"}
 _REDIRECTS = {301, 302, 303, 307, 308}
@@ -174,7 +177,7 @@ class PublicHTTP:
             if self.remaining <= 0 or self._budget_denied(budget_namespace, key):
                 raise FetchError(budget_error) from None
             raise
-        retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex"} else _RETRYABLE
+        retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex", "github", "huggingface"} else _RETRYABLE
         if cached is not None:
             if cached["status"] not in retryable:
                 return Download(cached["url"], cached["status"], cached["content_type"],
@@ -192,6 +195,12 @@ class PublicHTTP:
             headers["x-api-key"] = api_key
         if source == "openalex" and (api_key := os.environ.get("OPENALEX_API_KEY")):
             query["api_key"] = api_key
+        if source in {"github", "huggingface"}:
+            if source == "github":
+                headers["Accept"] = "application/vnd.github+json"
+            token_name = "GITHUB_TOKEN" if source == "github" else "HF_TOKEN"
+            if token := os.environ.get(token_name, "").strip():
+                headers["Authorization"] = f"Bearer {token}"
 
         attempts = 4 if source == "s2" else 1
         options = {"headers": headers, "timeout": 25 if source == "grobid" else 12,
@@ -305,6 +314,12 @@ class PublicHTTP:
         data = self._decode_json(source, url, self.get(source, url, params))
         if not isinstance(data, dict):
             raise FetchError(f"{source} did not return a JSON object")
+        return data
+
+    def json_list(self, source: str, url: str, params: dict | None = None) -> list:
+        data = self._decode_json(source, url, self.get(source, url, params))
+        if not isinstance(data, list):
+            raise FetchError(f"{source} did not return a JSON array")
         return data
 
     @staticmethod

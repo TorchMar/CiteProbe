@@ -1,0 +1,48 @@
+"""Evidence-by-evidence adjudication of the frozen Stage 3 sample."""
+
+from citeprobe.contracts import CitationCategory as C, ErrorCauseCode as E
+
+SPOTLIGHT = ("W4-E18", "W4-E04", "W4-E06", "W4-E08", "W3-E15", "W3-E07")
+
+GOLD = {
+    "W1-E01": (C.Background_Mention, E.None_Match, "第39段把目标作列入数据选择文献，本文的个性化适应另有实现。"),
+    "W1-E02": (C.Background_Mention, E.None_Match, "第51段在相关工作介绍目标作如何区分域内外样本权重，未用于当前方案。"),
+    "W1-E03": (C.Background_Mention, E.None_Match, "第8段介绍目标作权重学习，第9段转向本文的双向知识迁移。第2段所摘成本加权短句实际指向陈等人，不能单独证明目标施引。"),
+    "W1-E04": (C.Background_Mention, E.None_Match, "第7段将目标作列为实例加权先例，具体对照的是2019年分类器重加权方案，无法确认复用目标作的翻译适应步骤。"),
+    "W1-E05": (C.Method_Extension, E.None_Match, "第8段明确把机器翻译批次加权迁移到自动语音识别，第75段给出混合域数据的训练实现。"),
+    "W1-E07": (C.Background_Mention, E.None_Match, "第14段列举实例加权、域分类和数据选择，未把所引方法作为共享任务方案。"),
+    "W1-E09": (C.Background_Mention, E.Self_Or_Coauthor_Boundary, "第22和33段把目标作放在实例加权综述分类。目标学者参与署名，不能计入独立第三方。"),
+    "W1-E14": (C.Background_Mention, E.None_Match, "第6段区分两篇同年论文，把目标作逐句对训练损失加权的做法置于相关工作。"),
+    "W1-E15": (C.Method_Extension, E.None_Match, "第54和63段把批次加权改用于组合泛化实验，并据目标作选择采样比例。"),
+    "W1-E16": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本缺少合法公开正文，标题不能决定对目标作的使用方式。"),
+    "W2-E01": (C.Background_Mention, E.None_Match, "引言和第125段并列介绍结构约束语言理解模型，未显示当前图网络复用句法引导结构。"),
+    "W2-E02": (C.Background_Mention, E.None_Match, "第18段的引用组用于说明变换器在自然语言处理中的应用，交通预测方案未显示采用目标作。"),
+    "W2-E03": (C.Background_Mention, E.Self_Or_Coauthor_Boundary, "第18段仅以目标作支持语言学信息的价值，实验预训练目标承接另一项研究。目标学者的核心合作者参与署名。"),
+    "W2-E04": (C.Background_Mention, E.None_Match, "参考编号九绑定目标作，第1段用它说明自注意力的应用范围，量子自注意力方案未采用句法模块。"),
+    "W2-E05": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本缺少可读正文，不能判断目标作在视频定位中的作用。"),
+    "W2-E07": (C.Background_Mention, E.None_Match, "第1段列举带知识的预训练模型作背景，当前方案利用知识图谱，不见目标作句法模块的迁移。"),
+    "W2-E08": (C.Background_Mention, E.None_Match, "第46段在相关工作并列列举依存树和注意力限制研究，未把目标工作绑定到本文新方案。"),
+    "W2-E09": (C.Unknown_No_FullText, E.Implicit_Contrast_Or_Context_Gap, "第5和39段引用的是同年甲项双重协同匹配网络。混合参考条目中目标作是同年丙项。所抽正文无法核验目标作的用途，全文本身可读。"),
+    "W2-E15": (C.Unknown_No_FullText, E.Implicit_Contrast_Or_Context_Gap, "冻结样本标记取得全文，却没有保留目标引文或邻接段落，不能据此确认背景性使用。多位核心合作者参与署名。"),
+    "W2-E17": (C.Background_Mention, E.None_Match, "第12段在视觉问答综述中列举变换器在自然语言处理的成功，不构成方法采用。"),
+    "W3-E02": (C.Method_Extension, E.None_Match, "第13段明确受目标作启发，把要素拆分改成面向输出表格的格式要素解释和结构化生成。"),
+    "W3-E07": (C.Resource_Reuse_Only, E.Self_Or_Coauthor_Boundary, "数据集段落明确复用要素感知标注集构建训练和评测样本。后文另把目标方法用作比较来源，未作自身训练算法。目标学者参与署名。"),
+    "W3-E10": (C.Background_Mention, E.None_Match, "第37和39段的代码摘要流程回答函数用途等问题，目标作与其他思维链工作并列，未采用其四要素框架。"),
+    "W3-E11": (C.Method_Extension, E.None_Match, "第39段先叙述四要素提取，再把分步摘要迁移到图像查询改写，并明确取消预设的新闻要素类别。"),
+    "W3-E12": (C.Negative_Or_Limitation, E.None_Match, "第89和101段把目标提示作为基线复现，第105段报告新法超过该基线，并未把它用作自身框架。"),
+    "W3-E13": (C.Resource_Reuse_Only, E.None_Match, "第24段明确使用目标作改进的新闻测试集，第26和31段单独运行目标方法作为基线。"),
+    "W3-E14": (C.Negative_Or_Limitation, E.None_Match, "第21段直接质疑四个预设要素能否覆盖人工摘要的多样性，并说明自身基准目标不同。"),
+    "W3-E15": (C.Method_Extension, E.Resource_Vs_Method_Boundary, "第31和40段以目标作四要素框架为参照，改用实体标记和微调。第44段亦复用测试集，资源与方法两条用途并存。"),
+    "W3-E16": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本无可读正文，不能用标题中的要素感知推定方法继承。"),
+    "W3-E18": (C.Method_Extension, E.None_Match, "第57和58段将要素感知摘要用于医学任务，与上下文学习和本文方法组合，超出纯基线对比。"),
+    "W4-E01": (C.Background_Mention, E.None_Match, "第27段在检索增强对齐的综述中列举翻译等应用，未运行或改动目标作流程。"),
+    "W4-E03": (C.Background_Mention, E.None_Match, "第1段仅把目标作列在翻译相关文献中，智能体过程奖励机制没有证据复用目标方法。"),
+    "W4-E04": (C.Background_Mention, E.Survey_Exposition_Overreach, "提示工程综述第三节在翻译条目复述知识挖掘、候选生成及选择，没有将这些步骤用作自己的方案。"),
+    "W4-E06": (C.Negative_Or_Limitation, E.Baseline_Comparison_Overreach, "第36段将目标作列作对照基线，第41段报告各方法结果。归入基线对比口径，所取原句本身未批评目标作。目标学者参与署名。"),
+    "W4-E08": (C.Background_Mention, E.Survey_Exposition_Overreach, "综述第34和35段分别介绍重排和多角度提示，所述十一语对结果来自被综述研究，并非该文独立实验。"),
+    "W4-E09": (C.Background_Mention, E.Resource_Vs_Method_Boundary, "第44段提到目标作的2024年翻译提示。第72段实际使用的模板指向何等人2025年的另一项工作，不能算作目标作资源复用。"),
+    "W4-E10": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本无可读引文，不能从低资源机器翻译主题推定沿用目标作。"),
+    "W4-E13": (C.Background_Mention, E.None_Match, "第11段把目标作列入自动生成提示的相关工作，类比推理流程不见目标方法迁移。"),
+    "W4-E16": (C.Background_Mention, E.None_Match, "附录第77段把目标作举为机器翻译应用示例，不是该综述提出的方法扩展。"),
+    "W4-E18": (C.Background_Mention, E.Survey_Exposition_Overreach, "第四章第三节第三小节综述知识挖掘、候选生成与选择，未实现新扩展。张倬胜第一作者、王瑞第九作者、赵海末位作者，须同时标明团队合著自引边界。"),
+}

@@ -17,6 +17,7 @@ from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_a._http import http_run
 from citeprobe.part_a.citation_collector import run_part_a_m2
+from citeprobe.part_a.ecosystem_collector import ecosystem_budget, run_part_a_ecosystem
 from citeprobe.part_a.fulltext_slicer import run_part_a_m3
 from citeprobe.part_a.scholar_profiler import run_part_a_m1
 
@@ -42,9 +43,14 @@ def run_part_a(
     corpus_path = write_json_model(out_dir / "parsed_citations.json", corpus)
     traces_path = write_jsonl_models(out_dir / "part_a_traces.jsonl", [*t1_traces, *t3_traces])
 
-    return {
+    paths = {
         "representative_works": works_path,
         "citing_candidates": pool_path,
         "parsed_citations": corpus_path,
         "part_a_traces": traces_path,
     }
+    if config.ecosystem_targets:
+        with http_run(cache, ecosystem_budget(config)):
+            ecosystem = run_part_a_ecosystem(config=config, cache=cache)
+        paths["ecosystem_impact"] = write_json_model(out_dir / "ecosystem_impact.json", ecosystem)
+    return paths
