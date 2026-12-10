@@ -10,7 +10,10 @@ from pathlib import Path
 
 from citeprobe.contracts import (
     CandidatePoolResult,
+    CitingCandidate,
     DecisionTraceEvent,
+    EcosystemImpactResult,
+    EvidenceRecord,
     ParsedCorpusResult,
     WorkSelectionResult,
     load_scholar_config,
@@ -91,14 +94,27 @@ def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
     pool = read_json_model(mock_dir / "citing_candidates.json", CandidatePoolResult)
     corpus = read_json_model(mock_dir / "parsed_citations.json", ParsedCorpusResult)
     traces = read_jsonl_models(mock_dir / "part_a_traces.jsonl", DecisionTraceEvent)
+    ecosystem = read_json_model(mock_dir / "ecosystem_impact.json", EcosystemImpactResult)
     store = CorpusStore(corpus)
     expanded = store.expand_context("W1-C02", para_idx=1, window=2)
     assert len(expanded) >= 3, "Expected expanded context paragraphs for W1-C02"
     print(
         f"[OK] Golden mvp_mock verified: works={len(works.representative_works)}, "
         f"candidates={len(pool.candidates)}, parsed_docs={len(corpus.documents)}, "
-        f"part_a_traces={len(traces)}, expand_context_sample={len(expanded)} paras"
+        f"part_a_traces={len(traces)}, ecosystem_artifacts={len(ecosystem.artifacts)}, "
+        f"expand_context_sample={len(expanded)} paras"
     )
+
+    audit_seed_path = root / "data" / "final_raw_audit_sample_40.json"
+    audit_seed = json.loads(audit_seed_path.read_text(encoding="utf-8"))
+    samples = audit_seed.get("samples", [])
+    assert audit_seed.get("sampled_count") == 40 and len(samples) == 40, (
+        f"Expected 40 stratified audit samples, got {len(samples)}"
+    )
+    for sample in samples:
+        EvidenceRecord.model_validate(sample["evidence_record"])
+        CitingCandidate.model_validate(sample["citing_candidate"])
+    print(f"[OK] Stage 3 frozen audit seed verified: {len(samples)} samples across W1-W4")
     return 0
 
 
@@ -139,6 +155,35 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_ablation(args: argparse.Namespace) -> int:
+    try:
+        from citeprobe.part_a.ablation_benchmark import run_audit_and_ablation
+    except ImportError as exc:
+        print(
+            "[ERROR] Stage 3 ablation_benchmark module is not available yet "
+            f"(Part A Stage 3 implementation pending): {exc}"
+        )
+        return 2
+
+    load_dotenv_if_exists()
+    config = load_scholar_config(args.config)
+    cache = SQLiteCache(db_path=args.cache_db, replay_only=args.replay_from_cache)
+    llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+    out_dir = Path(args.out_dir)
+    paths = run_audit_and_ablation(
+        config=config,
+        sample_seed_path=Path(args.sample_seed),
+        frozen_run_dir=Path(args.frozen_run_dir),
+        out_dir=out_dir,
+        cache=cache,
+        llm=llm,
+    )
+    print(f"[OK] Stage 3 audit & ablation completed -> {out_dir}")
+    for name, p in paths.items():
+        print(f"     - {name}: {p}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     root = _repo_root()
     parser = argparse.ArgumentParser(
@@ -171,6 +216,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Offline replay mode: serve all HTTP/LLM calls strictly from local SQLite cache.",
     )
     p_run.set_defaults(func=cmd_run)
+
+    p_ablation = sub.add_parser(
+        "audit-ablation",
+        help="Run Stage 3 40-sample human error audit & 3-way quantitative ablation benchmark.",
+    )
+    p_ablation.add_argument(
+        "--config",
+        default=str(root / "configs" / "wang_rui_full.yaml"),
+        help="Path to scholar YAML config (default: configs/wang_rui_full.yaml).",
+    )
+    p_ablation.add_argument(
+        "--sample-seed",
+        default=str(root / "data" / "final_raw_audit_sample_40.json"),
+        help="Path to 40-record stratified frozen audit seed JSON.",
+    )
+    p_ablation.add_argument(
+        "--frozen-run-dir",
+        default=str(root / "runs" / "final_raw"),
+        help="Read-only path to frozen full run outputs.",
+    )
+    p_ablation.add_argument(
+        "--out-dir",
+        default=str(root / "runs" / "stage3_ablation_raw"),
+        help="Output directory for human_audit_diff.json, ablation_metrics.json, and summary.",
+    )
+    p_ablation.add_argument(
+        "--cache-db",
+        default=str(root / ".cache" / "citeprobe_cache.sqlite3"),
+        help="SQLite cache path.",
+    )
+    p_ablation.add_argument(
+        "--replay-from-cache",
+        action="store_true",
+        help="Offline replay mode: serve all LLM/HTTP calls strictly from local SQLite cache.",
+    )
+    p_ablation.set_defaults(func=cmd_audit_ablation)
     return parser
 
 

@@ -13,13 +13,19 @@ import httpx
 from pydantic import ValidationError
 
 from citeprobe.contracts import (
+    AblationBenchmarkResult,
+    AblationSystemMetrics,
     AuthorRole,
     CandidatePoolResult,
     CitationCategory,
     CitingAuthorRaw,
     CitingCandidate,
     DecisionTraceEvent,
+    EcosystemImpactResult,
+    ErrorCauseCode,
     EvidenceRecord,
+    HumanAuditDiffResult,
+    HumanAuditItem,
     NotableAuthor,
     ParsedCorpusResult,
     VerificationStatus,
@@ -47,11 +53,112 @@ class TestContractsAndInfra(unittest.TestCase):
         self.assertEqual(mvp_cfg.scholar_name_zh, "王瑞")
         self.assertEqual(mvp_cfg.max_representative_works, 1)
         self.assertEqual(mvp_cfg.max_citing_per_work, 8)
+        self.assertEqual(len(mvp_cfg.ecosystem_targets), 0)
         self.assertEqual(full_cfg.max_representative_works, 4)
         self.assertEqual(len(full_cfg.pinned_works), 4)
+        self.assertEqual(len(full_cfg.ecosystem_targets), 7)
 
         fellows = json.loads((REPO_ROOT / "data" / "fellows_snapshot_seed.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(fellows["scholars"]), 20)
+
+    def test_stage3_ecosystem_fixture_audit_seed_and_contracts(self) -> None:
+        ecosystem = read_json_model(MOCK_DIR / "ecosystem_impact.json", EcosystemImpactResult)
+        self.assertEqual(len(ecosystem.artifacts), 2)
+        self.assertEqual(ecosystem.artifacts[0].platform, "github")
+        self.assertEqual(ecosystem.artifacts[1].platform, "huggingface_dataset")
+
+        seed_path = REPO_ROOT / "data" / "final_raw_audit_sample_40.json"
+        seed = json.loads(seed_path.read_text(encoding="utf-8"))
+        self.assertEqual(seed["sampled_count"], 40)
+        samples = seed["samples"]
+        self.assertEqual(len(samples), 40)
+        per_work: dict[str, int] = {}
+        ids: set[str] = set()
+        for sample in samples:
+            ev = EvidenceRecord.model_validate(sample["evidence_record"])
+            CitingCandidate.model_validate(sample["citing_candidate"])
+            per_work[ev.target_work_id] = per_work.get(ev.target_work_id, 0) + 1
+            ids.add(ev.evidence_id)
+        self.assertEqual(per_work, {"W1": 10, "W2": 10, "W3": 10, "W4": 10})
+        for spotlight in ("W4-E18", "W4-E04", "W4-E06", "W4-E08", "W3-E07", "W3-E15"):
+            self.assertIn(spotlight, ids)
+
+        with self.assertRaises(ValidationError):
+            HumanAuditItem(
+                evidence_id="W4-E18",
+                target_work_id="W4",
+                citing_work_id="W4-C18",
+                citing_title="Survey",
+                system_category=CitationCategory.Method_Extension,
+                human_gold_category=CitationCategory.Background_Mention,
+                category_match=False,
+                error_cause=ErrorCauseCode.None_Match,
+                audit_notes="Mismatch without error cause must fail.",
+            )
+
+        with self.assertRaises(ValidationError):
+            HumanAuditItem(
+                evidence_id="W4-E18",
+                target_work_id="W4",
+                citing_work_id="W4-C18",
+                citing_title="Survey",
+                system_category=CitationCategory.Method_Extension,
+                human_gold_category=CitationCategory.Background_Mention,
+                category_match=True,
+                error_cause=ErrorCauseCode.Survey_Exposition_Overreach,
+                audit_notes="Wrong category_match flag must fail.",
+            )
+
+        items = [
+            HumanAuditItem(
+                evidence_id=f"W1-E{idx:02d}",
+                target_work_id="W1",
+                citing_work_id=f"W1-C{idx:02d}",
+                citing_title=f"Paper {idx}",
+                system_category=CitationCategory.Background_Mention,
+                human_gold_category=(
+                    CitationCategory.Method_Extension if idx == 1 else CitationCategory.Background_Mention
+                ),
+                category_match=(idx != 1),
+                error_cause=(
+                    ErrorCauseCode.Implicit_Contrast_Or_Context_Gap if idx == 1 else ErrorCauseCode.None_Match
+                ),
+                audit_notes="Verified audit item.",
+            )
+            for idx in range(1, 36)
+        ]
+        diff = HumanAuditDiffResult(
+            sampled_count=35,
+            exact_category_matches=34,
+            exact_accuracy=round(34 / 35, 4),
+            self_or_coauthor_count=0,
+            items=items,
+        )
+        self.assertEqual(diff.sampled_count, 35)
+
+        ablation = AblationBenchmarkResult(
+            benchmark_sample_size=40,
+            systems=[
+                AblationSystemMetrics(
+                    system_id=sid,
+                    system_label_zh=sid,
+                    evaluated_count=40,
+                    accuracy_7class=0.8,
+                    macro_f1_7class=0.75,
+                    positive_precision=0.8,
+                    positive_recall=0.75,
+                    positive_f1=0.77,
+                    resource_separation_f1=0.8,
+                    verbatim_quote_grounding_rate=1.0,
+                    hallucinated_or_unverified_rate=0.0,
+                    prestige_verification_accuracy=0.95,
+                    restraint_compliance_rate=1.0,
+                )
+                for sid in ("direct_llm_qa", "s2_snippet_only", "citeprobe_full")
+            ],
+            key_findings=["Full system outperforms baselines."],
+        )
+        self.assertEqual(len(ablation.systems), 3)
 
     def test_mvp_mock_fixtures_and_corpus_store(self) -> None:
         works = read_json_model(MOCK_DIR / "representative_works.json", WorkSelectionResult)

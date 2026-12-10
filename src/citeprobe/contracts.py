@@ -1,4 +1,4 @@
-"""Frozen Pydantic v2 data contracts shared across Part A (GPT) and Part B (DeepSeek).
+"""Frozen Pydantic v2 data contracts shared across Part A (GPT) and Part B (GPT).
 
 DO NOT MODIFY THIS FILE IN FEATURE BRANCHES WITHOUT TECH LEAD APPROVAL.
 All inter-module JSON/JSONL artifacts must validate cleanly against these models.
@@ -93,6 +93,16 @@ class PinnedWorkHint(BaseModel):
     selection_rationale: str = ""
 
 
+class EcosystemTargetHint(BaseModel):
+    artifact_id: str = Field(description="Stable ecosystem artifact ID, e.g., ECO-01")
+    name: str
+    platform: Literal["github", "huggingface_dataset", "huggingface_model"]
+    repo_id: str = Field(description="owner/repo on GitHub or namespace/name on HuggingFace")
+    linked_work_id: str = ""
+    related_paper_title: str = ""
+    scholar_role_note: str = ""
+
+
 class ScholarConfig(BaseModel):
     mode: Literal["mvp", "full"] = "mvp"
     scholar_name_zh: str
@@ -107,6 +117,7 @@ class ScholarConfig(BaseModel):
     focus_questions: list[str] = Field(default_factory=list)
     watchlist_scholars: list[str] = Field(default_factory=list)
     pinned_works: list[PinnedWorkHint] = Field(default_factory=list)
+    ecosystem_targets: list[EcosystemTargetHint] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_year_range(self) -> "ScholarConfig":
@@ -462,6 +473,140 @@ class AuditReport(BaseModel):
     revision_rounds: int = Field(default=0, ge=0)
     violations: list[AuditViolation] = Field(default_factory=list)
     summary: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Contracts — Bonus 1 (Ecosystem) & Bonus 3 (Human Audit + Ablation)
+# ---------------------------------------------------------------------------
+
+
+class EcosystemArtifactRecord(BaseModel):
+    artifact_id: str
+    name: str
+    platform: Literal["github", "huggingface_dataset", "huggingface_model"]
+    repo_id: str
+    url: str
+    linked_work_id: str = ""
+    related_paper_title: str = ""
+    scholar_role_note: str = ""
+    fetch_status: Literal["ok", "unavailable"] = "ok"
+    description: str = ""
+    stars: int | None = Field(default=None, ge=0)
+    forks: int | None = Field(default=None, ge=0)
+    open_issues: int | None = Field(default=None, ge=0)
+    watchers: int | None = Field(default=None, ge=0)
+    downloads_30d: int | None = Field(default=None, ge=0)
+    likes: int | None = Field(default=None, ge=0)
+    downstream_model_count: int | None = Field(default=None, ge=0)
+    downstream_examples: list[str] = Field(default_factory=list)
+    primary_language_or_task: str = ""
+    license_name: str = ""
+    last_updated: str = ""
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _check_url(self) -> "EcosystemArtifactRecord":
+        if not self.url.strip().startswith(("http://", "https://")):
+            raise ValueError(f"EcosystemArtifactRecord {self.artifact_id} requires a valid http(s) url.")
+        return self
+
+
+class EcosystemImpactResult(BaseModel):
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    scholar_name_zh: str
+    scholar_name_en: str
+    isolation_statement: str = "开源项目与数据集社区指标独立呈现，不计入学术论文正文正向施引篇数。"
+    artifacts: list[EcosystemArtifactRecord] = Field(default_factory=list)
+
+
+class ErrorCauseCode(str, Enum):
+    None_Match = "None_Match"
+    Survey_Exposition_Overreach = "Survey_Exposition_Overreach"
+    Baseline_Comparison_Overreach = "Baseline_Comparison_Overreach"
+    Self_Or_Coauthor_Boundary = "Self_Or_Coauthor_Boundary"
+    Resource_Vs_Method_Boundary = "Resource_Vs_Method_Boundary"
+    Paywall_Or_Parser_Limitation = "Paywall_Or_Parser_Limitation"
+    Implicit_Contrast_Or_Context_Gap = "Implicit_Contrast_Or_Context_Gap"
+
+
+class HumanAuditItem(BaseModel):
+    evidence_id: str
+    target_work_id: str
+    citing_work_id: str
+    citing_title: str
+    system_category: CitationCategory
+    human_gold_category: CitationCategory
+    category_match: bool
+    is_self_or_core_coauthor: bool = False
+    overlapping_authors: list[str] = Field(default_factory=list)
+    quote_verified_in_fulltext: bool = True
+    notable_author_verified: bool = True
+    error_cause: ErrorCauseCode = ErrorCauseCode.None_Match
+    audit_notes: str = Field(min_length=5)
+
+    @model_validator(mode="after")
+    def _check_match_consistency(self) -> "HumanAuditItem":
+        expected_match = self.system_category == self.human_gold_category
+        if self.category_match != expected_match:
+            raise ValueError(
+                f"Audit item {self.evidence_id}: category_match={self.category_match} "
+                f"conflicts with system={self.system_category.value} vs gold={self.human_gold_category.value}."
+            )
+        if not self.category_match and self.error_cause == ErrorCauseCode.None_Match:
+            raise ValueError(
+                f"Mismatched audit item {self.evidence_id} must specify a non-None_Match error_cause."
+            )
+        return self
+
+
+class HumanAuditDiffResult(BaseModel):
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    source_run_id: str = "final_raw"
+    sampled_count: int = Field(ge=35)
+    exact_category_matches: int = Field(ge=0)
+    exact_accuracy: float = Field(ge=0.0, le=1.0)
+    self_or_coauthor_count: int = Field(ge=0)
+    spotlight_cases: list[str] = Field(default_factory=list)
+    error_breakdown: dict[str, int] = Field(default_factory=dict)
+    items: list[HumanAuditItem] = Field(min_length=35)
+
+    @model_validator(mode="after")
+    def _check_counts(self) -> "HumanAuditDiffResult":
+        if self.sampled_count != len(self.items):
+            raise ValueError(
+                f"sampled_count ({self.sampled_count}) must equal len(items) ({len(self.items)})."
+            )
+        actual_matches = sum(1 for item in self.items if item.category_match)
+        if self.exact_category_matches != actual_matches:
+            raise ValueError(
+                f"exact_category_matches ({self.exact_category_matches}) must equal "
+                f"actual matching items ({actual_matches})."
+            )
+        return self
+
+
+class AblationSystemMetrics(BaseModel):
+    system_id: Literal["direct_llm_qa", "s2_snippet_only", "citeprobe_full", "citeprobe_full_third_party"]
+    system_label_zh: str
+    evaluated_count: int = Field(ge=1)
+    accuracy_7class: float = Field(ge=0.0, le=1.0)
+    macro_f1_7class: float = Field(ge=0.0, le=1.0)
+    positive_precision: float = Field(ge=0.0, le=1.0)
+    positive_recall: float = Field(ge=0.0, le=1.0)
+    positive_f1: float = Field(ge=0.0, le=1.0)
+    resource_separation_f1: float = Field(ge=0.0, le=1.0)
+    verbatim_quote_grounding_rate: float = Field(ge=0.0, le=1.0)
+    hallucinated_or_unverified_rate: float = Field(ge=0.0, le=1.0)
+    prestige_verification_accuracy: float = Field(ge=0.0, le=1.0)
+    restraint_compliance_rate: float = Field(ge=0.0, le=1.0)
+    notes: str = ""
+
+
+class AblationBenchmarkResult(BaseModel):
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    benchmark_sample_size: int = Field(ge=35)
+    systems: list[AblationSystemMetrics] = Field(min_length=3)
+    key_findings: list[str] = Field(min_length=1)
 
 
 # ---------------------------------------------------------------------------

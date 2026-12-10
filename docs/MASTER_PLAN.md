@@ -1,6 +1,6 @@
 # CiteProbe 全局项目规划书与双轨作战手册
 
-> 本文件由项目总负责人制定，用于统一全局技术定标、两步走敏捷节奏、GPT 与 DeepSeek 的零冲突模块切分边界、Git 协作规范以及各阶段验收红线。截止日期：2026 年 12 月 20 日 23:59。
+> 本文件由项目总负责人制定，用于统一全局技术定标、两步走敏捷节奏、双轨零冲突模块切分边界（阶段一、二由 GPT 与 DeepSeek 协作完成，自阶段三起 Part A 与 Part B 均由 GPT 承担）、Git 协作规范以及各阶段验收红线。截止日期：2026 年 12 月 20 日 23:59。
 
 ---
 
@@ -11,7 +11,7 @@
 | 主目标学者 | 上海交通大学**王瑞老师**，DBLP 唯一标识 `162/0530-15`，Google Scholar 编号 `nQv9D1YAAAAJ`，个人主页 `https://wangruinlp.github.io/` | 施引文献高度集中在 ACL Anthology 与 arXiv，公开全文获取率高；履历横跨 CNRS、NICT 与 SJTU 且 DBLP 重名超 15 人，天然具备高说服力的跨机构消歧案例；代表作兼具算法与评测基准，便于精准展示克制边界 |
 | 大模型通道 | 主通道采用上海交通大学**致远一号**开放端点 `https://models.sjtu.edu.cn/api/v1`，通过 `.env` 区分快速模型与推理模型，支持校外切换至阿里云百炼兼容端点 | 零成本稳定调用，通过 `LLMClient` 内置响应缓存与 `<think>` 标签剥离逻辑，直接兼容深度推理模型结构化输出 |
 | 开发推进策略 | **先用 48 小时跑通单篇 MVP 小 Demo，复盘真实边缘案例后再扩展至 4 篇代表作与三大加分项** | 避免前期在复杂细节上空转，第一时间验证端到端数据链路、全文切片质量与致远一号提示词稳定性 |
-| 协作分工模式 | **总负责人**冻结契约与底座 -> **GPT 负责 Part A** -> **DeepSeek 负责 Part B** -> 合入主分支联调 | 两个功能分区物理目录隔离，仅通过已校验的 JSON 文件与 `CorpusStore` 交互，彻底消除合并冲突与互相等待 |
+| 协作分工模式 | **总负责人**冻结契约与底座 -> **GPT-A 负责 Part A** -> **GPT-B 负责 Part B** -> 合入主分支联调 | 阶段一、二由 GPT 与 DeepSeek 分轨完成并合入；自阶段三起 Part A 与 Part B 均由 GPT 承担，物理目录严格隔离，仅通过已校验的 JSON 文件与 `CorpusStore` 交互，彻底消除合并冲突与互相等待 |
 
 ---
 
@@ -50,11 +50,25 @@
   2. 合入 `main` 后一键执行 `python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final`，在 `runs/final_raw/` 冻结 4 篇代表作总计约 65–72 篇全文精查原始产物；
   3. `runs/final_raw/` 须满足：四篇漏斗与合计行 100% 闭合；真实触发 `T1`–`T6` 中至少 5 类高质量自主决策（必含 `T1`、`T2`、`T3`、`T4`、`T6`，并力争覆盖真实 `T5`）；每条证据的 `para_idx` 与 `verbatim_quote` 精确可回查；`audit_report.json` 中 `passed` 为 `true` 且支持 `--replay-from-cache` 零外网完整重放。
 
-### 阶段三：三大加分项落地与人工误差审计（12.12 – 12.16）
+### 阶段三：三大加分项落地与人工误差审计（12.12 – 12.16，当前执行）
 
-- **加分项 2（高性价比优先）**：将单文件 HTML 报告升级为离线交互式证据溯源看板，内置覆盖漏斗图表、高声望学者团队引文关系图以及点击正文 `[W1-E01]` 标签展开右侧原文与决策轨迹抽屉。
-- **加分项 1（延伸生态独立章节）**：调用 GitHub 与 HuggingFace 公开接口统计王瑞老师相关开源项目与数据集生态（如 `SumCoT`、`R-Judge`、`DeepMath-103k`），在报告末尾单列章节呈现，不与论文正文引用混算。
-- **加分项 3（定量对照实验）与人工复核**：从原始输出抽取 35–40 条样本完成逐条人工核验，单独生成 `human_audit_diff.json` 剖析真实误判原因，并对比“纯大模型直接问答”、“仅用 Semantic Scholar 短句”与“本系统完整版”三组对照实验指标。
+- **加分项 2（高性价比优先）**：将单文件 HTML 报告升级为离线交互式证据溯源看板，内置覆盖漏斗图表、高声望学者团队引文关系图以及点击正文 `[W1-E01]` 标签展开右侧原文与决策轨迹抽屉，并对自引及核心合作者合著样本进行透明独立性披露。
+- **加分项 1（延伸生态独立章节）**：调用 GitHub 与 HuggingFace 公开接口统计王瑞老师相关开源项目与数据集生态（如 `SG-Net`、`SumCoT`、`MAPS-mt`、`R-Judge`、`DeepMath-103K`、`DeepMath-Zero-7B`），在报告末尾单列章节呈现，不与论文正文引用混算。
+- **加分项 3（定量对照实验）与人工复核**：从冻结全量输出 `runs/final_raw/` 分层抽取 40 条样本（`W1`–`W4` 每篇 10 条）完成逐条人工核验，单独生成 `human_audit_diff.json` 剖析真实误判原因（重点剖析 `W4-E18`、`W4-E04`、`W4-E06`、`W4-E08`、`W3-E15` 等边界），并对比纯大模型直接问答、仅用 Semantic Scholar 短句与本系统完整版三组对照实验指标。
+
+- **总负责人前置底座已就绪**（位于 `main`）：
+  - `src/citeprobe/contracts.py` 已增量冻结 `EcosystemTargetHint`、`EcosystemImpactResult`、`ErrorCauseCode`、`HumanAuditItem`、`HumanAuditDiffResult`、`AblationSystemMetrics` 与 `AblationBenchmarkResult`；
+  - `src/citeprobe/cli.py` 已新增 `audit-ablation` 子命令入口并扩展 `verify-fixtures` 对生态夹具与 40 样本审计种子的校验；
+  - `configs/wang_rui_full.yaml` 已增补 `ECO-01` 至 `ECO-07` 共 7 项经核实的 GitHub 与 HuggingFace 生态目标；`configs/wang_rui_mvp.yaml` 保持空列表以确保既有单篇单测零额外网络请求；
+  - `tests/fixtures/mvp_mock/ecosystem_impact.json` 模拟夹具与 40 条分层冻结审计种子 `data/final_raw_audit_sample_40.json` 已就位。
+- **双轨 GPT 分工与阶段三实验指导书**：
+  - **Part A（GPT-A，分支 `feat/stage3-part-a-gpt`）**：严格按 [docs/LAB_STAGE3_PART_A_GPT.md](LAB_STAGE3_PART_A_GPT.md) 执行——实现 GitHub 与 HuggingFace 开源生态采集器、40 样本逐条人工误差审计 `human_audit_diff.json` 与三组定量消融对照评测 `ablation_metrics.json`。
+  - **Part B（GPT-B，分支 `feat/stage3-part-b-gpt`）**：严格按 [docs/LAB_STAGE3_PART_B_GPT.md](LAB_STAGE3_PART_B_GPT.md) 执行——升级单文件零外链离线交互式证据溯源看板、补充目标学者与核心合作者重叠透明标注、渲染延伸生态隔离章节并落盘 `AUD-ECOSYSTEM` 审计红线。
+- **阶段三合入与验收红线**：
+  1. 两条分支各自保持零领地越界与全套单元测试通过，绝不改写或删除 `runs/final_raw/`、`runs/mvp_stage1_raw/`、`.cache/citeprobe_cache.sqlite3` 与 `.env`；
+  2. `survey_report.html` 在断网离线条件下流畅运行交互漏斗图、团队关系图、多维筛选与右侧 `[W1-E01]` 原文及反事实抽屉溯源，零外链 CDN 依赖；
+  3. 开源生态数据严格隔离于报告末尾独立章节，绝不混入正文正向施引篇数，并完整兼容 `--replay-from-cache` 断网重放；
+  4. `citeprobe audit-ablation` 稳定输出符合契约的 `human_audit_diff.json`、`ablation_metrics.json` 与 `ablation_summary.md`，清晰展现完整系统在引用真实性、资源切分与克制合规上的定量优势。
 
 ### 阶段四：设计报告、跨学者冒烟验证与封版提交（12.17 – 12.20）
 
@@ -71,17 +85,20 @@
 | 角色 | 独占可修改目录 | 核心职责 | 严禁触碰的文件 |
 | :--- | :--- | :--- | :--- |
 | **总负责人（老大）** | `src/citeprobe/contracts.py`、`src/citeprobe/infra/`、`src/citeprobe/cli.py`、`configs/`、`data/`、`tests/fixtures/`、`docs/` | 契约冻结、基础设施维护、分支合并、端到端联调与最终审计 | 合并前不擅自覆写 Part A/B 内部实现 |
-| **Part A（GPT 负责）** | `src/citeprobe/part_a/`、`tests/part_a/` | M1 学者跨机构消歧与锚点建档、M2 双库正向施引采集与多版本去重抽样、M3 四级公开全文瀑布流与正文切片 | `contracts.py`、`infra/`、`cli.py`、`part_b/`、`tests/fixtures/` |
-| **Part B（DeepSeek 负责）** | `src/citeprobe/part_b/`、`tests/part_b/` | 高声望学者顺位核验、M4 六类引用性质状态机与 `T2`/`T4`/`T5`/`T6` 触发、M5 闭合统计、独立克制性审计器与中文字报及 HTML 渲染 | `contracts.py`、`infra/`、`cli.py`、`part_a/`、`tests/fixtures/` |
+| **Part A（GPT-A 负责）** | `src/citeprobe/part_a/`、`tests/part_a/` | M1 学者跨机构消歧与锚点建档、M2 双库正向施引采集与多版本去重抽样、M3 四级公开全文瀑布流与正文切片、阶段三开源生态采集与 40 样本审计消融评测 | `contracts.py`、`infra/`、`cli.py`、`part_b/`、`tests/fixtures/` |
+| **Part B（阶段三起由 GPT-B 负责，前两阶段由 DeepSeek 完成）** | `src/citeprobe/part_b/`、`tests/part_b/` | 高声望学者顺位核验、M4 六类引用性质状态机与 `T2`/`T4`/`T5`/`T6` 触发、M5 闭合统计、独立克制性审计器、自引边界标注、延伸生态隔离渲染与交互式 HTML 看板 | `contracts.py`、`infra/`、`cli.py`、`part_a/`、`tests/fixtures/` |
 
 ### 模块间唯一通信契约
 
-Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部通过以下 4 个经 `contracts.py` 强类型校验的文件完成交接：
+Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部通过以下经 `contracts.py` 强类型校验的文件完成交接：
 
 1. `representative_works.json`：对应模型 `WorkSelectionResult`，携带代表作清单以及拆分后的 `core_method_anchors` 与 `resource_anchors`。
 2. `citing_candidates.json`：对应模型 `CandidatePoolResult`，携带去重合并后的施引候选与初始漏斗计数。
 3. `parsed_citations.json`：对应模型 `ParsedCorpusResult`，携带每篇施引的 `version_read`、有序自然段列表 `paragraphs` 及初步定位切片 `initial_slices`；Part B 通过共享的 `CorpusStore` 实现 `expand_context` 与 `search_sections` 按需扩读。
 4. `part_a_traces.jsonl`：对应模型 `DecisionTraceEvent`，记录 Part A 产生的 `T1_Disambiguation` 与 `T3_Preprint_Fallback` 轨迹，由 Part B 读取并合并进最终 `decision_trace.jsonl`。
+5. `ecosystem_impact.json`（阶段三可选，对应模型 `EcosystemImpactResult`）：当配置包含 `ecosystem_targets` 时由 Part A 生成，由 Part B 在报告末尾单列隔离章节渲染并受 `AUD-ECOSYSTEM` 审计。
+
+此外，阶段三独立子命令 `audit-ablation` 读取只读种子 `data/final_raw_audit_sample_40.json`，输出 `human_audit_diff.json`（`HumanAuditDiffResult`）、`ablation_metrics.json`（`AblationBenchmarkResult`）与 `ablation_summary.md`。
 
 ---
 
@@ -101,15 +118,51 @@ Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部�
 ## 五、Git 分支协作与联调制度
 
 1. `main` 分支始终保持可运行、测试全绿状态。
-2. GPT 切出独立分支 `git checkout -b feat/part-a-gpt`，完成后执行 `python -m unittest discover -s tests -v` 与真实 `--part a` 冒烟运行并推送分支。
-3. DeepSeek 切出独立分支 `git checkout -b feat/part-b-deepseek`，无需等待 GPT，直接使用 `--from-dir tests/fixtures/mvp_mock` 跑通 `--part b` 并确保全部自测与审计规则通过后推送分支。
-4. 总负责人审阅两条分支的变更范围（确认无越界改动），依次合入 `main` 并执行 `python -m citeprobe run --config configs/wang_rui_mvp.yaml --part all` 完成 MVP 小 Demo 联调验收。
+2. GPT-A 从最新 `main` 切出独立分支 `git checkout -b feat/stage3-part-a-gpt`，完成后执行全套单测、`--part a` 与 `audit-ablation` 验收并推送分支。
+3. GPT-B 从最新 `main` 切出独立分支 `git checkout -b feat/stage3-part-b-gpt`，无需等待 GPT-A，直接使用已包含 `ecosystem_impact.json` 的 `tests/fixtures/mvp_mock` 跑通 `--part b` 并确保全部自测与审计规则通过后推送分支。
+4. 总负责人审阅两条分支的变更范围（确认无越界改动且未破坏冻结的 `runs/final_raw/` 与缓存基线），依次合入 `main` 并完成阶段三端到端联调与 `--replay-from-cache` 离线复核验收。
 
 ---
 
-## 六、可直接复制给两位开发助手的阶段二启动指令（当前执行）
+## 六、可直接复制给两位 GPT 开发助手的阶段三启动指令（当前执行）
 
-### 发给 GPT 的阶段二 Part A 启动指令
+### 发给 GPT-A 的阶段三 Part A 启动指令
+
+```text
+你是 CiteProbe 项目的 Part A 核心工程师，代号 GPT-A。阶段二四篇代表作全量已合入 main 并在 runs/final_raw/ 冻结产出，现在正式进入阶段三（开源生态扩展采集、40 样本人工误差审计与三组定量消融对照实验）。
+请先完整阅读仓库内的 `docs/LAB_STAGE3_PART_A_GPT.md`、`docs/MASTER_PLAN.md`、`src/citeprobe/contracts.py` 和 `src/citeprobe/cli.py`。
+严格约束：
+1. 从最新 `main` 切出新分支 `feat/stage3-part-a-gpt`，只允许修改或新增 `src/citeprobe/part_a/` 与 `tests/part_a/`，严禁触碰 `contracts.py`、`infra/`、`cli.py`、`configs/`、`data/`、`part_b/` 与 `tests/fixtures/`。
+2. 严禁读取、修改或提交 `.env`，严禁修改或删除 `runs/final_raw/`、`runs/mvp_stage1_raw/` 与 `.cache/citeprobe_cache.sqlite3`；始终保持 `M1 -> M2 -> M3` 原有 HTTP 预算与缓存键完全兼容 `--replay-from-cache`。
+3. 按 `docs/LAB_STAGE3_PART_A_GPT.md` 的 Task 1 到 Task 3 逐项落实：
+   - 扩展 `part_a/_http.py` 的受控 GitHub 与 HuggingFace 白名单与可选令牌隔离，新建 `part_a/ecosystem_collector.py` 采集 `configs/wang_rui_full.yaml` 中的 7 项生态目标（`ecosystem_targets` 为空时零请求），并在 `part_a/pipeline.py` 于 `M3` 之后独立落盘 `ecosystem_impact.json`；
+   - 新建 `part_a/ablation_benchmark.py` 实现 `run_audit_and_ablation`，读取 `data/final_raw_audit_sample_40.json` 逐条完成 40 样本人工金标准审计 `human_audit_diff.json`（重点标注 `W4-E18`、`W4-E04`、`W4-E06`、`W4-E08`、`W3-E15`、`W3-E07` 的综述过判、基线对比、资源切分与自引合著边界），并运行 `direct_llm_qa`、`s2_snippet_only`、`citeprobe_full` 与 `citeprobe_full_third_party` 定量对照评测输出 `ablation_metrics.json` 与纯中文总结 `ablation_summary.md`（中文名词后禁加英文括号注释）；
+   - 新建 `tests/part_a/test_stage3_part_a.py` 补全离线单元测试。
+4. 完成后使用 `python -B` 运行 `verify-fixtures`、全套 `unittest`、`--config configs/wang_rui_full.yaml --part a --run-id stage3_part_a` 与 `audit-ablation --out-dir runs/stage3_ablation_raw`（含 `--replay-from-cache` 验证），清理 `__pycache__` 与临时目录（不提交 `runs/`），推送 `origin feat/stage3-part-a-gpt` 并发起 PR 汇报生态指标摘要、40 样本审计准确率与三组消融对比结果。
+```
+
+### 发给 GPT-B 的阶段三 Part B 启动指令
+
+```text
+你是 CiteProbe 项目的 Part B 核心工程师，代号 GPT-B（阶段三起由你接手维护 Part B）。阶段二已合入 main 且总负责人已预先就位阶段三契约、模拟生态夹具 `tests/fixtures/mvp_mock/ecosystem_impact.json` 与 40 样本种子，现在正式进入阶段三（离线交互式溯源看板、自引边界透明标注与延伸生态隔离渲染）。
+请先完整阅读仓库内的 `docs/LAB_STAGE3_PART_B_GPT.md`、`docs/MASTER_PLAN.md`、`src/citeprobe/contracts.py`、`src/citeprobe/part_b/pipeline.py` 和 `src/citeprobe/part_b/auditor_and_reporter.py`。
+严格约束：
+1. 从最新 `main` 切出新分支 `feat/stage3-part-b-gpt`，只允许修改或新增 `src/citeprobe/part_b/` 与 `tests/part_b/`，严禁触碰 `contracts.py`、`infra/`、`cli.py`、`configs/`、`data/`、`part_a/` 与 `tests/fixtures/`。
+2. 无需等待 GPT-A，直接使用 `tests/fixtures/mvp_mock/`（已自带 `ecosystem_impact.json`）并行开发调试；绝不修改或删除 `runs/final_raw/`、`runs/mvp_stage1_raw/`、`.cache/citeprobe_cache.sqlite3` 与 `.env`。
+3. 严格保持既有 `run_part_b_m5`、`_render_html`、`RestraintAuditor.audit` 的向后兼容签名与全部既有测试断言（包括单文件 HTML 零外链 CDN、无英文括号夹注等红线）。
+4. 按 `docs/LAB_STAGE3_PART_B_GPT.md` 的 Task 1 到 Task 4 逐项落实：
+   - 升级 `_render_html` 为单文件自包含离线交互式看板（安全内联状态 JSON 防 `</script>` 注入、顶部代表作切换与 KPI 卡片、内联 SVG 覆盖漏斗图与 7 类柱状图联动筛选、内联 SVG 高声望学者团队引文关系图、可点击 `[W1-E01]` 正文标签与多维过滤表，以及右侧滑出原文邻接段落 `<mark>` 高亮与 `T1`–`T6` 反事实决策抽屉）；
+   - 新增 `_detect_coauthor_overlap` 识别目标学者与核心合作者合著施引，在 `survey_report.md` 漏斗表下方补充确定性 `独立性口径说明` 并在证据表与交互看板中清晰标注独立第三方与合著团队；
+   - 在 `part_b/pipeline.py` 容错读取可选 `ecosystem_impact.json`（及可选审计消融产物），在 `survey_report.md` 与 `survey_report.html` 末尾单列隔离展示，并在 `RestraintAuditor` 新增 `AUD-ECOSYSTEM` 规则严防开源指标混入论文正向结论；
+   - 新建 `tests/part_b/test_stage3_part_b.py` 补全离线单元测试。
+5. 完成后使用 `python -B` 运行 `verify-fixtures`、全套 `unittest` 与 `--config configs/wang_rui_mvp.yaml --part b --from-dir tests/fixtures/mvp_mock --run-id stage3_part_b_mock`，本地浏览器核验交互 HTML 无误后清理 `__pycache__` 与临时运行目录，推送 `origin feat/stage3-part-b-gpt` 并发起 PR 汇报验收摘要。
+```
+
+---
+
+## 七、阶段二归档启动指令（已完成，仅留档参考）
+
+### 阶段二 Part A 启动指令（已归档）
 
 ```text
 你是 CiteProbe 项目的 Part A 核心工程师。阶段一 MVP 已合入 main 并清理旧分支，现在正式进入阶段二（Demo 复盘调优与王瑞老师 4 篇代表作全量检索）。
@@ -121,7 +174,7 @@ Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部�
 4. 完成后运行全套单元测试与 `configs/wang_rui_full.yaml --part a` 真实检索验收，清理临时缓存文件后推送 `origin feat/stage2-part-a-gpt` 并发起 PR，汇报 4 篇代表作的施引漏斗、作者指标补全覆盖率、全文获取率与真实触发的 T1/T3 案例。
 ```
 
-### 发给 DeepSeek 的阶段二 Part B 启动指令
+### 阶段二 Part B 启动指令（已归档，DeepSeek 执行）
 
 ```text
 你是 CiteProbe 项目的 Part B 核心工程师。阶段一 MVP 已合入 main 并清理旧分支，现在正式进入阶段二（Demo 复盘调优与 4 篇代表作全量核查报告）。
@@ -135,7 +188,7 @@ Part A 与 Part B 之间**不产生任何跨目录函数直接调用**，全部�
 
 ---
 
-## 七、阶段一归档启动指令（已完成，仅留档参考）
+## 八、阶段一归档启动指令（已完成，仅留档参考）
 
 ### 阶段一 Part A 启动指令（已归档）
 

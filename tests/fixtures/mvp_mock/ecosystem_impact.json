@@ -1,0 +1,60 @@
+{
+  "generated_at": "2026-12-10T13:15:00+00:00",
+  "scholar_name_zh": "王瑞",
+  "scholar_name_en": "Rui Wang",
+  "isolation_statement": "开源项目与数据集社区指标独立呈现，不计入学术论文正文正向施引篇数。",
+  "artifacts": [
+    {
+      "artifact_id": "ECO-01",
+      "name": "SumCoT",
+      "platform": "github",
+      "repo_id": "Alsace08/SumCoT",
+      "url": "https://github.com/Alsace08/SumCoT",
+      "linked_work_id": "W1",
+      "related_paper_title": "Element-aware Summarization with Large Language Models: Expert-aligned Evaluation and Chain-of-Thought Method",
+      "scholar_role_note": "王瑞老师通讯指导代表作 W1 官方代码与专家对齐评测集仓库",
+      "fetch_status": "ok",
+      "description": "Official code and expert-aligned evaluation annotations for Element-aware Summarization (ACL 2023).",
+      "stars": 96,
+      "forks": 14,
+      "open_issues": 3,
+      "watchers": 96,
+      "downloads_30d": null,
+      "likes": null,
+      "downstream_model_count": null,
+      "downstream_examples": [],
+      "primary_language_or_task": "Python",
+      "license_name": "MIT",
+      "last_updated": "2025-11-18T08:00:00Z",
+      "note": "Golden mvp_mock fixture entry for isolated ecosystem rendering."
+    },
+    {
+      "artifact_id": "ECO-02",
+      "name": "DeepMath-103K",
+      "platform": "huggingface_dataset",
+      "repo_id": "zwhe99/DeepMath-103K",
+      "url": "https://huggingface.co/datasets/zwhe99/DeepMath-103K",
+      "linked_work_id": "",
+      "related_paper_title": "DeepMath-103K: A Large-Scale, Challenging, Decontaminated, and Verifiable Mathematical Dataset for Advancing Reasoning",
+      "scholar_role_note": "王瑞老师课题组合作发布的可验证高难度数学推理数据集",
+      "fetch_status": "ok",
+      "description": "Decontaminated verifiable mathematical reasoning dataset supporting RL-Zero training.",
+      "stars": null,
+      "forks": null,
+      "open_issues": null,
+      "watchers": null,
+      "downloads_30d": 18500,
+      "likes": 240,
+      "downstream_model_count": 6,
+      "downstream_examples": [
+        "zwhe99/DeepMath-Zero-7B",
+        "zwhe99/DeepMath-Zero-Math-7B",
+        "zwhe99/DeepMath-Zero-3B"
+      ],
+      "primary_language_or_task": "mathematical-reasoning",
+      "license_name": "mit",
+      "last_updated": "2026-04-02T10:30:00Z",
+      "note": "Golden mvp_mock fixture entry for isolated ecosystem rendering."
+    }
+  ]
+}
