@@ -20,21 +20,27 @@ def surname(name: str) -> str:
 
 
 def doi_id(value: str | None) -> str:
-    if not value:
+    if not isinstance(value, str) or not value:
         return ""
     value = unquote(value).strip()
     if value.startswith(("https://", "http://")):
-        value = urlsplit(value).path.lstrip("/")
+        try:
+            value = urlsplit(value).path.lstrip("/")
+        except ValueError:
+            return ""
     match = _DOI.search(value)
     return match.group().rstrip(".,;").lower() if match else ""
 
 
 def arxiv_id(value: str | None, *, versioned: bool = False) -> str:
-    if not value:
+    if not isinstance(value, str) or not value:
         return ""
     value = unquote(value).strip().lower()
     if value.startswith(("https://", "http://")):
-        parsed = urlsplit(value)
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return ""
         if parsed.hostname not in {"arxiv.org", "export.arxiv.org", "www.arxiv.org",
                                    "ar5iv.labs.arxiv.org", "ar5iv.org", "doi.org"}:
             return ""
@@ -44,6 +50,15 @@ def arxiv_id(value: str | None, *, versioned: bool = False) -> str:
     if not re.fullmatch(_ARXIV, value):
         return ""
     return value if versioned else re.sub(r"v\d+$", "", value)
+
+
+def is_preprint_location(location: dict) -> bool:
+    if arxiv_id(location.get("landing_page_url")) or arxiv_id(location.get("pdf_url")):
+        return True
+    version = location.get("version")
+    return version in {"acceptedVersion", "submittedVersion"} or (
+        version != "publishedVersion" and (location.get("source") or {}).get("type") == "repository"
+    )
 
 
 def token_overlap(left: str, right: str) -> float:

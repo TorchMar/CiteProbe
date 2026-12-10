@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup, Tag
 
@@ -21,10 +22,12 @@ _STANDARD_HEADING = re.compile(
     r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
 )
 _APPENDIX = re.compile(r"^(?:Appendix\b.{0,85}|[A-Z](?:\.\d+)*\.?\s+[A-Z][^.!?]{2,75})$")
-_NUMERIC_MARKERS = re.compile(r"\[\s*\d+(?:\s*(?:[,;–—−-])\s*\d+)*\s*\]")
-_NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d+)\]\s*|(\d+)[.)]\s+(?=[A-Z]))")
+_NUMERIC_MARKERS = re.compile(r"\[\s*\d{1,6}(?:\s*[,;–—−-]\s*\d{1,6})*\s*\]")
+_NUMERIC_ENTRY = re.compile(r"^\s*(?:\[(\d{1,6})\]\s*|(\d{1,6})[.)]\s+(?=[A-Z]))")
 _DASH = re.compile(r"\s*[–—−-]\s*")
 _WORD_BREAK = re.compile(r"(?<=[A-Za-z])[-\u00ad]\s*\n\s*(?=[a-z])")
+_TEI = "{http://www.tei-c.org/ns/1.0}"
+_XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
 
 
 def _clean(text: str) -> str:
@@ -46,6 +49,8 @@ def matches_numeric_citation(text: str, target: int) -> bool:
 def _citation_years(work: RepresentativeWork) -> set[int]:
     stem = work.arxiv_id.rsplit("/", 1)[-1][:2]
     years = {work.year}
+    if work.arxiv_id or (work.doi and not work.doi.casefold().startswith("10.18653/")):
+        years.update((work.year + 1, work.year + 2))
     if (len(stem) == 2 and stem.isdecimal()):
         year = int(stem) + (1900 if int(stem) >= 91 else 2000)
         if 0 <= work.year - year <= 3:
@@ -107,9 +112,8 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
 def _fallback_anchor(text: str, work: RepresentativeWork, author_year) -> str:
     if author_year and (match := author_year.search(text)):
         return match[0]
-    if any(anchor.casefold() == "sumcot" for anchor in work.core_method_anchors):
-        match = re.search(r"\bSumCoT\b", text, re.I)
-        if match:
+    for anchor in work.core_method_anchors:
+        if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, re.I):
             return match[0]
     title = re.search(re.escape(work.title), text, re.I)
     return title[0] if title else ""
@@ -131,9 +135,86 @@ def _bib_keys(node: Tag) -> set[str]:
         value = node.get(attribute)
         if isinstance(value, str):
             if attribute == "href":
-                value = urlsplit(value).fragment
+                try:
+                    value = urlsplit(value).fragment
+                except ValueError:
+                    continue
             refs.extend(unquote(value).split())
     return {key.lstrip("#") for key in refs}
+
+
+class _TEITree(ElementTree.TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.nodes = 0
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.nodes += 1
+        if self.depth > 128 or self.nodes > 100_000:
+            raise ValueError("TEI exceeds structural limits")
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+    def doctype(self, *_args):
+        raise ValueError("TEI document type declarations are disabled")
+
+
+def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
+                     default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+    try:
+        document = ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=_TEITree()))
+    except (ElementTree.ParseError, LookupError, ValueError):
+        return [], []
+    body = document.find(f"{_TEI}text/{_TEI}body")
+    if body is None:
+        return [], []
+
+    bibliography = {}
+    for reference in document.iter(f"{_TEI}biblStruct"):
+        identifier = reference.get(_XML_ID)
+        # Publication dates in GROBID are often attributes without text.
+        text = _clean(" ".join((*reference.itertext(),
+                                *(date.get("when", "") for date in reference.iter(f"{_TEI}date")))))
+        if identifier and _matches_reference(text, work):
+            bibliography[identifier] = text
+
+    paragraphs, slices = [], []
+    primary_reference = next(iter(bibliography.values()), "")
+    author_year = _author_year_pattern(work, primary_reference, default_surname)
+
+    def read(node: ElementTree.Element, section: str) -> None:
+        heading = node.find(f"{_TEI}head")
+        if heading is not None:
+            section = _clean("".join(heading.itertext())) or section
+        if node.tag not in {f"{_TEI}p", f"{_TEI}ab"}:
+            for child in node:
+                read(child, section)
+            return
+        text = _clean("".join(node.itertext()))
+        if not text:
+            return
+        paragraph = DocParagraph(para_idx=len(paragraphs), section_title=section, text=text)
+        paragraphs.append(paragraph)
+        refs = [ref for ref in node.iter(f"{_TEI}ref") if ref.get("type") == "bibr"]
+        anchors = {}
+        for ref in refs:
+            marker = _clean("".join(ref.itertext()))
+            for target in ref.get("target", "").split():
+                if marker and (reference := bibliography.get(target.lstrip("#"))):
+                    anchors.setdefault(marker, reference)
+        for marker, reference in anchors.items():
+            _append_slice(paragraph, marker, reference, slices, document_id)
+        if not anchors and not any(ref.get("target") for ref in refs):
+            _append_slice(paragraph, _fallback_anchor(text, work, author_year),
+                          primary_reference, slices, document_id)
+
+    read(body, "")
+    return paragraphs, slices
 
 
 def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
@@ -223,10 +304,16 @@ def _pdf_blocks(pdf: bytes) -> list[str]:
         import fitz
 
     pages = []
+    characters = 0
     try:
         with fitz.open(stream=pdf, filetype="pdf") as document:
+            if document.page_count > 300:
+                return []
             for page in document:
                 blocks = [b for b in page.get_text("blocks", sort=True) if b[6] == 0]
+                characters += sum(len(block[4]) for block in blocks)
+                if characters > 2_000_000:
+                    return []
                 pages.append((_column_order(blocks, page.rect.width), page.rect.height))
     except (fitz.FileDataError, RuntimeError, ValueError):
         return []
@@ -268,6 +355,18 @@ def _pdf_structure(blocks: list[str]) -> tuple[list[DocParagraph], list[str]]:
             continue
         text = _clean(" ".join(lines))
         if text:
+            if paragraphs and paragraphs[-1].section_title == section:
+                previous = paragraphs[-1]
+                if re.search(r"[A-Za-z]{2}-$", previous.text) and re.match(r"[a-z]{2}", text):
+                    previous.text = previous.text[:-1] + text
+                    continue
+                numeric_wrap = (re.search(r"\[\s*\d[\d\s,;–—−-]*$", previous.text)
+                                and re.match(r"[\d,;–—−\s-]+\]", text))
+                year_wrap = (re.search(r"\([^()]{0,150}\b(?:19|20)\d\d[a-z]?\s*;\s*$", previous.text)
+                             and re.match(r"[^()]{0,150}\b(?:19|20)\d\d[a-z]?\)", text))
+                if numeric_wrap or year_wrap:
+                    previous.text += " " + text
+                    continue
             paragraphs.append(DocParagraph(para_idx=len(paragraphs), section_title=section, text=text))
     return paragraphs, references
 
@@ -295,18 +394,20 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
     bibliography = next(iter(numeric.values()), "") or next(
         (_clean(ref) for ref in references if _matches_reference(ref, work)), ""
     )
-    author_year = _author_year_pattern(work, bibliography, default_surname)
     slices: list[CitationAnchorSlice] = []
+    if numeric:
+        for paragraph in paragraphs:
+            for marker in dict.fromkeys(_NUMERIC_MARKERS.findall(paragraph.text)):
+                if entry := next((ref for number, ref in numeric.items() if _label_matches(marker, number)), ""):
+                    _append_slice(paragraph, marker, entry, slices, document_id)
+        if slices:
+            return paragraphs, slices
+
+    author_year = _author_year_pattern(work, bibliography, default_surname)
     for paragraph in paragraphs:
-        hits = {}
-        for marker in _NUMERIC_MARKERS.finditer(paragraph.text):
-            for number, ref in numeric.items():
-                if _label_matches(marker[0], number):
-                    hits.setdefault(marker[0], ref)
-        if hits:
-            for anchor, entry in hits.items():
-                _append_slice(paragraph, anchor, entry, slices, document_id)
-        else:
-            anchor = _fallback_anchor(paragraph.text, work, author_year)
+        hits = dict.fromkeys(author_year.findall(paragraph.text)) if author_year else {}
+        if not hits:
+            hits = {_fallback_anchor(paragraph.text, work, None): None}
+        for anchor in hits:
             _append_slice(paragraph, anchor, bibliography, slices, document_id)
     return paragraphs, slices

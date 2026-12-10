@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import ipaddress
 import json
 import os
+import socket
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
-from citeprobe.infra import RateLimiter, SQLiteCache
+from citeprobe.infra import CacheMissInReplayError, RateLimiter, SQLiteCache
 
 S2 = "https://api.semanticscholar.org/graph/v1"
 OA = "https://api.openalex.org"
@@ -23,12 +26,99 @@ _LIMITERS = {
     "dblp": RateLimiter(0.6),
     "arxiv": RateLimiter(3.0),
     "public": RateLimiter(0.3),
+    "grobid": RateLimiter(0.3),
 }
 _RETRYABLE = {0, 429, 500, 502, 503, 504}
+_SERVICE_HOSTS = {"s2": {"api.semanticscholar.org"}, "openalex": {"api.openalex.org"},
+                  "dblp": {"dblp.org", "sparql.dblp.org"}}
+_PUBLIC_SOURCES = {"arxiv", "public"}
+_ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org", "ar5iv.org", "export.arxiv.org"}
+_REDIRECTS = {301, 302, 303, 307, 308}
+_BODY_LIMIT = 32 * 1024 * 1024
+_DATA_LIMIT = 16 * 1024 * 1024
+_SENSITIVE_QUERY = {"api-key", "apikey", "key", "token", "access-token", "auth", "authorization",
+                    "signature", "sig", "credential", "session", "sessionid", "password"}
+_NAT64 = tuple(map(ipaddress.ip_network, ("64:ff9b::/96", "64:ff9b:1::/48")))
+
+
+def _http_url(value: str) -> httpx.URL | None:
+    if not isinstance(value, str) or len(value) > 8192 or "\\" in value:
+        return None
+    try:
+        url = httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        return None
+    if url.scheme in {"http", "https"} and url.host and not url.userinfo:
+        return url
+    return None
+
+
+def _is_public_ip(address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and (
+        address.ipv4_mapped or address.sixtofour or address.teredo or any(address in net for net in _NAT64)
+    ):
+        return False
+    return address.is_global and not (address.is_multicast or address.is_reserved)
+
+
+def _public_host(host: str) -> bool:
+    try:
+        return _is_public_ip(ipaddress.ip_address(host))
+    except ValueError:
+        host = host.rstrip(".").lower()
+        return "." in host and not host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+
+
+def safe_source_url(value: str, *, reject_signed: bool = False) -> str:
+    """Keep clickable public provenance without credentials or signed queries."""
+    if (url := _http_url(value)) is None or not _public_host(url.host):
+        return ""
+    keys = {key.lower().replace("_", "-") for key in url.params.keys()}
+    if keys & _SENSITIVE_QUERY or any(key.startswith(("x-amz-", "x-goog-")) for key in keys):
+        if reject_signed:
+            return ""
+        url = url.copy_with(query=None)
+    return str(url.copy_with(fragment=None))
+
+
+def _public_destination(url: httpx.URL) -> httpx.URL | None:
+    port = 443 if url.scheme == "https" else 80
+    if url.port not in {None, port} or not _public_host(url.host):
+        return None
+    try:
+        addresses = {ipaddress.ip_address(info[4][0]) for info in
+                     socket.getaddrinfo(url.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM)}
+    except (OSError, ValueError):
+        return None
+    if not addresses or not all(map(_is_public_ip, addresses)):
+        return None
+    address = min(addresses, key=lambda ip: (ip.version, int(ip)))
+    return url.copy_with(host=str(address))
+
+
+def _document_client(url: httpx.URL) -> httpx.Client:
+    proxy = None if proxy_bypass(url.host) else getproxies().get(url.scheme)
+    tls = httpx.create_ssl_context()
+    if proxy and url.scheme == "https":
+        # The tunnel connects to the pinned IP. TLS must still authenticate
+        # the original hostname, including when HTTP CONNECT is in use.
+        def bind_origin(wrap):
+            def with_original_hostname(*args, **options):
+                options["server_hostname"] = url.raw_host.decode("ascii")
+                return wrap(*args, **options)
+            return with_original_hostname
+
+        tls.wrap_socket = bind_origin(tls.wrap_socket)
+        tls.wrap_bio = bind_origin(tls.wrap_bio)
+    return httpx.Client(proxy=proxy, verify=tls, trust_env=False)
 
 
 class FetchError(RuntimeError):
     """A source did not supply usable public data."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -46,68 +136,186 @@ class Download:
 class PublicHTTP:
     def __init__(self, cache: SQLiteCache, budget: int):
         self.cache = cache
+        self.budget = budget
         self.remaining = budget
 
     def get(self, source: str, url: str, params: dict | None = None) -> Download:
-        if urlsplit(url).scheme not in {"https", "http"} or not urlsplit(url).hostname:
-            return Download(url, 0)
-        query = dict(params or {})
-        key = self.cache.make_key({"url": url, "params": query})
-        namespace = f"part_a_http_{source}"
-        cached = self.cache.get(namespace, key)
-        retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex"} else _RETRYABLE
-        if cached is not None and (self.cache.replay_only or cached["status"] not in retryable):
-            return Download(cached["url"], cached["status"], cached["content_type"],
-                            base64.b64decode(cached["body"]))
+        return self._request(source, url, params)
 
-        headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)"}
+    def post_json(self, source: str, url: str, params: dict, payload: dict) -> dict | list:
+        """Send a JSON request using a cache key independent of dict key order."""
+        response = self._request(source, url, params, json_body=payload)
+        data = self._decode_json(source, url, response)
+        if not isinstance(data, (dict, list)):
+            raise FetchError(f"{source} did not return a JSON object or array")
+        return data
+
+    def post_pdf(self, url: str, pdf: bytes) -> Download:
+        return self._request("grobid", url, None, pdf=pdf)
+
+    def _request(self, source: str, url: str, params: dict | None,
+                 *, json_body: dict | None = None, pdf: bytes | None = None) -> Download:
+        parsed = _http_url(url)
+        if parsed is None or not self._allowed_origin(source, parsed):
+            return Download("", 0)
+        query = dict(params or {})
+        request_key = {"url": url, "params": query}
+        namespace = f"part_a_http_{source}"
+        if source in _PUBLIC_SOURCES:
+            namespace += "_v2"
+        if json_body is not None or pdf is not None:
+            namespace += "_post"
+        if json_body is not None:
+            request_key["json"] = json_body
+        if pdf is not None:
+            request_key["pdf_sha256"] = hashlib.sha256(pdf).hexdigest()
+        key = self.cache.make_key(request_key)
+        budget_namespace = f"{namespace}_budget_{self.budget}"
+        budget_error = "Part A HTTP request budget exhausted"
+        try:
+            cached = self.cache.get(namespace, key)
+        except CacheMissInReplayError:
+            if self.remaining <= 0 or self._budget_denied(budget_namespace, key):
+                raise FetchError(budget_error) from None
+            raise
+        retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex"} else _RETRYABLE
+        if cached is not None:
+            if cached["status"] not in retryable:
+                return Download(cached["url"], cached["status"], cached["content_type"],
+                                base64.b64decode(cached["body"]))
+            if self.cache.replay_only:
+                if self._budget_denied(budget_namespace, key):
+                    raise FetchError(budget_error)
+                return Download(cached["url"], cached["status"], cached["content_type"],
+                                base64.b64decode(cached["body"]))
+
+        headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)",
+                   "Accept-Encoding": "identity"}
+        if source == "grobid" and pdf is not None:
+            headers["Accept"] = "application/xml"
         if source == "s2" and (api_key := os.environ.get("S2_API_KEY")):
             headers["x-api-key"] = api_key
         if source == "openalex" and (api_key := os.environ.get("OPENALEX_API_KEY")):
             query["api_key"] = api_key
 
         attempts = 4 if source == "s2" else 1
+        options = {"headers": headers, "timeout": 25 if source == "grobid" else 12,
+                   "follow_redirects": False}
+        method = "POST" if json_body is not None or pdf is not None else "GET"
+        if json_body is not None:
+            options["json"] = json_body
+        if pdf is not None:
+            options["files"] = {"input": ("paper.pdf", pdf, "application/pdf")}
+        request_url = parsed.copy_merge_params(query) if query else parsed
         for attempt in range(attempts):
-            if self.remaining <= 0:
-                raise FetchError("Part A HTTP request budget exhausted")
-            self.remaining -= 1
-            _LIMITERS[source].wait()
             try:
-                response = httpx.get(url, params=query, headers=headers, timeout=12,
-                                     follow_redirects=True)
-            except (httpx.RequestError, httpx.InvalidURL):
-                result = Download(url, 0)
+                result, delay = self._exchange(source, method, request_url, options)
+            except FetchError:
+                # Cache hits spend no budget. Replay needs the actual denied key.
+                self.cache.set(budget_namespace, key, True)
+                raise
+            if result.status != 429 or attempt == attempts - 1:
                 break
-
-            # Only paper download redirects are needed for provenance. API query
-            # strings can contain credentials and are never cached as URLs.
-            final_url = url if source in {"s2", "openalex"} else str(response.url)
-            result = Download(final_url, response.status_code,
-                              response.headers.get("content-type", "").split(";")[0].lower(),
-                              response.content if response.status_code == 200 else b"")
-            if response.status_code != 429 or attempt == attempts - 1:
-                break
-            delay = response.headers.get("retry-after", "")
-            time.sleep(max(2 ** attempt, min(30, int(delay)) if delay.isdecimal() else 0))
+            time.sleep(max(2 ** attempt, min(30, int(delay)) if delay.isascii() and delay.isdecimal()
+                                           and len(delay) <= 6 else 0))
 
         self.cache.set(namespace, key, {
             "url": result.url, "status": result.status, "content_type": result.content_type,
             "body": base64.b64encode(result.body).decode("ascii"),
         })
+        if result.status in retryable and self._budget_denied(budget_namespace, key):
+            self.cache.set(budget_namespace, key, False)
         return result
 
-    def json(self, source: str, url: str, params: dict | None = None) -> dict:
-        response = self.get(source, url, params)
-        if not response.ok:
-            status = f"HTTP {response.status}" if response.status else "connection failed"
-            raise FetchError(f"{source} {urlsplit(url).path}: {status}")
+    @staticmethod
+    def _allowed_origin(source: str, url: httpx.URL) -> bool:
+        if source in _SERVICE_HOSTS:
+            return url.scheme == "https" and url.port in {None, 443} and url.host in _SERVICE_HOSTS[source]
+        return source == "grobid" or (source in _PUBLIC_SOURCES and _public_host(url.host))
+
+    def _exchange(self, source: str, method: str, url: httpx.URL, options: dict) -> tuple[Download, str]:
+        for _ in range(6):
+            if self.remaining <= 0:
+                raise FetchError("Part A HTTP request budget exhausted")
+            public = source in _PUBLIC_SOURCES
+            self.remaining -= 1
+            limiter = "arxiv" if public and url.host.rstrip(".") in _ARXIV_HOSTS else source
+            _LIMITERS[limiter].wait()
+            # The connected destination is the checked literal IP, so its DNS
+            # name cannot resolve to a different network between check and use.
+            destination = _public_destination(url) if public else url
+            if destination is None:
+                break
+            final_url = safe_source_url(str(url)) if public else ""
+            try:
+                client = _document_client(url) if public else httpx.Client(trust_env=source != "grobid")
+                headers = options["headers"]
+                extensions = None
+                if public:
+                    host = url.raw_host.decode("ascii")
+                    headers = {**headers, "Host": f"[{host}]" if ":" in host else host}
+                    extensions = {"sni_hostname": host}
+                with client, client.stream(method, destination, **{**options, "headers": headers},
+                                           extensions=extensions) as response:
+                    status = response.status_code
+                    location = response.headers.get("location")
+                    if status in _REDIRECTS and location and method == "GET" and source != "grobid":
+                        if len(location) > 8192 or "\\" in location:
+                            break
+                        following = _http_url(str(url.join(location)))
+                        if (following is None or not self._allowed_origin(source, following)
+                                or (url.scheme == "https" and following.scheme != "https")
+                                or (not public and url.host != following.host)):
+                            break
+                        url = following
+                        continue
+                    content_type = response.headers.get("content-type", "").split(";")[0].lower()
+                    limit = _BODY_LIMIT if public and content_type in {"application/pdf", "application/x-pdf"} else _DATA_LIMIT
+                    body = self._read_body(response, limit) if status == 200 else b""
+                    if body is None:
+                        break
+                    return Download(final_url, status, content_type, body), response.headers.get("retry-after", "")
+            except (httpx.RequestError, httpx.InvalidURL):
+                break
+        return Download("", 0), ""
+
+    @staticmethod
+    def _read_body(response: httpx.Response, limit: int) -> bytes | None:
+        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+            return None
+        length = response.headers.get("content-length", "")
+        if length.isascii() and length.isdecimal() and (len(length) > 9 or int(length) > limit):
+            return None
+        deadline = time.monotonic() + 45
+        body = bytearray()
+        for chunk in response.iter_bytes(chunk_size=65536):
+            if len(body) + len(chunk) > limit or time.monotonic() > deadline:
+                return None
+            body.extend(chunk)
+        return bytes(body)
+
+    def _budget_denied(self, namespace: str, key: str) -> bool:
         try:
-            data = json.loads(response.body)
-        except (ValueError, UnicodeError) as exc:
-            raise FetchError(f"{source} returned invalid JSON") from exc
+            return self.cache.get(namespace, key) is True
+        except CacheMissInReplayError:
+            return False
+
+    def json(self, source: str, url: str, params: dict | None = None) -> dict:
+        data = self._decode_json(source, url, self.get(source, url, params))
         if not isinstance(data, dict):
             raise FetchError(f"{source} did not return a JSON object")
         return data
+
+    @staticmethod
+    def _decode_json(source: str, url: str, response: Download):
+        if not response.ok:
+            status = f"HTTP {response.status}" if response.status else "connection failed"
+            parsed = _http_url(url)
+            raise FetchError(f"{source} {parsed.path if parsed else ''}: {status}", status=response.status)
+        try:
+            return json.loads(response.body)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise FetchError(f"{source} returned invalid JSON") from exc
 
 
 _current: ContextVar[PublicHTTP | None] = ContextVar("part_a_http", default=None)
