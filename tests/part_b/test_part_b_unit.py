@@ -394,6 +394,29 @@ class TestRestraintAuditor(unittest.TestCase):
         violations = auditor.audit("#### 正向实质学术影响核查结论\n- 采用 [W1-E01]。\n", [fabricated])
         self.assertTrue(any(v.rule_id == "AUD-QUOTE" for v in violations))
 
+    def test_auditor_rejects_quote_assigned_to_wrong_paragraph(self) -> None:
+        store, records = self._records_and_store()
+        record = records[0].model_copy(deep=True)
+        mention = record.mentions[0]
+        self.assertTrue(store.verify_substring(record.citing_work_id, mention.verbatim_quote))
+        mention.para_idx = 999
+        self.assertEqual(RestraintAuditor(store).audit("[W1-E01]", [record])[0].rule_id, "AUD-QUOTE")
+
+    def test_coauthor_audit_matches_inserted_hyphen_and_omitted_middle_initial(self) -> None:
+        store, records = self._records_and_store()
+        record = records[0].model_copy(deep=True)
+        auditor = RestraintAuditor(store)
+        for stored, reported in (
+            ("Chengqing Zong", "Cheng-Qing Zong"),
+            ("Christopher D. Manning", "Christopher Manning"),
+        ):
+            with self.subTest(stored=stored, reported=reported):
+                record.notable_authors[0].name = stored
+                self.assertIn("AUD-COAUTHOR", {
+                    v.rule_id for v in auditor.audit(f"{reported}采用了该方法 [W1-E01]。", [record])
+                })
+                self.assertEqual(auditor.audit(f"{reported}所在团队采用了该方法 [W1-E01]。", [record]), [])
+
     def test_auditor_passes_clean_deterministic_report(self) -> None:
         store, records = self._records_and_store()
         auditor = RestraintAuditor(store)
@@ -466,17 +489,25 @@ class TestReportAndAuditPipeline(unittest.TestCase):
                     report = paths[key].read_text(encoding="utf-8")
                     self.assertIn("本次核查范围内未发现可计入正向实质影响的证据。", report)
 
-    def test_revision_budget_exhaustion_keeps_original_report_and_audit(self) -> None:
+    def test_revision_budget_exhaustion_replaces_invalid_section(self) -> None:
         config, selection, pool, store, _ = _load_context()
         llm = FakeLLM(classify_map=_make_classify_map())
         records, traces = _run_m4(llm, store)
+        work = selection.representative_works[0]
+        selection = selection.model_copy(update={
+            "representative_works": [work] + [
+                work.model_copy(update={"work_id": f"W{i}"}) for i in range(2, 5)
+            ],
+        })
         original = (
-            "#### 正向实质学术影响核查结论\n"
+            f"### W1 {work.title}（{work.year}）\n#### 正向实质学术影响核查结论\n"
             "- 已有工作采用了原方法以生成摘要（Summarization） [W1-E01]。\n"
             "- 另一项研究将核心方法扩展至跨语言对话摘要场景 [W1-E02]。\n"
         )
+        valid = "### W2 第二篇代表作\n#### 过滤项、未知项与覆盖边界声明\n本次尚无可核实材料，结论限定在实际检索范围内。"
+        exhausted = BudgetExceededError("LLM call budget exhausted.")
         with tempfile.TemporaryDirectory() as tmp, patch.object(
-            llm, "chat", side_effect=[original, BudgetExceededError("LLM call budget exhausted.")]
+            llm, "chat", side_effect=[original, valid, exhausted, exhausted, exhausted]
         ) as chat:
             _, audit, paths = run_part_b_m5(
                 config=config,
@@ -489,11 +520,15 @@ class TestReportAndAuditPipeline(unittest.TestCase):
                 llm=llm,
             )
 
-            self.assertEqual(chat.call_count, 2)
-            self.assertFalse(audit.passed)
+            self.assertEqual(chat.call_count, 5)
+            self.assertTrue(audit.passed, audit.violations)
             self.assertEqual(audit.revision_rounds, 0)
-            self.assertEqual({v.rule_id for v in audit.violations}, {"AUD-CNFORMAT"})
-            self.assertIn(original, paths["survey_report_md"].read_text(encoding="utf-8"))
+            report = paths["survey_report_md"].read_text(encoding="utf-8")
+            self.assertNotIn("Summarization） [W1-E01]", report)
+            self.assertIn("[W1-E01]", report)
+            self.assertIn(valid, report)
+            self.assertIn("### W3", report)
+            self.assertIn("### W4", report)
             for call in chat.call_args_list:
                 system = call.args[0][0]["content"]
                 for instruction in (

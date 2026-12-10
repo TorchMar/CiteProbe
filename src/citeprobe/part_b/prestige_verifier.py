@@ -15,8 +15,14 @@ Every accepted notable author produces one ``T4_Prestige_Verification`` trace.
 from __future__ import annotations
 
 import json
+import os
 import re
+import unicodedata
 from pathlib import Path
+from urllib.parse import quote, urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
 
 from citeprobe.contracts import (
     AuthorRole,
@@ -26,7 +32,7 @@ from citeprobe.contracts import (
     NotableAuthor,
     TriggerCode,
 )
-from citeprobe.infra.cache import SQLiteCache
+from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 
 _WS_RE = re.compile(r"\s+")
 
@@ -37,6 +43,31 @@ _CITED_BY_THRESHOLD = 5000
 
 def _norm(name: str) -> str:
     return _WS_RE.sub(" ", name or "").strip().lower()
+
+
+def _name_key(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name.casefold())
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    parts = normalized.replace("-", "").replace(".", " ").split()
+    return " ".join(part for i, part in enumerate(parts) if len(part) > 1 or i in (0, len(parts) - 1))
+
+
+def _name_pattern(name: str) -> str:
+    """Match joined/hyphenated names and optional middle initials in prose."""
+    parts = name.replace("-", "").replace(".", " ").split()
+    patterns = []
+    for index, part in enumerate(parts):
+        if 0 < index < len(parts) - 1 and len(part) == 1:
+            continue
+        patterns.append(r"[-‐‑]?".join(map(re.escape, part)))
+    if not patterns:
+        return r"(?!)"
+    # Latin names can be adjacent to Chinese prose without spaces.
+    left = r"(?<![^\W_\u3400-\u9fff])"
+    right = r"(?![^\W_\u3400-\u9fff])"
+    if len(patterns) >= 2:
+        return left + r"\s+".join(patterns[:-1]) + r"\s+(?:[A-Za-z]\.\s*)*" + patterns[-1] + right
+    return left + patterns[0] + right
 
 
 def _load_snapshot(path: Path) -> dict:
@@ -52,11 +83,16 @@ def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None
     skipped. Trusted empty-affiliation matches are flagged for later review.
     """
     author_name = _norm(author.name)
+    normalized_name = _name_key(author.name)
     author_affil = _norm(author.affiliation)
     h_index = author.h_index or 0
     for scholar in scholars:
         names = [scholar.get("name", "")] + list(scholar.get("aliases", []))
-        if any(_norm(n) == author_name for n in names):
+        if any(
+            _norm(name) == author_name
+            or (len(normalized_name.split()) >= 2 and _name_key(name) == normalized_name)
+            for name in names
+        ):
             keywords = [k.strip().lower() for k in scholar.get("affiliation_keywords", [])]
             needs_review = False
             if keywords:
@@ -138,6 +174,84 @@ def _openalex_author_url(author: CitingAuthorRaw) -> str:
     return f"https://openalex.org/authors?search={search}"
 
 
+def _cached_lookup(cache, namespace, url, fetch):
+    key = cache.make_key(url)
+    try:
+        cached = cache.get(namespace, key)
+    except CacheMissInReplayError:
+        return {}
+    if cached is None:
+        try:
+            cached = fetch(url)
+        except (httpx.HTTPError, ValueError):
+            cached = {}
+        cache.set(namespace, key, cached)
+    return cached
+
+
+def _s2_homepage(url: str) -> dict:
+    headers = {"x-api-key": key} if (key := os.environ.get("S2_API_KEY")) else {}
+    response = httpx.get(url, headers=headers, timeout=10, follow_redirects=False)
+    response.raise_for_status()
+    profile = response.json()
+    homepage = profile.get("homepage") if isinstance(profile, dict) else None
+    return {"homepage": homepage} if isinstance(homepage, str) else {}
+
+
+def _academic_host(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
+            return ""
+        host = parsed.hostname or ""
+    except ValueError:
+        return ""
+    if (host.endswith((".edu", ".org"))
+            or re.search(r"\.(?:edu|ac)\.[a-z]{2}$", host)
+            or any(host == domain or host.endswith("." + domain) for domain in ("cas.cn", "cae.cn"))):
+        return host
+    return ""
+
+
+def _fetch_homepage(url: str) -> dict:
+    start_host = _academic_host(url)
+    for _ in range(4):
+        if not start_host or _academic_host(url) != start_host:
+            return {}
+        response = httpx.get(url, timeout=10, follow_redirects=False)
+        if response.is_redirect:
+            url = urljoin(url, response.headers.get("location", ""))
+            continue
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        return {"url": url, "text": soup.get_text(" ", strip=True)}
+    return {}
+
+
+def _verify_official_homepage(author: CitingAuthorRaw, cache: SQLiteCache) -> tuple[str, str, str] | None:
+    """Read an academic URL supplied by the source or by a known S2 author profile."""
+    if (author.h_index or 0) < 45 and (author.cited_by_count or 0) < 8000:
+        return None
+    match = re.search(r"https://[^\s,;)]+", author.affiliation)
+    url = match.group().rstrip(".") if match else ""
+    if not url and author.s2_author_id:
+        endpoint = "https://api.semanticscholar.org/graph/v1/author/" + quote(author.s2_author_id, safe="") + "?fields=homepage"
+        url = _cached_lookup(cache, "s2_author_homepage", endpoint, _s2_homepage).get("homepage", "")
+    if not _academic_host(url):
+        return None
+    cached = _cached_lookup(cache, "official_homepage", url, _fetch_homepage)
+    author_pattern = _name_pattern(author.name)
+    title = r"(?P<title>\b(?:ACL|IEEE|ACM|AAAI|ISCA)\s+Fellow\b|(?:中国科学院|中国工程院)院士)"
+    relationship = r"(?:\s*(?:[,，:：–—]|是|为)\s*|\s+(?:(?:is|was|became)\s+|(?:has been|was) (?:elected|named)\s+))"
+    attribution = re.search(
+        author_pattern + relationship + r"(?:an?\s+)?" + title,
+        cached.get("text", ""), re.IGNORECASE,
+    )
+    if attribution:
+        return cached.get("url", url), attribution.group("title"), attribution.group()
+    return None
+
+
 def verify_notable_authors(
     candidate: CitingCandidate,
     fellows_snapshot_path: Path,
@@ -148,7 +262,6 @@ def verify_notable_authors(
     Must enforce R3 (team_phrasing_required=True for all co-authored papers) and
     record T4 trace events for every accepted notable author.
     """
-    del cache  # snapshot is a small static file; read it directly (kept in signature for contract stability).
     snapshot = _load_snapshot(fellows_snapshot_path)
     scholars: list[dict] = snapshot.get("scholars", [])
     total_authors = len(candidate.authors)
@@ -175,7 +288,7 @@ def verify_notable_authors(
                     author_role=role,
                     affiliation=author.affiliation,
                     honor_title=honor,
-                    verification_source_type="static_fellow_snapshot",
+                    verification_source_type=matched.get("verification_source_type", "static_fellow_snapshot"),
                     verification_url=url,
                     verification_snippet=snippet,
                     team_phrasing_required=team_phrasing,
@@ -190,8 +303,21 @@ def verify_notable_authors(
             author.cited_by_count is not None and author.cited_by_count >= _CITED_BY_THRESHOLD
         )
         if high_h or high_cite:
+            homepage = _verify_official_homepage(author, cache)
+            if homepage:
+                url, honor, snippet = homepage
+                notable.append(NotableAuthor(name=author.name, author_role=role, affiliation=author.affiliation,
+                    honor_title=honor, verification_source_type="official_homepage", verification_url=url,
+                    verification_snippet=snippet, team_phrasing_required=team_phrasing))
+                traces.append(_make_t4_trace(candidate, author, role, honor, url))
+                continue
             honor = "高指标活跃学者（未命中本地会士快照）"
-            url = _openalex_author_url(author)
+            if not author.openalex_author_id and author.s2_author_id:
+                url = "https://www.semanticscholar.org/author/" + quote(author.s2_author_id, safe="")
+                source_label = "Semantic Scholar "
+            else:
+                url = _openalex_author_url(author)
+                source_label = "OpenAlex " if author.openalex_author_id else ""
             notable.append(
                 NotableAuthor(
                     name=author.name,
@@ -201,7 +327,7 @@ def verify_notable_authors(
                     verification_source_type="openalex_metric_only",
                     verification_url=url,
                     verification_snippet=(
-                        f"OpenAlex h_index={author.h_index}, cited_by_count={author.cited_by_count}"
+                        f"{source_label}h_index={author.h_index}, cited_by_count={author.cited_by_count}"
                     ),
                     team_phrasing_required=team_phrasing,
                 )

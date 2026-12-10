@@ -36,6 +36,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import CacheMissInReplayError
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
+from citeprobe.part_b.prestige_verifier import _name_pattern
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,11 @@ def _strip_think_and_fences(text: str) -> str:
 # ---------------------------------------------------------------------------
 # 1. Deterministic coverage stats
 # ---------------------------------------------------------------------------
+
+
+def _coverage_total(stats: CoverageStats) -> dict:
+    fields = [name for name in WorkCoverageBreakdown.model_fields if name != "target_work_id"]
+    return {"target_work_id": "合计", **{name: sum(getattr(b, name) for b in stats.per_work) for name in fields}}
 
 
 def _compute_coverage_stats(
@@ -202,14 +208,23 @@ class RestraintAuditor:
     def _audit_quote(self, evidence_records: list[EvidenceRecord]) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         for r in evidence_records:
+            if not r.mentions:
+                continue
+            try:
+                doc = self.corpus_store.get_doc(r.citing_work_id)
+            except KeyError:
+                paragraphs = {}
+            else:
+                paragraphs = {p.para_idx: " ".join(p.text.split()).lower() for p in doc.paragraphs}
             for m in r.mentions:
-                if not self.corpus_store.verify_substring(r.citing_work_id, m.verbatim_quote):
+                quote = " ".join(m.verbatim_quote.split()).lower()
+                if not quote or quote not in paragraphs.get(m.para_idx, ""):
                     violations.append(
                         AuditViolation(
                             rule_id="AUD-QUOTE",
                             severity="error",
                             location=f"{r.evidence_id}",
-                            message=f"证据 [{r.evidence_id}] 的原文短引无法在正文中回查（疑似改写）。",
+                            message=f"证据 [{r.evidence_id}] 的原文短引无法在 Para {m.para_idx} 中回查。",
                         )
                     )
         return violations
@@ -238,7 +253,7 @@ class RestraintAuditor:
                 if na.team_phrasing_required:
                     names.add(na.name)
         for name in names:
-            for m in re.finditer(re.escape(name), report_text):
+            for m in re.finditer(_name_pattern(name), report_text, flags=re.IGNORECASE):
                 start = max(0, m.start() - 25)
                 end = min(len(report_text), m.end() + 25)
                 window = report_text[start:end]
@@ -561,11 +576,14 @@ def _render_markdown(
             f"{b.resource_reuse_only_count} | {b.background_filtered_count} | "
             f"{b.negative_filtered_count} | {b.unknown_no_fulltext_count} |"
         )
+    if len(stats.per_work) > 1:
+        totals = _coverage_total(stats)
+        coverage_lines.append("| " + " | ".join(str(value) for value in totals.values()) + " |")
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
     evidence_lines = ["## 证据表\n", "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 高声望学者 |", "|---|---|---|---|---|---|---|"]
     for r in evidence_records:
-        notable = "; ".join(f"{a.name}（{a.honor_title}）" for a in r.notable_authors) or "—"
+        notable = "; ".join(f"{a.name}，{a.honor_title}" for a in r.notable_authors) or "—"
         evidence_lines.append(
             f"| [{r.evidence_id}] | {r.citing_title} | {r.citing_year} | "
             f"{r.verification_status.value} | {r.citation_category.value} | "
@@ -749,7 +767,8 @@ def _render_html(
         scholar_zh=config.scholar_name_zh,
         scholar_en=config.scholar_name_en,
         generated_at=stats.generated_at,
-        breakdowns=[b.model_dump(mode="json") for b in stats.per_work],
+        breakdowns=[b.model_dump(mode="json") for b in stats.per_work]
+        + ([_coverage_total(stats)] if len(stats.per_work) > 1 else []),
         body_html=Markup(_md_to_html(report_body)),
         records=records_view,
         traces=traces_view,
@@ -785,6 +804,23 @@ def run_part_b_m5(
             break
         report_body = revised
         revision_rounds += 1
+        violations = auditor.audit(report_body, evidence_records)
+
+    if any(v.severity == "error" for v in violations):
+        headings = list(re.finditer(r"^###\s+(W\d+)\b[^\n]*", report_body, re.MULTILINE))
+        generated = {
+            heading.group(1): report_body[heading.start():end].strip()
+            for heading, end in zip(headings, [h.start() for h in headings[1:]] + [len(report_body)])
+        }
+        breakdowns = {item.target_work_id: item for item in stats.per_work}
+        sections = []
+        for work in selection.representative_works:
+            work_records = [r for r in evidence_records if r.target_work_id == work.work_id]
+            section = generated.get(work.work_id, "")
+            if not section or any(v.severity == "error" for v in auditor.audit(section, work_records)):
+                section = _deterministic_section(work, breakdowns[work.work_id], work_records)
+            sections.append(section)
+        report_body = "\n\n".join(sections)
         violations = auditor.audit(report_body, evidence_records)
 
     errors = [v for v in violations if v.severity == "error"]
