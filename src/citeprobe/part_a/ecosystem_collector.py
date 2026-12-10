@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from citeprobe.contracts import EcosystemArtifactRecord, EcosystemImpactResult, EcosystemTargetHint, ScholarConfig
 from citeprobe.infra import SQLiteCache
-from citeprobe.part_a._http import FetchError, PublicHTTP, http_for, safe_source_url
+from citeprobe.part_a._http import FetchError, PublicHTTP, http_for, nonpublic_repository, safe_source_url
 
 _GITHUB = "https://github.com"
 _HF = "https://huggingface.co"
@@ -47,7 +47,7 @@ def _failure(record: EcosystemArtifactRecord, stage: str, exc: FetchError) -> Ec
 
 def _github(http: PublicHTTP, record: EcosystemArtifactRecord) -> EcosystemArtifactRecord:
     data = http.json("github", f"https://api.github.com/repos/{record.repo_id}")
-    if data.get("private") is True:
+    if nonpublic_repository(data):
         raise FetchError("项目未公开")
     url = safe_source_url(_text(data.get("html_url")), reject_signed=True)
     parsed = urlsplit(url)
@@ -75,7 +75,7 @@ def _huggingface(http: PublicHTTP, record: EcosystemArtifactRecord) -> Ecosystem
     dataset = record.platform == "huggingface_dataset"
     endpoint = "datasets" if dataset else "models"
     data = http.json("huggingface", f"{_HF}/api/{endpoint}/{record.repo_id}")
-    if data.get("private") is True:
+    if nonpublic_repository(data):
         raise FetchError("项目未公开")
     tags = [tag for tag in data.get("tags") or [] if isinstance(tag, str)] if isinstance(data.get("tags"), list) else []
     card = data.get("cardData") if isinstance(data.get("cardData"), dict) else {}
@@ -103,7 +103,7 @@ def _huggingface(http: PublicHTTP, record: EcosystemArtifactRecord) -> Ecosystem
         return _failure(record, "衍生模型查询", exc)
     by_name: dict[str, int] = {}
     for model in models[:_MODEL_LIMIT]:
-        if isinstance(model, dict) and model.get("private") is not True:
+        if isinstance(model, dict) and not nonpublic_repository(model):
             name = _text(model.get("id"), model.get("modelId"))
             if _repo_id(name) or (_MODEL_ID.fullmatch(name) and name not in {".", ".."}):
                 by_name[name] = max(by_name.get(name, 0), _number(model.get("downloads")) or 0)

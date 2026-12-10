@@ -19,7 +19,7 @@ from citeprobe.contracts import (
     ScholarConfig, write_json_model,
 )
 from citeprobe.infra import LLMClient, SQLiteCache
-from citeprobe.part_a._audit_gold import GOLD, SPOTLIGHT
+from citeprobe.part_a._audit_gold import BIBLIOGRAPHY_SUPPORT, GOLD, SPOTLIGHT, SUPPORT
 from citeprobe.part_a._identity import normalized_text, token_overlap
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -69,9 +69,17 @@ class _Honor:
 
 @dataclass(frozen=True)
 class _Prediction:
-    category: C = C.Unknown_No_FullText
+    category: C | None = None
     quotes: tuple[tuple[str, int | None], ...] = ()
     honors: tuple[_Honor, ...] = ()
+
+
+@dataclass(frozen=True)
+class _DirectAnswers:
+    matched: dict[str, _Prediction]
+    unmatched: list[_Prediction]
+    duplicates: int
+    invalid: int
 
 
 def _name(value: str) -> str:
@@ -84,7 +92,7 @@ def _name(value: str) -> str:
 def _load_seed(path: Path, frozen_dir: Path, config: ScholarConfig) -> _Seed:
     seed = _Seed.model_validate_json(path.read_text(encoding="utf-8"))
     ids = {sample.evidence_id for sample in seed.samples}
-    if (seed.sampled_count != 40 or len(seed.samples) != 40 or ids != GOLD.keys()
+    if (seed.sampled_count != 40 or len(seed.samples) != 40 or ids != GOLD.keys() or ids != SUPPORT.keys()
             or Counter(s.target_work_id for s in seed.samples) != dict.fromkeys(_WORKS, 10)
             or {w.work_id for w in seed.works} != _WORKS or len(seed.works) != len(_WORKS)
             or _name(seed.scholar_name_en) != _name(config.scholar_name_en)):
@@ -95,8 +103,18 @@ def _load_seed(path: Path, frozen_dir: Path, config: ScholarConfig) -> _Seed:
                 or record.target_work_id != sample.target_work_id or candidate.target_work_id != sample.target_work_id
                 or record.citing_work_id != sample.citing_work_id or candidate.citing_work_id != sample.citing_work_id
                 or normalized_text(record.citing_title) != normalized_text(candidate.canonical_title)
+                or record.citing_year != candidate.year
                 or sample.has_fulltext != (record.version_read.source_tier != "L4_none")):
             raise ValueError(f"Inconsistent frozen sample: {sample.evidence_id}")
+        support = SUPPORT[sample.evidence_id]
+        indices = {paragraph.para_idx for paragraph in sample.context_paragraphs}
+        if (len(indices) != len(sample.context_paragraphs) or bool(support) != bool(indices)
+                or any(not _quote_grounded(sample, quote, para) for para, quote in support)):
+            raise ValueError(f"Gold evidence no longer matches its frozen paragraphs: {sample.evidence_id}")
+        bibliography = [" ".join(row.bib_entry_matched.split()) for row in sample.initial_slices]
+        if any(not any(fragment in entry for entry in bibliography)
+               for fragment in BIBLIOGRAPHY_SUPPORT.get(sample.evidence_id, ())):
+            raise ValueError(f"Gold evidence no longer matches the frozen bibliography: {sample.evidence_id}")
     frozen = frozen_dir / "evidence_table.json"
     if frozen.is_file():
         rows = json.loads(frozen.read_text(encoding="utf-8"))
@@ -170,6 +188,10 @@ def _audit_item(sample: _Sample, config: ScholarConfig, full: _Prediction) -> Hu
         notes += "所给上下文没有可核原引句。" if not full.quotes else "至少一条引句无法在指定段落逐字核对。"
     if not authors_verified:
         notes += "至少一项声望声明缺少可独立确认的作者、顺位、机构或名录依据。"
+    for para, quote in SUPPORT[sample.evidence_id]:
+        notes += f"复核第{para}段原文“{quote}”。"
+    for fragment in BIBLIOGRAPHY_SUPPORT.get(sample.evidence_id, ()):
+        notes += f"参考条目原文“{fragment}”。"
     return HumanAuditItem(
         evidence_id=sample.evidence_id, target_work_id=sample.target_work_id, citing_work_id=sample.citing_work_id,
         citing_title=sample.evidence_record.citing_title, system_category=full.category, human_gold_category=gold,
@@ -193,9 +215,9 @@ def _snippet_prediction(candidate: CitingCandidate) -> _Prediction:
     return _Prediction(category, snippets)
 
 
-def _direct_answers(llm: LLMClient, works: list[RepresentativeWork], samples: list[_Sample]
-                    ) -> tuple[dict[str, _Prediction], list[_Prediction]]:
+def _direct_answers(llm: LLMClient, works: list[RepresentativeWork], samples: list[_Sample]) -> _DirectAnswers:
     matches, unmatched = {}, []
+    duplicates = invalid = 0
     for work in sorted(works, key=lambda item: item.work_id):
         message = (
             "From your unaided knowledge, list up to ten important or positive forward citations to the named "
@@ -211,24 +233,34 @@ def _direct_answers(llm: LLMClient, works: list[RepresentativeWork], samples: li
         if not isinstance(reply, dict) or not isinstance(reply.get("papers"), list):
             raise ValueError(f"Direct-answer model must return a papers array for {work.work_id}")
         candidates = [sample for sample in samples if sample.target_work_id == work.work_id]
+        unmatched_ids = set()
         for row in reply["papers"][:10]:
             if not isinstance(row, dict):
+                invalid += 1
                 unmatched.append(_Prediction())
                 continue
             prediction = _parse_answer(row)
-            match = _match_title(row, candidates)
-            if match is None or match.evidence_id in matches:
+            identity = _answer_identity(row)
+            if identity is None:
+                invalid += 1
                 unmatched.append(prediction)
-            else:
+                continue
+            match = _match_title(*identity, candidates)
+            if (match is None and identity in unmatched_ids) or (match is not None and match.evidence_id in matches):
+                duplicates += 1
+            elif match is not None:
                 matches[match.evidence_id] = prediction
-    return matches, unmatched
+            else:
+                unmatched_ids.add(identity)
+                unmatched.append(prediction)
+    return _DirectAnswers(matches, unmatched, duplicates, invalid)
 
 
 def _parse_answer(row: dict) -> _Prediction:
     try:
         category = C(row.get("citation_category"))
     except (TypeError, ValueError):
-        category = C.Unknown_No_FullText
+        category = None
     quote = row.get("verbatim_quote")
     quotes = ((quote, None),) if isinstance(quote, str) and quote.strip() else ()
     honors = []
@@ -242,19 +274,25 @@ def _parse_answer(row: dict) -> _Prediction:
     return _Prediction(category, quotes, tuple(honors))
 
 
-def _match_title(row: dict, candidates: list[_Sample]) -> _Sample | None:
+def _answer_identity(row: dict) -> tuple[str, int | None] | None:
     title = row.get("title")
     if not isinstance(title, str) or not (title := normalized_text(title)):
         return None
     year = row.get("year")
     if isinstance(year, str) and re.fullmatch(r"[0-9]{4}", year.strip()):
         year = int(year)
-    if year not in (None, "") and type(year) is not int:
+    if year in (None, ""):
+        return title, None
+    if type(year) is not int or not 1950 <= year <= 2035:
         return None
+    return title, year
+
+
+def _match_title(title: str, year: int | None, candidates: list[_Sample]) -> _Sample | None:
     scored = []
     for sample in candidates:
         record = sample.evidence_record
-        if year not in (None, "") and year not in {record.citing_year, *(v.year for v in record.merged_versions)}:
+        if year is not None and year not in {record.citing_year, *(v.year for v in record.merged_versions)}:
             continue
         canonical = normalized_text(record.citing_title)
         score = max(token_overlap(title, canonical), SequenceMatcher(None, title, canonical, autojunk=False).ratio())
@@ -268,11 +306,17 @@ def _rate(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
 
 
-def _prf(actual: list[C], predicted: list[C], positive: set[C] | frozenset[C]) -> tuple[float, float, float]:
+def _class_counts(actual: list[C], predicted: list[C | None], positive: set[C] | frozenset[C]
+                  ) -> tuple[int, int, int]:
     tp = sum(a in positive and p in positive for a, p in zip(actual, predicted, strict=True))
     total_actual = sum(a in positive for a in actual)
     total_predicted = sum(p in positive for p in predicted)
-    return _rate(tp, total_predicted), _rate(tp, total_actual), _rate(2 * tp, total_actual + total_predicted)
+    return tp, total_actual, total_predicted
+
+
+def _f1(counts: tuple[int, int, int]) -> float:
+    tp, gold, predicted = counts
+    return _rate(2 * tp, gold + predicted)
 
 
 def _prestige_matches(claim: _Honor, official: str, metric: bool, direct: bool) -> bool:
@@ -287,9 +331,9 @@ def _prestige_matches(claim: _Honor, official: str, metric: bool, direct: bool) 
 
 def _score(system_id: str, samples: list[_Sample], audit: dict[str, HumanAuditItem],
            outputs: dict[str, _Prediction], expected_honors: dict[str, dict],
-           unmatched: list[_Prediction] | None = None) -> AblationSystemMetrics:
-    direct = unmatched is not None
-    extras = unmatched or []
+           direct_answers: _DirectAnswers | None = None) -> AblationSystemMetrics:
+    direct = direct_answers is not None
+    extras = direct_answers.unmatched if direct_answers else []
     actual, predicted = [], []
     quotes, grounded, prestige_total, prestige_correct, restraint, decisions = 0, 0, 0, 0, 0, 0
     for sample in samples:
@@ -298,10 +342,12 @@ def _score(system_id: str, samples: list[_Sample], audit: dict[str, HumanAuditIt
         actual.append(audit[key].human_gold_category)
         predicted.append(result.category)
         expected = expected_honors[key]
-        claims = {claim.name: claim for claim in result.honors}
+        claims: dict[str, list[_Honor]] = {}
+        for claim in result.honors:
+            claims.setdefault(claim.name, []).append(claim)
         prestige_total += len(claims.keys() | expected.keys())
-        prestige_correct += sum(_prestige_matches(claims[name], expected[name][0], expected[name][2], direct)
-                                for name in claims.keys() & expected.keys())
+        prestige_correct += sum(all(_prestige_matches(claim, expected[name][0], expected[name][2], direct)
+                                    for claim in claims[name]) for name in claims.keys() & expected.keys())
         found = sum(_quote_grounded(sample, text, para) for text, para in result.quotes)
         quotes += len(result.quotes)
         grounded += found
@@ -309,23 +355,32 @@ def _score(system_id: str, samples: list[_Sample], audit: dict[str, HumanAuditIt
             continue
         decisions += 1
         needs_quote = result.category in POSITIVE_IMPACT_CATEGORIES or result.category == C.Resource_Reuse_Only
-        restraint += (found == len(result.quotes) and (not needs_quote or found > 0)
+        restraint += (result.category is not None and found == len(result.quotes) and (not needs_quote or found > 0)
                       and (sample.has_fulltext or result.category == C.Unknown_No_FullText)
                       and (len(sample.citing_candidate.authors) == 1 or all(claim.team for claim in result.honors)))
     quotes += sum(len(p.quotes) for p in extras)
     prestige_total += sum(len({claim.name for claim in p.honors}) for p in extras)
-    pp, pr, pf = _prf(actual, predicted, POSITIVE_IMPACT_CATEGORIES)
-    notes = (f"直接问答匹配冻结样本 {len(outputs)} 篇，未匹配或重复 {len(extras)} 条，"
-             "缺席样本计为未知，未匹配不能据此断言为虚构。" if direct else
-             "按冻结施引记录验证文献身份，全文或引文证据不足另行计量。")
+    positive = _class_counts(actual, predicted, POSITIVE_IMPACT_CATEGORIES)
+    resource = _class_counts(actual, predicted, {C.Resource_Reuse_Only})
+    matches = sum(a == p for a, p in zip(actual, predicted, strict=True))
+    evaluated_outputs = decisions + len(extras)
+    notes = (f"分类命中 {matches}/{len(samples)}，未给有效类别 {predicted.count(None)} 条。"
+             f"正向真阳性 {positive[0]}，金标准与预测分母分别为 {positive[1]} 与 {positive[2]}。"
+             f"资源真阳性 {resource[0]}，金标准与预测分母分别为 {resource[1]} 与 {resource[2]}。"
+             f"原句回查 {grounded}/{quotes}，身份未核实 {len(extras)}/{evaluated_outputs}，"
+             f"声望核验 {prestige_correct}/{prestige_total}，克制合规 {restraint}/{evaluated_outputs}。")
+    if direct_answers:
+        notes += (f"问答纳入上限内共返回 {evaluated_outputs + direct_answers.duplicates} 条，"
+                  f"除去重复 {direct_answers.duplicates} 条后，匹配 {len(outputs)} 条，"
+                  f"未匹配 {len(extras) - direct_answers.invalid} 条，格式无效 {direct_answers.invalid} 条。")
     return AblationSystemMetrics(
         system_id=system_id, system_label_zh=_LABELS[system_id], evaluated_count=len(samples),
-        accuracy_7class=_rate(sum(a == p for a, p in zip(actual, predicted, strict=True)), len(samples)),
-        macro_f1_7class=sum(_prf(actual, predicted, {category})[2] for category in C) / len(C),
-        positive_precision=pp, positive_recall=pr, positive_f1=pf,
-        resource_separation_f1=_prf(actual, predicted, {C.Resource_Reuse_Only})[2],
+        accuracy_7class=_rate(matches, len(samples)),
+        macro_f1_7class=sum(_f1(_class_counts(actual, predicted, {category})) for category in C) / len(C),
+        positive_precision=_rate(positive[0], positive[2]), positive_recall=_rate(positive[0], positive[1]),
+        positive_f1=_f1(positive), resource_separation_f1=_f1(resource),
         verbatim_quote_grounding_rate=_rate(grounded, quotes),
-        hallucinated_or_unverified_rate=_rate(len(extras), len(outputs) + len(extras)),
+        hallucinated_or_unverified_rate=_rate(len(extras), evaluated_outputs),
         prestige_verification_accuracy=_rate(prestige_correct, prestige_total),
         restraint_compliance_rate=_rate(restraint, decisions + len(extras)), notes=notes,
     )
@@ -344,12 +399,15 @@ def _summary(audit: HumanAuditDiffResult, result: AblationBenchmarkResult) -> st
     for row in result.systems:
         values = " | ".join(f"{getattr(row, name):.1%}" for name in metrics)
         lines.append(f"| {row.system_label_zh} | {row.evaluated_count} | {values} |")
-    lines += ["", *(f"- {finding}" for finding in result.key_findings), "", "## 判分口径", "",
+    lines += ["", *(f"- {finding}" for finding in result.key_findings), "", "## 各组分母", "",
+              *(f"- {row.system_label_zh}。{row.notes}" for row in result.systems), "", "## 判分口径", "",
               "- 七类统计固定包含七个标签，某类没有可判的正例且未被预测时，该类调和分计零。正向合并方法采用、方法扩展和正向评价。",
               "- 回查仅使用冻结种子所附正文段落，按已提交的引句逐条计量。未出现引句的样本不进入分母，分母为零时指标计零。",
               "- 声望核验以作者身份、冻结指标及会士名录为依据。按样本和作者的应核或被声明项计算，漏报与错报均不计对。高指标不等于会士。",
               "- 克制合规检查全文不足时的停判、引句可回查、正向或资源主张的引句支持，以及共同作者团队归因。直接问答按实际输出计，未匹配输出记不合规。",
-              "- 直接问答只收到代表作信息。未命中仅表示在这批冻结样本内不可核。其他系统使用已有施引候选，文献身份和正文可用性分别计量。",
+              "- 直接问答只收到代表作信息。缺席或类别无效在固定样本分母中不计正确，与明确预测未知类别区分。",
+              "- 直接问答同一代表作内按匹配样本或规范化标题与年份去重，保留首条。未核实率的分子为样本外未匹配与格式无效之和，分母为去重后输出数。未匹配表示无法用冻结样本核验。",
+              "- 其他系统使用已有施引候选，文献身份和正文可用性分别计量。原句回查只核对字面文本，目标文献归属由逐条复核核定。",
               "- 独立第三方一行改变了评测样本，分数差异不能单独归因于系统改进。", "",
               "## 误差与边界归类", "", "| 复核归因 | 样本数 |", "|---|---:|"]
     lines.extend(f"| {_CAUSES[cause]} | {audit.error_breakdown.get(cause.value, 0)} |" for cause in E)
@@ -357,8 +415,9 @@ def _summary(audit: HumanAuditDiffResult, result: AblationBenchmarkResult) -> st
     by_id = {item.evidence_id: item for item in audit.items}
     for case_id in audit.spotlight_cases:
         item = by_id[case_id]
+        paragraphs = "、".join(str(index) for index in dict.fromkeys(index for index, _ in SUPPORT[case_id]))
         lines.append(f"- `{case_id}` 原判{_CATEGORIES[item.system_category]}，复核为"
-                     f"{_CATEGORIES[item.human_gold_category]}。{item.audit_notes}")
+                     f"{_CATEGORIES[item.human_gold_category]}。{GOLD[case_id][2]}依据第{paragraphs}段。")
     return "\n".join(lines) + "\n"
 
 
@@ -387,18 +446,18 @@ def run_audit_and_ablation(config: ScholarConfig, sample_seed_path: Path, frozen
         exact_accuracy=_rate(count, len(items)), self_or_coauthor_count=sum(item.is_self_or_core_coauthor for item in items),
         spotlight_cases=list(SPOTLIGHT), error_breakdown=dict(Counter(item.error_cause.value for item in items)), items=items,
     )
-    direct, unmatched = _direct_answers(llm, seed.works, seed.samples)
+    direct = _direct_answers(llm, seed.works, seed.samples)
     snippets = {sample.evidence_id: _snippet_prediction(sample.citing_candidate) for sample in seed.samples}
     third_party = [sample for sample in seed.samples if not by_id[sample.evidence_id].is_self_or_core_coauthor]
     systems = [
-        _score("direct_llm_qa", seed.samples, by_id, direct, authors, unmatched),
+        _score("direct_llm_qa", seed.samples, by_id, direct.matched, authors, direct),
         _score("s2_snippet_only", seed.samples, by_id, snippets, authors),
         _score("citeprobe_full", seed.samples, by_id, full, authors),
         _score("citeprobe_full_third_party", third_party, by_id, full, authors),
     ]
-    llm_score, snippet_score, full_score, third_score = systems
+    _, snippet_score, full_score, third_score = systems
     result = AblationBenchmarkResult(benchmark_sample_size=len(items), systems=systems, key_findings=[
-        llm_score.notes,
+        f"直接问答匹配冻结样本 {len(direct.matched)} 篇，分类评分使用全部 {len(seed.samples)} 个样本。",
         f"完整系统与短句基线的正向查准率分别为 {full_score.positive_precision:.1%} 和 "
         f"{snippet_score.positive_precision:.1%}，资源切分调和分分别为 {full_score.resource_separation_f1:.1%} "
         f"和 {snippet_score.resource_separation_f1:.1%}。",
