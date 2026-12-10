@@ -60,6 +60,9 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yam
 
 # 全链路端到端运行（阶段二四篇代表作全量冻结）
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final
+
+# 零外网离线缓存完整重放验证（无需 API 或外网）
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final_replay --replay-from-cache
 ```
 
 ## 仓库目录与协作文档导航
@@ -67,8 +70,8 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.ya
 | 路径 | 职责说明 |
 | :--- | :--- |
 | [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 全局开发规划、四阶段推进表、双轨文件领地矩阵与阶段二直接可复制的启动指令 |
-| [docs/LAB_STAGE2_PART_A_GPT.md](docs/LAB_STAGE2_PART_A_GPT.md) | 阶段二交给 GPT 的 Part A 调优与四篇全量指导书（双通道作者指标补全、L3 预印本回退增强与可选 GROBID） |
-| [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](docs/LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二交给 DeepSeek 的 Part B 调优与四篇全量指导书（段落真值归位、`T2` 触发收敛、会士变体核验与汇总漏斗） |
+| [docs/LAB_STAGE2_PART_A_GPT.md](docs/LAB_STAGE2_PART_A_GPT.md) | 阶段二 Part A 调优与四篇全量指导书，已完成归档 |
+| [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](docs/LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二 Part B 调优与四篇全量指导书，已完成归档 |
 | [docs/LAB_PART_A_GPT.md](docs/LAB_PART_A_GPT.md) | 阶段一 Part A 实验指导书（已完成归档） |
 | [docs/LAB_PART_B_DEEPSEEK.md](docs/LAB_PART_B_DEEPSEEK.md) | 阶段一 Part B 实验指导书（已完成归档） |
 | `src/citeprobe/contracts.py` | 已冻结的 Pydantic v2 全链路数据契约与硬约束校验器 |

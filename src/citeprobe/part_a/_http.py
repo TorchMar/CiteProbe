@@ -96,21 +96,17 @@ def _public_destination(url: httpx.URL) -> httpx.URL | None:
     return url.copy_with(host=str(address))
 
 
-def _document_client(url: httpx.URL) -> httpx.Client:
-    proxy = None if proxy_bypass(url.host) else getproxies().get(url.scheme)
-    tls = httpx.create_ssl_context()
-    if proxy and url.scheme == "https":
-        # The tunnel connects to the pinned IP. TLS must still authenticate
-        # the original hostname, including when HTTP CONNECT is in use.
-        def bind_origin(wrap):
-            def with_original_hostname(*args, **options):
-                options["server_hostname"] = url.raw_host.decode("ascii")
-                return wrap(*args, **options)
-            return with_original_hostname
+def _proxy_for(url: httpx.URL) -> str | None:
+    if proxy_bypass(url.host):
+        return None
+    proxies = getproxies()
+    return (proxies.get(url.scheme) or proxies.get("all") or "").strip() or None
 
-        tls.wrap_socket = bind_origin(tls.wrap_socket)
-        tls.wrap_bio = bind_origin(tls.wrap_bio)
-    return httpx.Client(proxy=proxy, verify=tls, trust_env=False)
+
+def _document_client(url: httpx.URL, proxy: str | None = None) -> httpx.Client:
+    if proxy is None:
+        proxy = _proxy_for(url)
+    return httpx.Client(proxy=proxy, trust_env=False)
 
 
 class FetchError(RuntimeError):
@@ -189,8 +185,7 @@ class PublicHTTP:
                 return Download(cached["url"], cached["status"], cached["content_type"],
                                 base64.b64decode(cached["body"]))
 
-        headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)",
-                   "Accept-Encoding": "identity"}
+        headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)"}
         if source == "grobid" and pdf is not None:
             headers["Accept"] = "application/xml"
         if source == "s2" and (api_key := os.environ.get("S2_API_KEY")):
@@ -241,20 +236,26 @@ class PublicHTTP:
             self.remaining -= 1
             limiter = "arxiv" if public and url.host.rstrip(".") in _ARXIV_HOSTS else source
             _LIMITERS[limiter].wait()
-            # The connected destination is the checked literal IP, so its DNS
-            # name cannot resolve to a different network between check and use.
-            destination = _public_destination(url) if public else url
-            if destination is None:
-                break
             final_url = safe_source_url(str(url)) if public else ""
             try:
-                client = _document_client(url) if public else httpx.Client(trust_env=source != "grobid")
+                destination = url
+                proxy = None
                 headers = options["headers"]
                 extensions = None
                 if public:
-                    host = url.raw_host.decode("ascii")
-                    headers = {**headers, "Host": f"[{host}]" if ":" in host else host}
-                    extensions = {"sni_hostname": host}
+                    proxy = _proxy_for(url)
+                    if proxy:
+                        port = 443 if url.scheme == "https" else 80
+                        if url.port not in {None, port} or not _public_host(url.host):
+                            break
+                    else:
+                        destination = _public_destination(url)
+                        if destination is None:
+                            break
+                        host = url.raw_host.decode("ascii")
+                        headers = {**headers, "Host": f"[{host}]" if ":" in host else host}
+                        extensions = {"sni_hostname": host}
+                client = _document_client(url, proxy) if public else httpx.Client(trust_env=source != "grobid")
                 with client, client.stream(method, destination, **{**options, "headers": headers},
                                            extensions=extensions) as response:
                     status = response.status_code
@@ -264,27 +265,27 @@ class PublicHTTP:
                             break
                         following = _http_url(str(url.join(location)))
                         if (following is None or not self._allowed_origin(source, following)
-                                or (url.scheme == "https" and following.scheme != "https")
-                                or (not public and url.host != following.host)):
+                                or (not public and (url.host != following.host
+                                                    or url.scheme == "https" and following.scheme != "https"))):
                             break
                         url = following
                         continue
-                    content_type = response.headers.get("content-type", "").split(";")[0].lower()
+                    content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     limit = _BODY_LIMIT if public and content_type in {"application/pdf", "application/x-pdf"} else _DATA_LIMIT
                     body = self._read_body(response, limit) if status == 200 else b""
                     if body is None:
                         break
                     return Download(final_url, status, content_type, body), response.headers.get("retry-after", "")
-            except (httpx.RequestError, httpx.InvalidURL):
+            except (httpx.RequestError, httpx.InvalidURL, ValueError, ImportError, RuntimeError):
                 break
         return Download("", 0), ""
 
     @staticmethod
     def _read_body(response: httpx.Response, limit: int) -> bytes | None:
-        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-            return None
+        encoding = response.headers.get("content-encoding", "").strip().lower()
         length = response.headers.get("content-length", "")
-        if length.isascii() and length.isdecimal() and (len(length) > 9 or int(length) > limit):
+        if (encoding in {"", "identity"} and length.isascii() and length.isdecimal()
+                and (len(length) > 9 or int(length) > limit)):
             return None
         deadline = time.monotonic() + 45
         body = bytearray()

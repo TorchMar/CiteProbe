@@ -109,11 +109,10 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
                       rf"(?:{year})\b\)?", re.I)
 
 
-def _fallback_anchor(text: str, work: RepresentativeWork, author_year) -> str:
-    if author_year and (match := author_year.search(text)):
-        return match[0]
+def _fallback_anchor(text: str, work: RepresentativeWork) -> str:
     for anchor in work.core_method_anchors:
-        if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, re.I):
+        flags = 0 if anchor.isupper() and len(anchor) <= 6 else re.I
+        if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, flags):
             return match[0]
     title = re.search(re.escape(work.title), text, re.I)
     return title[0] if title else ""
@@ -183,7 +182,7 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
         if identifier and _matches_reference(text, work):
             bibliography[identifier] = text
 
-    paragraphs, slices = [], []
+    paragraphs, slices, fallback_paragraphs = [], [], []
     primary_reference = next(iter(bibliography.values()), "")
     author_year = _author_year_pattern(work, primary_reference, default_surname)
 
@@ -210,10 +209,14 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
         for marker, reference in anchors.items():
             _append_slice(paragraph, marker, reference, slices, document_id)
         if not anchors and not any(ref.get("target") for ref in refs):
-            _append_slice(paragraph, _fallback_anchor(text, work, author_year),
-                          primary_reference, slices, document_id)
+            fallback_paragraphs.append(paragraph)
+            if author_year and (match := author_year.search(text)):
+                _append_slice(paragraph, match[0], primary_reference, slices, document_id)
 
     read(body, "")
+    if not slices:
+        for paragraph in fallback_paragraphs:
+            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), primary_reference, slices, document_id)
     return paragraphs, slices
 
 
@@ -243,7 +246,7 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
     fallback_bib = next(iter(matched.values()), "")
     author_year = _author_year_pattern(work, fallback_bib, default_surname)
 
-    paragraphs, slices = [], []
+    paragraphs, slices, fallback_paragraphs = [], [], []
     section = ""
     for node in article.find_all([*headings, "p"]):
         if any(parent is zone for parent in (node, *node.parents) for zone in bibliography_zones):
@@ -271,11 +274,13 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
         if anchors:
             for anchor, entry in anchors.items():
                 _append_slice(paragraph, anchor, entry, slices, document_id)
-        elif not matched or not any(_bib_keys(link) for link in links):
-            # With an explicit DOM link, another bibliography item remains distinct
-            # even when the same author and year happen to appear in its label.
-            anchor = _fallback_anchor(text, work, author_year)
-            _append_slice(paragraph, anchor, fallback_bib, slices, document_id)
+        elif not any(_bib_keys(link) for link in links):
+            fallback_paragraphs.append(paragraph)
+            if author_year and (match := author_year.search(text)):
+                _append_slice(paragraph, match[0], fallback_bib, slices, document_id)
+    if not slices:
+        for paragraph in fallback_paragraphs:
+            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), fallback_bib, slices, document_id)
     return paragraphs, slices
 
 
@@ -404,10 +409,11 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
             return paragraphs, slices
 
     author_year = _author_year_pattern(work, bibliography, default_surname)
-    for paragraph in paragraphs:
-        hits = dict.fromkeys(author_year.findall(paragraph.text)) if author_year else {}
-        if not hits:
-            hits = {_fallback_anchor(paragraph.text, work, None): None}
-        for anchor in hits:
-            _append_slice(paragraph, anchor, bibliography, slices, document_id)
+    if author_year:
+        for paragraph in paragraphs:
+            for anchor in dict.fromkeys(author_year.findall(paragraph.text)):
+                _append_slice(paragraph, anchor, bibliography, slices, document_id)
+    if not slices:
+        for paragraph in paragraphs:
+            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), bibliography, slices, document_id)
     return paragraphs, slices

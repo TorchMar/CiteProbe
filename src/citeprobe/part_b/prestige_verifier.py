@@ -32,9 +32,12 @@ from citeprobe.contracts import (
     NotableAuthor,
     TriggerCode,
 )
+from citeprobe.infra import RateLimiter
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 
 _WS_RE = re.compile(r"\s+")
+_S2_LIMITER = RateLimiter(1.1)
+_HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
 
 # Metric thresholds for triggering the "high-metric but not in snapshot" path.
 _H_INDEX_THRESHOLD = 35
@@ -55,19 +58,22 @@ def _name_key(name: str) -> str:
 def _name_pattern(name: str) -> str:
     """Match joined/hyphenated names and optional middle initials in prose."""
     parts = name.replace("-", "").replace(".", " ").split()
-    patterns = []
-    for index, part in enumerate(parts):
-        if 0 < index < len(parts) - 1 and len(part) == 1:
-            continue
-        patterns.append(r"[-‐‑]?".join(map(re.escape, part)))
-    if not patterns:
+    kept = [part for index, part in enumerate(parts) if not (0 < index < len(parts) - 1 and len(part) == 1)]
+    if not kept:
         return r"(?!)"
     # Latin names can be adjacent to Chinese prose without spaces.
     left = r"(?<![^\W_\u3400-\u9fff])"
     right = r"(?![^\W_\u3400-\u9fff])"
-    if len(patterns) >= 2:
-        return left + r"\s+".join(patterns[:-1]) + r"\s+(?:[A-Za-z]\.\s*)*" + patterns[-1] + right
-    return left + patterns[0] + right
+    patterns = []
+    for index, part in enumerate(kept):
+        patterns.append(r"[-‐‑]?".join(map(re.escape, part)))
+        if index < len(kept) - 1:
+            patterns.append(r"(?:\.\s*|\s+)" if len(part) == 1 else r"[\s\-‐‑]+")
+            if index == len(kept) - 2:
+                patterns.append(r"(?:[A-Za-z]\.\s*)*")
+        elif len(kept) == len(part) == 1:
+            patterns.append(r"\.?")
+    return left + "".join(patterns) + right
 
 
 def _load_snapshot(path: Path) -> dict:
@@ -184,18 +190,23 @@ def _cached_lookup(cache, namespace, url, fetch):
         try:
             cached = fetch(url)
         except (httpx.HTTPError, ValueError):
-            cached = {}
+            return {}
         cache.set(namespace, key, cached)
     return cached
 
 
 def _s2_homepage(url: str) -> dict:
+    _S2_LIMITER.wait()
     headers = {"x-api-key": key} if (key := os.environ.get("S2_API_KEY")) else {}
     response = httpx.get(url, headers=headers, timeout=10, follow_redirects=False)
-    response.raise_for_status()
+    if response.status_code == 404:
+        return {}
+    if response.status_code != 200:
+        response.raise_for_status()
+        return {}
     profile = response.json()
     homepage = profile.get("homepage") if isinstance(profile, dict) else None
-    return {"homepage": homepage} if isinstance(homepage, str) else {}
+    return {"homepage": homepage} if isinstance(homepage, str) and homepage else {}
 
 
 def _academic_host(url: str) -> str:
@@ -219,10 +230,22 @@ def _fetch_homepage(url: str) -> dict:
         if not start_host or _academic_host(url) != start_host:
             return {}
         response = httpx.get(url, timeout=10, follow_redirects=False)
-        if response.is_redirect:
-            url = urljoin(url, response.headers.get("location", ""))
+        if response.has_redirect_location:
+            url = urljoin(url, response.headers["location"])
             continue
-        response.raise_for_status()
+        if response.status_code == 404:
+            return {}
+        if response.status_code != 200:
+            response.raise_for_status()
+            return {}
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type not in {"text/html", "application/xhtml+xml"}:
+            return {}
+        length = response.headers.get("content-length", "").strip()
+        if length.isascii() and length.isdecimal() and int(length) > _HOMEPAGE_MAX_BYTES:
+            return {}
+        if len(response.content) > _HOMEPAGE_MAX_BYTES:
+            return {}
         soup = BeautifulSoup(response.text, "html.parser")
         return {"url": url, "text": soup.get_text(" ", strip=True)}
     return {}

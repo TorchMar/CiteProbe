@@ -199,7 +199,14 @@ class _ReadCandidate:
             url = f"https://{domain}/html/{identifier}"
             response = self._obtain(url)
             if response and response.ok and response.content_type in {"text/html", "application/xhtml+xml"}:
-                if arxiv_id(response.url) != arxiv_id(identifier):
+                parsed_url = urlsplit(response.url)
+                path = parsed_url.path.lower()
+                if not path.startswith(("/html/", "/papers/")):
+                    self.attempts[url] += "，重定向至非正文页面"
+                    continue
+                identity_url = (parsed_url._replace(path="/html/" + path[len("/papers/"):]).geturl()
+                                if path.startswith("/papers/") else response.url)
+                if arxiv_id(identity_url) != arxiv_id(identifier):
                     self.attempts[url] += "，最终地址未核验为同一 arXiv 论文"
                     continue
                 version_match = re.search(
@@ -209,7 +216,7 @@ class _ReadCandidate:
                 if version_match and arxiv_id(reported) != arxiv_id(identifier):
                     self.attempts[url] += "，正文标识与 arXiv 论文编号不一致"
                     continue
-                version = reported or arxiv_id(response.url, versioned=True) or identifier
+                version = reported or arxiv_id(identity_url, versioned=True) or identifier
                 doc = self._document(
                     parse_arxiv_html(response.body, self.work, self.candidate.citing_work_id, self.target_surname),
                     response, tier, "arxiv_html", f"arXiv:{version} HTML",

@@ -27,9 +27,11 @@
   2. Part A 层面：Semantic Scholar 渠道命中的候选施引缺少 OpenAlex 作者 ID 与 `h_index` 指标，导致真实样本零触发 `T4_Prestige_Verification`；L3 预印本精确标题检索对期刊改名过于敏感；四篇全量还需补齐多版本施引并集与可选 GROBID 解析。
   3. Part B 层面：提示词未附带 `[Para idx]` 导致 `evidence_table.json` 中出现相对段落序号错位及 `W1-E03` 误抽 `Pu et al., 2023` 等无关引文句；`T2_Context_Expansion` 对纯 `Related Work` 背景提及过度触发（7 篇中触发 5 次均无分类翻转）；需补齐连字符姓名归一化与受控主页核验。
 
-### 阶段二：Demo 复盘调优与 4 篇代表作全量冻结（12.08 – 12.11，当前最高优先级）
+### 阶段二：Demo 复盘调优与 4 篇代表作全量冻结（12.08 – 12.11，已完成）
 
-本阶段围绕第一阶段真实运行暴露的精确缺陷开展**双轨零冲突定点升级**，完成后合入 `main` 并切换至全量配置 `configs/wang_rui_full.yaml` 冻结不可变全量运行目录 `runs/final_raw/`：
+本阶段已合入双轨调优并在主分支 `main` 完成集成修复与回归验证，基于全量配置 `configs/wang_rui_full.yaml` 冻结生成不可变全量运行目录 `runs/final_raw/`：
+
+- **实际运行与冻结结果**：4 篇代表作 `W1` 至 `W4` 累计采集 1145 条施引记录，去重合并为 671 篇独立施引，按配额分层精查 72 篇（每篇 18 篇），其中 60 篇成功解析全文（总体全文率 83.3%：`L1_arxiv_html` 32 篇、`L2_acl_pdf` 16 篇、`L3_preprint_fallback` 12 篇），12 篇全文缺失合规归档为未知项。最终认定 9 篇正向实质影响（3 篇 `Method_Adoption`、6 篇 `Method_Extension`）、4 篇仅资源复用 `Resource_Reuse_Only`、2 篇负面评价与局限 `Negative_Or_Limitation`、45 篇泛泛背景提及 `Background_Mention`；`decision_trace.jsonl` 共 141 条轨迹完整覆盖 `T1` 至 `T6` 全部 6 类触发器（依次为 1、9、12、103、4、12 条）；`survey_report.md` 与 `survey_report.html` 的 `合计` 行严格闭合，72 条证据引文通过 `CorpusStore` 全文回查，`audit_report.json` 以 0 违规通过，85 项单元测试与零外网 `--replay-from-cache` 重放一致通过。
 
 - **总负责人前置底座已就绪**（位于 `main`）：
   - `configs/wang_rui_mvp.yaml` 与 `configs/wang_rui_full.yaml` 已更新为真实 DBLP 标识 `w/RuiWang15` 与 ORCID `0000-0001-8007-2503`；

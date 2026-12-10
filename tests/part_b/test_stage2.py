@@ -1,21 +1,28 @@
-import unittest
+import re
 import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from citeprobe.contracts import CitationCategory, ParsedCorpusResult, WorkSelectionResult, read_json_model
-from citeprobe.infra.corpus_store import CorpusStore
-from citeprobe.part_b.prestige_verifier import _name_key, _verify_official_homepage, verify_notable_authors
+from citeprobe.contracts import (
+    AuthorRole, CandidatePoolResult, CitationCategory, CitingAuthorRaw, CoverageStats, DocParagraph,
+    EvidenceRecord, NotableAuthor, ParsedCorpusResult, TriggerCode, VerificationStatus,
+    WorkCoverageBreakdown, WorkSelectionResult, load_scholar_config, read_json_model,
+)
 from citeprobe.infra.cache import SQLiteCache
-from citeprobe.contracts import CandidatePoolResult, CitingAuthorRaw, DocParagraph
+from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.part_b.auditor_and_reporter import (
     RestraintAuditor, _coverage_total, _deterministic_section, _render_html, _render_markdown,
 )
-from citeprobe.contracts import CoverageStats, WorkCoverageBreakdown, load_scholar_config
+from citeprobe.part_b.prestige_verifier import (
+    _HOMEPAGE_MAX_BYTES, _cached_lookup, _fetch_homepage, _name_key, _name_pattern, _s2_homepage,
+    _verify_official_homepage, verify_notable_authors,
+)
 from citeprobe.part_b.verification_agent import (
-    _build_mentions, _detect_ambiguity, _expand_context, _linked_cot_limitation, _slices_text,
+    _CITATION_RE, _build_mentions, _detect_ambiguity, _expand_context, _matches_anchor,
+    _process_candidate, _slices_text, _target_surnames,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,27 +30,125 @@ FIXTURES = ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
 class StageTwoTests(unittest.TestCase):
-    def test_linked_cot_limitation_requires_target_reference_and_same_task(self):
-        store = CorpusStore.from_json(FIXTURES / "parsed_citations.json")
+    def test_method_and_comparison_slices_without_results_trigger_expansion(self):
+        slice_ = CorpusStore.from_json(FIXTURES / "parsed_citations.json").get_initial_slices("W1-C04")[0]
+        details = (
+            " All prompts and preprocessing settings are held fixed across these runs. "
+            "The experimental protocol uses identical input documents and generation settings "
+            "for each model to ensure consistent comparisons."
+        )
+        for category in (CitationCategory.Method_Extension, CitationCategory.Method_Adoption):
+            for sentence in ("We utilize the CoT steps for summarization [6].",
+                             "We compare three baselines, including the cited approach [6]."):
+                with self.subTest(category=category, sentence=sentence):
+                    text = sentence + details
+                    method = slice_.model_copy(update={"section_title": "Method", "anchor_text": "[6]",
+                                                       "initial_text": text})
+                    self.assertTrue(_detect_ambiguity([method], text, category))
+                    for section in ("Results", "4.1 RQ2", "4.1 Evaluation Benchmarks", "Analysis", "Discussion", "Findings"):
+                        result = method.model_copy(update={"section_title": section})
+                        self.assertFalse(_detect_ambiguity([method, result], text, category), section)
+                    other = method.model_copy(update={"anchor_text": "[2]"})
+                    self.assertFalse(_detect_ambiguity([other], text, category))
+
+    def test_expanded_classification_is_not_overwritten_by_no_diminishing_returns(self):
+        corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+        doc = next(d for d in corpus.documents if d.citing_work_id == "W1-C04")
         work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+        pool = read_json_model(FIXTURES / "citing_candidates.json", CandidatePoolResult)
+        candidate = next(c for c in pool.candidates if c.citing_work_id == doc.citing_work_id)
         method = DocParagraph(
             para_idx=39, section_title="Method",
             text="We utilize the CoT steps in code summarization as previous work does (Wang et al., 2023).",
         )
         result = DocParagraph(
             para_idx=52, section_title="4.1. RQ1",
-            text="In code summarization, CoT produced limited gains on reasoning models.",
+            text="In code summarization, CoT showed no diminishing returns on reasoning models.",
         )
-        anchor = store.get_doc("W1-C01").initial_slices[0].model_copy(update={
-            "para_idx": 39, "anchor_text": "Wang et al., 2023", "bib_entry_matched": work.title,
-        })
-        decision = _linked_cot_limitation(work, [anchor], [method, result])
-        self.assertEqual(decision["tentative_category"], CitationCategory.Negative_Or_Limitation.value)
-        self.assertEqual([item["para_idx"] for item in decision["mentions"]], [39, 52])
-        other_task = result.model_copy(update={"text": result.text.replace("summarization", "generation")})
-        self.assertIsNone(_linked_cot_limitation(work, [anchor], [method, other_task]))
-        other_reference = anchor.model_copy(update={"bib_entry_matched": "An unrelated CoT paper"})
-        self.assertIsNone(_linked_cot_limitation(work, [other_reference], [method, result]))
+        doc.paragraphs = [method, result]
+        doc.initial_slices = [doc.initial_slices[0].model_copy(update={
+            "para_idx": method.para_idx, "section_title": method.section_title, "initial_text": method.text,
+            "anchor_text": "Wang et al., 2023", "bib_entry_matched": work.title,
+        })]
+        with patch("citeprobe.part_b.verification_agent._call_classifier", side_effect=[
+            {"tentative_category": "Method_Adoption"}, {"tentative_category": "Background_Mention"},
+        ]) as classifier, patch("citeprobe.part_b.verification_agent.verify_notable_authors", return_value=([], [])):
+            record, traces = _process_candidate(candidate, work, CorpusStore(corpus), Path(), None, None, {})
+        self.assertEqual([t.trigger_code for t in traces], [TriggerCode.T2_Context_Expansion])
+        self.assertEqual([call.kwargs["tier"] for call in classifier.call_args_list], ["fast", "reason"])
+        self.assertIn(result.text, classifier.call_args.args[3])
+        self.assertEqual(record.citation_category, CitationCategory.Background_Mention)
+
+    def test_citation_anchors_match_brackets_dash_variants_and_author_year(self):
+        for text in ("mechanism[6]", "mechanism[5–7]", "mechanism[5−7]", "mechanism[5—7]"):
+            self.assertTrue(_matches_anchor(text, " ([6]) "), text)
+        self.assertFalse(_matches_anchor("mechanism[16]", "[6]"))
+        self.assertTrue(_matches_anchor("mechanism[10 − 14]", "[10-14]"))
+        self.assertFalse(_matches_anchor("mechanism[110-140]", "[10-14]"))
+        self.assertTrue(_matches_anchor("mechanism(10, 14)", "[10,14]"))
+        for text in ("Zhang et al. (2020)", "(Zhang et al., 2020)"):
+            self.assertTrue(_matches_anchor(text, "(Zhang et al., 2020)"))
+        self.assertTrue(_matches_anchor("Manning (2020)", "(Manning, 2020)"))
+        self.assertTrue(_matches_anchor("Schütze and Manning (2020)", "[Schütze and Manning, 2020]"))
+        self.assertFalse(_matches_anchor("Wang et al. (2020)", "(Zhang et al., 2020)"))
+        self.assertTrue(_matches_anchor("foo+tag", "(+tag)"))
+        self.assertFalse(_matches_anchor("foo+tags", "(+tag)"))
+        self.assertFalse(_matches_anchor("anything", "([ ])"))
+        slice_ = CorpusStore.from_json(FIXTURES / "parsed_citations.json").get_initial_slices("W1-C01")[0]
+        slice_ = slice_.model_copy(update={"anchor_text": "[(Zhang et al., 2020)]"})
+        self.assertEqual(_target_surnames(None, [slice_], ""), ["Zhang"])
+
+    def test_citation_detection_distinguishes_surnames_from_prose(self):
+        for text in ("Kocmi and Federmann (2023)", "Schütze and Manning, 2020",
+                     "McDonald and Pereira (2006)", "ZHANG ET AL. (2020)"):
+            self.assertIsNotNone(_CITATION_RE.search(text), text)
+        for text in ("WMT21 and WMT 2022", "WMT and IWSLT 2022", "WMTÉ and IWSLTÉ 2022",
+                     "benchmarks and models 2023"):
+            self.assertIsNone(_CITATION_RE.search(text), text)
+
+    def test_expansion_prioritizes_distant_paragraph_with_slice_anchor(self):
+        corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+        doc = corpus.documents[0]
+        doc.paragraphs = [
+            DocParagraph(para_idx=i, section_title="Results", text="Benchmark results for each trial.")
+            for i in range(11)
+        ] + [DocParagraph(para_idx=11, section_title="Results", text="Results for the cited mechanism[6].")]
+        slice_ = doc.initial_slices[0].model_copy(update={"para_idx": 0, "anchor_text": "[6]"})
+        expanded = _expand_context(CorpusStore(corpus), doc.citing_work_id, [slice_])
+        self.assertEqual([p.para_idx for p in expanded], [*range(10), 11])
+
+    def test_multi_slice_expansion_caps_context_and_keeps_result_evidence(self):
+        corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+        work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+        work = work.model_copy(update={"core_method_anchors": ["chain-of-thought"]})
+        doc = corpus.documents[0]
+        slice_indices = (2, 7, 12, 17, 22, 27, 32, 39)
+        sections = {
+            2: "Introduction", 7: "Introduction", 12: "Related Work", 17: "Related Work",
+            22: "Experimental Setup", 27: "Experimental Setup", 32: "Experimental Setup", 39: "Method",
+            **dict.fromkeys(range(41, 52), "Results"), 56: "4.1. RQ1", 57: "4.1. RQ1",
+        }
+        texts = {
+            39: "We utilize the CoT steps for summarization [6].",
+            56: "CoT improves summarization on the benchmark.",
+            57: "CoT also improves performance on the held-out split.",
+        }
+        doc.paragraphs = [
+            DocParagraph(para_idx=i, section_title=sections.get(i, "Background"),
+                         text=texts.get(i, "Details of the citing study."))
+            for i in range(60)
+        ]
+        template = doc.initial_slices[0]
+        doc.initial_slices = [template.model_copy(update={
+            "para_idx": i, "section_title": sections[i], "initial_text": doc.paragraphs[i].text,
+            "anchor_text": "[6]",
+        }) for i in slice_indices]
+
+        expanded = _expand_context(CorpusStore(corpus), doc.citing_work_id, doc.initial_slices, work)
+        indices = [p.para_idx for p in expanded]
+        self.assertLessEqual(len(indices), 14)
+        self.assertTrue({39, 56, 57}.issubset(indices))
+        self.assertTrue({2, 7, 12, 17}.isdisjoint(indices))
 
     def test_real_paragraph_number_and_quote_relocation(self):
         corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
@@ -128,6 +233,37 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(_name_key("C.D. Manning"), _name_key("C. Manning"))
         self.assertNotEqual(_name_key("A. de Rijke"), _name_key("M. de Rijke"))
 
+    def test_dotted_initials_match_in_prose_and_coauthor_audit(self):
+        store = CorpusStore.from_json(FIXTURES / "parsed_citations.json")
+        doc = store.get_doc("W1-C01")
+        author = NotableAuthor(
+            name="M. Lapata", author_role=AuthorRole.first, honor_title="ACL Fellow",
+            verification_source_type="official_homepage", verification_url="https://example.edu/author",
+            verification_snippet="Elected ACL Fellow.",
+        )
+        record = EvidenceRecord(
+            evidence_id="W1-E01", target_work_id=doc.target_work_id, citing_work_id=doc.citing_work_id,
+            citing_title="Citing paper", citing_year=2024, merged_versions=[{"source": "s2"}],
+            version_read=doc.version_read, verification_status=VerificationStatus.Verified_FullText,
+            citation_category=CitationCategory.Background_Mention, included_in_positive_impact=False,
+            decision_rationale="The citation appears in background.", notable_authors=[author],
+        )
+        auditor = RestraintAuditor(store)
+        for name, matches, misses in (
+            ("M. Lapata", ("M. Lapata", "M Lapata", "M. Lapata认为"), ("My Lapata",)),
+            ("C. D. Manning", ("C. D. Manning", "C.D. Manning", "C. Manning"), ("Carl Manning",)),
+            ("C.D. Manning", ("C. D. Manning", "C.D. Manning", "C. Manning"), ("Carl Manning",)),
+            ("M. de Rijke", ("M. de Rijke", "M de Rijke"), ("A. de Rijke",)),
+            ("Chengqing Zong", ("Cheng-Qing Zong",), ()),
+            ("Christopher D. Manning", ("Christopher Manning",), ()),
+        ):
+            author.name = name
+            for text in (*matches, *misses):
+                with self.subTest(name=name, text=text):
+                    self.assertEqual(bool(re.search(_name_pattern(name), text, re.I)), text in matches)
+                    violations = auditor.audit(f"{text}认为该结论成立。", [record])
+                    self.assertEqual(any(v.rule_id == "AUD-COAUTHOR" for v in violations), text in matches)
+
     def test_real_snapshot_hits_and_locks_coauthors(self):
         pool = read_json_model(FIXTURES / "citing_candidates.json", CandidatePoolResult)
         authors = [
@@ -170,7 +306,9 @@ class StageTwoTests(unittest.TestCase):
             with patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=[
                 httpx.Response(200, json={"homepage": url}, request=httpx.Request("GET", endpoint)),
                 httpx.Response(301, headers={"Location": "/people/jane/"}, request=httpx.Request("GET", url)),
-                httpx.Response(200, text="<p>Jane Scholar is an ACL Fellow.</p>", request=httpx.Request("GET", url + "/")),
+                httpx.Response(200, text="<p>Jane Scholar is an ACL Fellow.</p>",
+                               headers={"content-type": "text/html; charset=utf-8"},
+                               request=httpx.Request("GET", url + "/")),
             ]) as get:
                 self.assertEqual(_verify_official_homepage(author, cache),
                                  (url + "/", "ACL Fellow", "Jane Scholar is an ACL Fellow"))
@@ -182,6 +320,54 @@ class StageTwoTests(unittest.TestCase):
             cache.set("official_homepage", cache.make_key(url),
                       {"text": "Jane Scholar interviewed ACL Fellow Alex Doe."})
             self.assertIsNone(_verify_official_homepage(author, replay))
+
+    def test_homepage_transient_failures_are_retried_and_definitive_misses_cached(self):
+        for fetch, namespace, url in (
+            (_s2_homepage, "s2_author_homepage", "https://api.semanticscholar.org/graph/v1/author/123?fields=homepage"),
+            (_fetch_homepage, "official_homepage", "https://example.edu/author"),
+        ):
+            with self.subTest(namespace=namespace), tempfile.TemporaryDirectory() as directory:
+                cache = SQLiteCache(Path(directory) / "cache.sqlite")
+                key = cache.make_key(url)
+                request = httpx.Request("GET", url)
+                with patch("citeprobe.part_b.prestige_verifier._S2_LIMITER.wait") as wait, \
+                     patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=[
+                         httpx.Response(429, request=request), httpx.Response(500, request=request),
+                         httpx.ReadTimeout("Timed out", request=request), httpx.Response(404, request=request),
+                     ]) as get:
+                    for _ in range(3):
+                        self.assertEqual(_cached_lookup(cache, namespace, url, fetch), {})
+                        self.assertIsNone(cache.get(namespace, key))
+                    self.assertEqual(_cached_lookup(cache, namespace, url, fetch), {})
+                    self.assertEqual(cache.get(namespace, key), {})
+                    self.assertEqual(_cached_lookup(cache, namespace, url, fetch), {})
+                    self.assertEqual(get.call_count, 4)
+                    self.assertEqual(wait.call_count, 4 if fetch is _s2_homepage else 0)
+
+    def test_empty_s2_homepage_is_cached(self):
+        url = "https://api.semanticscholar.org/graph/v1/author/123?fields=homepage"
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("citeprobe.part_b.prestige_verifier._S2_LIMITER.wait") as wait, \
+             patch("citeprobe.part_b.prestige_verifier.httpx.get",
+                   return_value=httpx.Response(200, json={"homepage": ""})) as get:
+            cache = SQLiteCache(Path(directory) / "cache.sqlite")
+            for _ in range(2):
+                self.assertEqual(_cached_lookup(cache, "s2_author_homepage", url, _s2_homepage), {})
+            self.assertEqual(cache.get("s2_author_homepage", cache.make_key(url)), {})
+            wait.assert_called_once_with()
+            get.assert_called_once()
+
+    def test_homepage_rejects_non_html_and_oversized_content(self):
+        for headers, content in (
+            ({}, b"<p>Missing type</p>"),
+            ({"content-type": "application/pdf"}, b"<p>Wrong type</p>"),
+            ({"content-type": "text/html", "content-length": str(_HOMEPAGE_MAX_BYTES + 1)}, b"Short body"),
+            ({"content-type": "text/html", "content-length": "10"}, b"x" * (_HOMEPAGE_MAX_BYTES + 1)),
+        ):
+            with self.subTest(headers=headers), \
+                 patch("citeprobe.part_b.prestige_verifier.httpx.get",
+                       return_value=httpx.Response(200, content=content, headers=headers)):
+                self.assertEqual(_fetch_homepage("https://example.edu/author"), {})
 
     def test_coverage_totals(self):
         item = WorkCoverageBreakdown(target_work_id="W1", raw_citation_records=8,
