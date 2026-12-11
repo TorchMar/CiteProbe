@@ -27,6 +27,9 @@ from citeprobe.contracts import (
     CoverageStats,
     DecisionTraceEvent,
     EvidenceRecord,
+    EcosystemImpactResult,
+    HumanAuditDiffResult,
+    AblationBenchmarkResult,
     POSITIVE_IMPACT_CATEGORIES,
     ScholarConfig,
     TriggerCode,
@@ -37,6 +40,7 @@ from citeprobe.infra.cache import CacheMissInReplayError
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.part_b.prestige_verifier import _name_pattern
+from citeprobe.part_b.dashboard import ecosystem_markdown, render_dashboard, detect_coauthor_overlap, independence_statement
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +164,10 @@ class RestraintAuditor:
         self.corpus_store = corpus_store
 
     def audit(
-        self, report_text: str, evidence_records: list[EvidenceRecord]
+        self, report_text: str, evidence_records: list[EvidenceRecord],
+        ecosystem: EcosystemImpactResult | None = None,
+        human_audit: HumanAuditDiffResult | None = None,
+        ablation: AblationBenchmarkResult | None = None,
     ) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         violations += self._audit_tag(report_text, evidence_records)
@@ -169,6 +176,24 @@ class RestraintAuditor:
         violations += self._audit_coauthor(report_text, evidence_records)
         violations += self._audit_resource(report_text, evidence_records)
         violations += self._audit_cn_paren(report_text)
+        violations += self._audit_ecosystem(report_text, ecosystem)
+        if (ecosystem and ecosystem.artifacts) or human_audit or ablation:
+            extension = ecosystem_markdown(ecosystem, human_audit, ablation)
+            violations += self._audit_hype(extension)
+            violations += self._audit_cn_paren(extension)
+        return violations
+
+    def _audit_ecosystem(self, report_text: str, ecosystem=None) -> list[AuditViolation]:
+        violations = []
+        positive_sections = _sections_named(report_text, "正向实质学术影响核查结论")
+        ecosystem_terms = re.compile(r"GitHub\s+Stars?|Hugging\s*Face|下载量|ECO-\d+", re.IGNORECASE)
+        for section in positive_sections:
+            match = ecosystem_terms.search(section)
+            if match:
+                violations.append(AuditViolation(
+                    rule_id="AUD-ECOSYSTEM", severity="error", location=match.group(),
+                    message="开源生态指标不得混入论文正向学术影响结论。",
+                ))
         return violations
 
     def _audit_tag(
@@ -560,6 +585,10 @@ def _render_markdown(
     report_body: str,
     stats: CoverageStats,
     evidence_records: list[EvidenceRecord],
+    pool: CandidatePoolResult | None = None,
+    ecosystem: EcosystemImpactResult | None = None,
+    human_audit: HumanAuditDiffResult | None = None,
+    ablation: AblationBenchmarkResult | None = None,
 ) -> str:
     header = (
         f"# 学者正向学术影响力调研报告\n\n"
@@ -581,17 +610,30 @@ def _render_markdown(
         coverage_lines.append("| " + " | ".join(str(value) for value in totals.values()) + " |")
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
-    evidence_lines = ["## 证据表\n", "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 高声望学者 |", "|---|---|---|---|---|---|---|"]
+    overlap = detect_coauthor_overlap(config, pool)
+    candidate_ids = {candidate.citing_work_id for candidate in pool.candidates if candidate.authors} if pool else set()
+    positive_ids = {record.citing_work_id for record in evidence_records if record.included_in_positive_impact}
+    independent = len([item for item in positive_ids if item in candidate_ids and item not in overlap])
+    related = len([item for item in positive_ids if item in overlap])
+    unknown = len(positive_ids - candidate_ids)
+    independence = (
+        f"- 独立性口径说明：计入正向实质影响 {len(positive_ids)} 篇，独立第三方团队 {independent} 篇，"
+        f"含目标学者或核心合作者 {related} 篇，作者信息不足待核验 {unknown} 篇。"
+    )
+    coverage_md += independence + "\n\n"
+    evidence_lines = ["## 证据表\n", "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 来源独立性 | 高声望学者 |", "|---|---|---|---|---|---|---|---|"]
     for r in evidence_records:
         notable = "; ".join(f"{a.name}，{a.honor_title}" for a in r.notable_authors) or "—"
         evidence_lines.append(
             f"| [{r.evidence_id}] | {r.citing_title} | {r.citing_year} | "
             f"{r.verification_status.value} | {r.citation_category.value} | "
-            f"{'是' if r.included_in_positive_impact else '否'} | {notable} |"
+            f"{'是' if r.included_in_positive_impact else '否'} | "
+            f"{'含目标学者或合作团队' if overlap.get(r.citing_work_id) else ('独立第三方' if r.citing_work_id in candidate_ids else '待核验')} | {notable} |"
         )
     evidence_md = "\n".join(evidence_lines) + "\n"
 
-    return header + report_body + "\n\n" + coverage_md + evidence_md
+    optional = ecosystem_markdown(ecosystem, human_audit, ablation)
+    return header + report_body + "\n\n" + coverage_md + evidence_md + ("\n\n" + optional if optional else "")
 
 
 _HTML_TEMPLATE = Template(
@@ -685,7 +727,12 @@ def _md_to_html(md: str) -> str:
     in_list = False
     for line in md.splitlines():
         stripped = line.strip()
-        if stripped.startswith("#### "):
+        if stripped.startswith("## "):
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            out.append(f"<h2>{html.escape(stripped[3:])}</h2>")
+        elif stripped.startswith("#### "):
             if in_list:
                 out.append("</ul>")
                 in_list = False
@@ -708,7 +755,9 @@ def _md_to_html(md: str) -> str:
             if in_list:
                 out.append("</ul>")
                 in_list = False
-            out.append(f"<p>{html.escape(stripped)}</p>")
+            escaped = html.escape(stripped)
+            escaped = re.sub(r"\[(W\d+-E\d+)\]", r'<button type="button" class="ev-chip tag" data-eid="\1">[\1]</button>', escaped)
+            out.append(f"<p>{escaped}</p>")
     if in_list:
         out.append("</ul>")
     return "\n".join(out)
@@ -720,7 +769,19 @@ def _render_html(
     stats: CoverageStats,
     evidence_records: list[EvidenceRecord],
     all_traces: list[DecisionTraceEvent],
+    selection: WorkSelectionResult | None = None,
+    pool: CandidatePoolResult | None = None,
+    corpus_store: CorpusStore | None = None,
+    ecosystem: EcosystemImpactResult | None = None,
+    human_audit: HumanAuditDiffResult | None = None,
+    ablation: AblationBenchmarkResult | None = None,
+    audit_report: AuditReport | None = None,
 ) -> str:
+    return render_dashboard(
+        config, _md_to_html(report_body), stats, evidence_records, all_traces,
+        selection, pool, corpus_store, ecosystem, human_audit, ablation, audit_report,
+    )
+    # Legacy renderer retained below for callers introspecting the old static layout.
     records_view = [
         {
             "evidence_id": r.evidence_id,
@@ -789,6 +850,9 @@ def run_part_b_m5(
     all_traces: list[DecisionTraceEvent],
     out_dir: Path,
     llm: LLMClient,
+    ecosystem: EcosystemImpactResult | None = None,
+    human_audit: HumanAuditDiffResult | None = None,
+    ablation: AblationBenchmarkResult | None = None,
 ) -> tuple[CoverageStats, AuditReport, dict[str, Path]]:
     """Compute coverage stats, generate & audit reports, render Markdown + HTML."""
     stats = _compute_coverage_stats(selection, pool, evidence_records)
@@ -796,7 +860,7 @@ def run_part_b_m5(
     auditor = RestraintAuditor(corpus_store)
     report_body = _generate_report_body(llm, selection, evidence_records, stats)
 
-    violations = auditor.audit(report_body, evidence_records)
+    violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
     revision_rounds = 0
     while violations and revision_rounds < 2:
         revised = _revise_report(llm, report_body, violations)
@@ -804,7 +868,7 @@ def run_part_b_m5(
             break
         report_body = revised
         revision_rounds += 1
-        violations = auditor.audit(report_body, evidence_records)
+        violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
 
     if any(v.severity == "error" for v in violations):
         headings = list(re.finditer(r"^###\s+(W\d+)\b[^\n]*", report_body, re.MULTILINE))
@@ -821,7 +885,7 @@ def run_part_b_m5(
                 section = _deterministic_section(work, breakdowns[work.work_id], work_records)
             sections.append(section)
         report_body = "\n\n".join(sections)
-        violations = auditor.audit(report_body, evidence_records)
+        violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
 
     errors = [v for v in violations if v.severity == "error"]
     audit_report = AuditReport(
@@ -834,8 +898,11 @@ def run_part_b_m5(
         ),
     )
 
-    md_text = _render_markdown(config, report_body, stats, evidence_records)
-    html_text = _render_html(config, report_body, stats, evidence_records, all_traces)
+    md_text = _render_markdown(config, report_body, stats, evidence_records, pool, ecosystem, human_audit, ablation)
+    html_text = _render_html(
+        config, report_body, stats, evidence_records, all_traces, selection, pool,
+        corpus_store, ecosystem, human_audit, ablation, audit_report,
+    )
 
     md_path = out_dir / "survey_report.md"
     html_path = out_dir / "survey_report.html"
