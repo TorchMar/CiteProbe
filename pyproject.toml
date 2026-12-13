@@ -28,6 +28,9 @@ citeprobe = "citeprobe.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+citeprobe = ["part_b/*.html", "part_b/*.css", "part_b/*.js"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]

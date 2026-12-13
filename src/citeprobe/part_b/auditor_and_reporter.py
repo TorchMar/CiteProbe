@@ -1,11 +1,11 @@
 """Part B — Module 5: Deterministic Coverage Stats, Restraint Auditor & Report Renderer.
 
-Assigned to DeepSeek. Implements three responsibilities:
+Maintained by GPT for stage three. Implements three responsibilities:
 
 1. Pure-Python deterministic ``CoverageStats`` aggregation with conservation checks.
-2. ``RestraintAuditor``: 5 hard rules (AUD-TAG / AUD-QUOTE / AUD-HYPE /
-   AUD-COAUTHOR / AUD-RESOURCE) with up to 2 automatic revision rounds.
-3. Rendering of ``survey_report.md`` and a single-file, offline ``survey_report.html``.
+2. ``RestraintAuditor``: hard restraint red-lines (AUD-TAG / AUD-QUOTE / AUD-HYPE /
+   AUD-COAUTHOR / AUD-RESOURCE / AUD-CNFORMAT / AUD-ECOSYSTEM) with up to 2 automatic revision rounds.
+3. Rendering of ``survey_report.md`` and a single-file, offline interactive ``survey_report.html``.
 """
 
 from __future__ import annotations
@@ -16,33 +16,37 @@ import logging
 import re
 from pathlib import Path
 
-from jinja2 import Template
-from markupsafe import Markup
-
 from citeprobe.contracts import (
+    AblationBenchmarkResult,
     AuditReport,
     AuditViolation,
     CandidatePoolResult,
     CitationCategory,
     CoverageStats,
     DecisionTraceEvent,
-    EvidenceRecord,
     EcosystemImpactResult,
+    EvidenceRecord,
     HumanAuditDiffResult,
-    AblationBenchmarkResult,
-    POSITIVE_IMPACT_CATEGORIES,
     ScholarConfig,
-    TriggerCode,
     WorkCoverageBreakdown,
     WorkSelectionResult,
 )
 from citeprobe.infra.cache import CacheMissInReplayError
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
+from citeprobe.part_b.dashboard import (
+    ROLE_LABELS,
+    detect_coauthor_overlap,
+    ecosystem_markdown,
+    independence_statement,
+    render_dashboard,
+)
 from citeprobe.part_b.prestige_verifier import _name_pattern
-from citeprobe.part_b.dashboard import ecosystem_markdown, render_dashboard, detect_coauthor_overlap, independence_statement
 
 logger = logging.getLogger(__name__)
+
+# Backward-compatible Stage 3 Task 2 helper alias
+_detect_coauthor_overlap = detect_coauthor_overlap
 
 # ---------------------------------------------------------------------------
 # Audit lexicons
@@ -65,9 +69,12 @@ TEAM_TERMS = ["团队", "课题组", "合著", "共同作者", "所在团队"]
 PERSONAL_TERMS = ["盛赞", "高度评价", "亲自采用", "本人", "亲自", "褒奖", "大力推荐"]
 
 _TAG_RE = re.compile(r"\[W\d+-E\d+\]")
+_CHIP_INJECT_RE = re.compile(r"(?<![A-Za-z0-9_-])\[?(W\d+-E\d+)\]?(?![A-Za-z0-9_-])")
+_ORDERED_ITEM_RE = re.compile(r"^\d+[.、]\s+(.*)$")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
-# 中文词后紧跟括号英文注释（如「机器翻译（Machine Translation）」），违反克制格式铁律。
-_CN_PAREN_EN_RE = re.compile(r"[一-鿿]\s*[（(][A-Za-z][A-Za-z\s-]{2,}[)）]")
+_SENT_BOUNDARY_RE = re.compile(r"[。！？!?\n]")
+# 中文词后紧跟括号英文注释（如「机器翻译（Machine Translation）」「某边界（R3）」「人工智能（AI）」），违反克制格式铁律。
+_CN_PAREN_EN_RE = re.compile(r"[\u4e00-\u9fff]\s*[（(]\s*[A-Za-z][A-Za-z0-9_\s./-]{1,}\s*[)）]")
 
 
 def _strip_think_and_fences(text: str) -> str:
@@ -86,7 +93,10 @@ def _strip_think_and_fences(text: str) -> str:
 
 def _coverage_total(stats: CoverageStats) -> dict:
     fields = [name for name in WorkCoverageBreakdown.model_fields if name != "target_work_id"]
-    return {"target_work_id": "合计", **{name: sum(getattr(b, name) for b in stats.per_work) for name in fields}}
+    return {
+        "target_work_id": "合计",
+        **{name: sum(getattr(b, name) for b in stats.per_work) for name in fields},
+    }
 
 
 def _compute_coverage_stats(
@@ -145,26 +155,29 @@ def _compute_coverage_stats(
 
 
 def _sections_named(text: str, keyword: str) -> list[str]:
-    """Return bodies of all '####' sections whose heading contains keyword."""
-    blocks = re.split(r"(?m)^####\s+", text)
+    """Return bodies of all '####' sections whose heading contains keyword, stopping at any 1-4 level heading."""
+    headings = list(re.finditer(r"(?m)^(#{1,4})\s+([^\n]*)$", text))
     result: list[str] = []
-    for block in blocks[1:]:
-        lines = block.split("\n", 1)
-        heading = lines[0].strip()
-        body = lines[1] if len(lines) > 1 else ""
+    for idx, match in enumerate(headings):
+        if match.group(1) != "####":
+            continue
+        heading = match.group(2).strip()
         if keyword in heading:
-            result.append(body)
+            end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
+            result.append(text[match.end():end])
     return result
 
 
 class RestraintAuditor:
-    """Pure-Python rule auditor enforcing the 5 restraint red-lines."""
+    """Pure-Python rule auditor enforcing the restraint red-lines."""
 
     def __init__(self, corpus_store: CorpusStore) -> None:
         self.corpus_store = corpus_store
 
     def audit(
-        self, report_text: str, evidence_records: list[EvidenceRecord],
+        self,
+        report_text: str,
+        evidence_records: list[EvidenceRecord],
         ecosystem: EcosystemImpactResult | None = None,
         human_audit: HumanAuditDiffResult | None = None,
         ablation: AblationBenchmarkResult | None = None,
@@ -183,17 +196,38 @@ class RestraintAuditor:
             violations += self._audit_cn_paren(extension)
         return violations
 
-    def _audit_ecosystem(self, report_text: str, ecosystem=None) -> list[AuditViolation]:
-        violations = []
+    def _audit_ecosystem(
+        self, report_text: str, ecosystem: EcosystemImpactResult | None = None
+    ) -> list[AuditViolation]:
+        violations: list[AuditViolation] = []
         positive_sections = _sections_named(report_text, "正向实质学术影响核查结论")
-        ecosystem_terms = re.compile(r"GitHub\s+Stars?|Hugging\s*Face|下载量|ECO-\d+", re.IGNORECASE)
+        repo_patterns = [
+            re.escape(art.repo_id)
+            for art in (ecosystem.artifacts if ecosystem else [])
+            if art.repo_id and "/" in art.repo_id
+        ]
+        terms = [
+            r"GitHub\s*(?:Stars?|星标|仓库|Forks?)",
+            r"Hugging\s*Face",
+            r"近三十日下载",
+            r"下载量",
+            r"派生仓库",
+            r"下游模型数量",
+            r"ECO-\d+",
+            *repo_patterns,
+        ]
+        ecosystem_terms = re.compile("|".join(terms), re.IGNORECASE)
         for section in positive_sections:
             match = ecosystem_terms.search(section)
             if match:
-                violations.append(AuditViolation(
-                    rule_id="AUD-ECOSYSTEM", severity="error", location=match.group(),
-                    message="开源生态指标不得混入论文正向学术影响结论。",
-                ))
+                violations.append(
+                    AuditViolation(
+                        rule_id="AUD-ECOSYSTEM",
+                        severity="error",
+                        location=match.group(0),
+                        message="开源生态指标不得混入论文正向学术影响结论。",
+                    )
+                )
         return violations
 
     def _audit_tag(
@@ -218,7 +252,7 @@ class RestraintAuditor:
                         message=f"报告引用了不存在的证据标签 {tag}（幻觉标签）。",
                     )
                 )
-        for eid in positive_ids:
+        for eid in sorted(positive_ids):
             if eid not in seen:
                 violations.append(
                     AuditViolation(
@@ -228,6 +262,19 @@ class RestraintAuditor:
                         message=f"正向实质影响证据 [{eid}] 未在正文中被引用。",
                     )
                 )
+        if positive_ids and re.search(r"(?m)^#{3,4}\s+", report_text):
+            positive_body = "\n".join(_sections_named(report_text, "正向实质学术影响核查结论"))
+            pos_seen = {m.group(0)[1:-1] for m in _TAG_RE.finditer(positive_body)}
+            for eid in sorted(positive_ids):
+                if eid in seen and eid not in pos_seen:
+                    violations.append(
+                        AuditViolation(
+                            rule_id="AUD-TAG",
+                            severity="error",
+                            location=eid,
+                            message=f"正向实质影响证据 [{eid}] 必须在「正向实质学术影响核查结论」小节内引用。",
+                        )
+                    )
         return violations
 
     def _audit_quote(self, evidence_records: list[EvidenceRecord]) -> list[AuditViolation]:
@@ -277,20 +324,31 @@ class RestraintAuditor:
             for na in r.notable_authors:
                 if na.team_phrasing_required:
                     names.add(na.name)
+        boundaries = [m.start() for m in _SENT_BOUNDARY_RE.finditer(report_text)]
         for name in names:
             for m in re.finditer(_name_pattern(name), report_text, flags=re.IGNORECASE):
-                start = max(0, m.start() - 25)
-                end = min(len(report_text), m.end() + 25)
+                sent_start = 0
+                sent_end = len(report_text)
+                for b in boundaries:
+                    if b < m.start():
+                        sent_start = b + 1
+                    elif b >= m.end():
+                        sent_end = b
+                        break
+                sentence = report_text[sent_start:sent_end]
+                start = max(sent_start, m.start() - 25)
+                end = min(sent_end, m.end() + 25)
                 window = report_text[start:end]
                 has_team = any(t in window for t in TEAM_TERMS)
-                if not has_team:
+                has_personal = any(p in sentence for p in PERSONAL_TERMS)
+                if not has_team or has_personal:
                     violations.append(
                         AuditViolation(
                             rule_id="AUD-COAUTHOR",
                             severity="error",
                             location=name,
                             message=(
-                                f"高声望学者「{name}」作为共同作者被个人化表述（邻近 25 字内未见团队措辞），"
+                                f"高声望学者「{name}」作为共同作者被个人化表述（同句邻近未见团队措辞或含个人化赞誉词），"
                                 "须改写为「某某学者所在团队」等克制表述。"
                             ),
                         )
@@ -321,7 +379,6 @@ class RestraintAuditor:
                             ),
                         )
                     )
-        # Also forbid mixing a POSITIVE "adopted the method" claim with a resource-only tag.
         for eid in resource_ids:
             for sent in re.split(r"(?<=[。；;.!?])\s*", report_text):
                 if f"[{eid}]" not in sent:
@@ -576,7 +633,7 @@ def _revise_report(
 
 
 # ---------------------------------------------------------------------------
-# 4. Rendering (Markdown + single-file HTML)
+# 4. Rendering (Markdown + single-file interactive HTML)
 # ---------------------------------------------------------------------------
 
 
@@ -596,7 +653,11 @@ def _render_markdown(
         f"- 英文署名：{config.scholar_name_en}\n"
         f"- 生成时间：{stats.generated_at}\n\n"
     )
-    coverage_lines = ["## 覆盖漏斗统计\n", "| 代表作 | 去重前 | 去重后 | 精查 | 未抽样 | 正向 | 方法采用 | 方法扩展 | 正面评价 | 资源复用 | 背景过滤 | 负向过滤 | 未知 |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    coverage_lines = [
+        "## 覆盖漏斗统计\n",
+        "| 代表作 | 去重前 | 去重后 | 精查 | 未抽样 | 正向 | 方法采用 | 方法扩展 | 正面评价 | 资源复用 | 背景过滤 | 负向过滤 | 未知 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
     for b in stats.per_work:
         coverage_lines.append(
             f"| {b.target_work_id} | {b.raw_citation_records} | {b.deduplicated_total} | "
@@ -611,24 +672,37 @@ def _render_markdown(
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
     overlap = detect_coauthor_overlap(config, pool)
-    candidate_ids = {candidate.citing_work_id for candidate in pool.candidates if candidate.authors} if pool else set()
-    positive_ids = {record.citing_work_id for record in evidence_records if record.included_in_positive_impact}
-    independent = len([item for item in positive_ids if item in candidate_ids and item not in overlap])
-    related = len([item for item in positive_ids if item in overlap])
-    unknown = len(positive_ids - candidate_ids)
-    independence = (
-        f"- 独立性口径说明：计入正向实质影响 {len(positive_ids)} 篇，独立第三方团队 {independent} 篇，"
-        f"含目标学者或核心合作者 {related} 篇，作者信息不足待核验 {unknown} 篇。"
+    candidate_ids = (
+        {candidate.citing_work_id for candidate in pool.candidates if candidate.authors}
+        if pool
+        else set()
     )
-    coverage_md += independence + "\n\n"
-    evidence_lines = ["## 证据表\n", "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 来源独立性 | 高声望学者 |", "|---|---|---|---|---|---|---|---|"]
+    coverage_md += "- " + independence_statement(evidence_records, overlap, pool) + "\n\n"
+
+    evidence_lines = [
+        "## 证据表\n",
+        "| 证据编号 | 施引论文 | 年份 | 核查状态 | 引用性质 | 计入正向 | 来源独立性 | 高声望学者 |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
     for r in evidence_records:
-        notable = "; ".join(f"{a.name}，{a.honor_title}" for a in r.notable_authors) or "—"
+        notable = (
+            "; ".join(
+                f"{a.name}{' 所在团队' if a.team_phrasing_required else ''}，"
+                f"{ROLE_LABELS.get(a.author_role.value, a.author_role.value)}，{a.honor_title}"
+                for a in r.notable_authors
+            )
+            or "—"
+        )
+        indep_label = (
+            "含目标学者或合作团队"
+            if overlap.get(r.citing_work_id)
+            else ("独立第三方" if r.citing_work_id in candidate_ids else "待核验")
+        )
         evidence_lines.append(
             f"| [{r.evidence_id}] | {r.citing_title} | {r.citing_year} | "
             f"{r.verification_status.value} | {r.citation_category.value} | "
             f"{'是' if r.included_in_positive_impact else '否'} | "
-            f"{'含目标学者或合作团队' if overlap.get(r.citing_work_id) else ('独立第三方' if r.citing_work_id in candidate_ids else '待核验')} | {notable} |"
+            f"{indep_label} | {notable} |"
         )
     evidence_md = "\n".join(evidence_lines) + "\n"
 
@@ -636,130 +710,65 @@ def _render_markdown(
     return header + report_body + "\n\n" + coverage_md + evidence_md + ("\n\n" + optional if optional else "")
 
 
-_HTML_TEMPLATE = Template(
-    """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CiteProbe 调研报告 — {{ scholar_zh }}</title>
-<style>
-:root { --ink: #1a1a2e; --muted: #666; --line: #e5e7eb; --accent: #2563eb; --bg: #fafafa; --card: #ffffff; }
-* { box-sizing: border-box; }
-body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--ink); background: var(--bg); line-height: 1.65; }
-.wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 80px; }
-h1 { font-size: 26px; margin: 0 0 6px; }
-h2 { font-size: 20px; margin: 32px 0 12px; border-bottom: 2px solid var(--line); padding-bottom: 6px; }
-h3 { font-size: 17px; margin: 24px 0 8px; }
-h4 { font-size: 15px; margin: 18px 0 6px; color: #333; }
-.meta { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
-table { width: 100%; border-collapse: collapse; background: var(--card); font-size: 13px; }
-th, td { border: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; }
-th { background: #f1f5f9; font-weight: 600; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin: 14px 0; }
-.tag { color: var(--accent); font-weight: 600; white-space: nowrap; }
-blockquote { margin: 0; padding: 8px 14px; background: #f8fafc; border-left: 3px solid var(--accent); border-radius: 4px; font-size: 14px; }
-.quote { font-family: Georgia, serif; font-style: italic; color: #333; }
-details { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; background: var(--card); }
-summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
-.detail-body { padding: 0 14px 14px; font-size: 14px; }
-.trace { margin: 6px 0; padding: 8px 12px; border-radius: 6px; background: #f8fafc; font-size: 13px; }
-.trace b { color: var(--accent); }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>学者正向学术影响力调研报告</h1>
-  <div class="meta">目标学者：{{ scholar_zh }} · 英文署名：{{ scholar_en }} · 生成时间：{{ generated_at }}</div>
-
-  <h2>覆盖漏斗统计</h2>
-  <table>
-    <thead><tr><th>代表作</th><th>去重前</th><th>去重后</th><th>精查</th><th>未抽样</th><th>正向</th><th>方法采用</th><th>方法扩展</th><th>正面评价</th><th>资源复用</th><th>背景过滤</th><th>负向过滤</th><th>未知</th></tr></thead>
-    <tbody>
-    {% for b in breakdowns %}
-      <tr><td>{{ b.target_work_id }}</td><td>{{ b.raw_citation_records }}</td><td>{{ b.deduplicated_total }}</td><td>{{ b.selected_for_fulltext }}</td><td>{{ b.skipped_by_budget }}</td><td>{{ b.positive_impact_count }}</td><td>{{ b.method_adoption_count }}</td><td>{{ b.method_extension_count }}</td><td>{{ b.positive_eval_only_count }}</td><td>{{ b.resource_reuse_only_count }}</td><td>{{ b.background_filtered_count }}</td><td>{{ b.negative_filtered_count }}</td><td>{{ b.unknown_no_fulltext_count }}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-
-  <h2>调研正文</h2>
-  {{ body_html }}
-
-  <h2>证据溯源表</h2>
-  {% for r in records %}
-  <details>
-    <summary><span class="tag">[{{ r.evidence_id }}]</span> {{ r.citing_title }}（{{ r.citing_year }}）— {{ r.category_label }}</summary>
-    <div class="detail-body">
-      <p><b>核查状态：</b>{{ r.verification_status }} · <b>计入正向：</b>{{ '是' if r.included_in_positive_impact else '否' }} · <b>所读版本：</b>{{ r.version_label }}</p>
-      {% if r.version_url %}<p><b>版本链接：</b><a href="{{ r.version_url }}">{{ r.version_url }}</a></p>{% endif %}
-      {% if r.notable_authors %}
-      <p><b>高声望学者：</b>
-        {% for a in r.notable_authors %}{{ a.name }}（{{ a.author_role }} · {{ a.honor_title }}）<a href="{{ a.url }}">核验</a>{% if not loop.last %}；{% endif %}{% endfor %}
-      </p>
-      {% endif %}
-      {% for m in r.mentions %}
-      <blockquote><span class="quote">“{{ m.verbatim_quote }}”</span><br><small>— {{ m.location_label }}{% if m.section_title %} · {{ m.section_title }}{% endif %}</small></blockquote>
-      {% endfor %}
-      <p><b>判定理由：</b>{{ r.decision_rationale }}</p>
-    </div>
-  </details>
-  {% endfor %}
-
-  <h2>动态决策轨迹</h2>
-  {% for t in traces %}
-  <div class="trace"><b>{{ t.trigger_code }}</b>（{{ t.citing_work_id or '全局' }}）
-    <div><b>触发缺口：</b>{{ t.observed_gap }}</div>
-    <div><b>执行动作：</b>{{ t.action_taken }}</div>
-    <div><b>动作结果：</b>{{ t.action_result }}</div>
-    <div><b>反事实影响：</b>{{ t.conclusion_delta }}</div>
-  </div>
-  {% endfor %}
-</div>
-</body>
-</html>
-""",
-    autoescape=True,
-)
+def _format_inline_md(raw_text: str) -> str:
+    """Escape HTML, convert **bold** spans, and inject clickable evidence chip buttons."""
+    escaped = html.escape(raw_text)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    return _CHIP_INJECT_RE.sub(
+        r'<button type="button" class="ev-chip tag" data-eid="\1">[\1]</button>',
+        escaped,
+    )
 
 
 def _md_to_html(md: str) -> str:
     out: list[str] = []
-    in_list = False
+    list_tag: str | None = None
+
+    def close_list() -> None:
+        nonlocal list_tag
+        if list_tag is not None:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
     for line in md.splitlines():
         stripped = line.strip()
         if stripped.startswith("## "):
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            out.append(f"<h2>{html.escape(stripped[3:])}</h2>")
+            close_list()
+            out.append(f"<h2>{_format_inline_md(stripped[3:])}</h2>")
         elif stripped.startswith("#### "):
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            out.append(f"<h4>{html.escape(stripped[5:])}</h4>")
+            close_list()
+            out.append(f"<h4>{_format_inline_md(stripped[5:])}</h4>")
         elif stripped.startswith("### "):
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            out.append(f"<h3>{html.escape(stripped[4:])}</h3>")
+            close_list()
+            heading_text = stripped[4:].strip()
+            work_match = re.match(r"^(W\d+)\s+(.*)$", heading_text)
+            if work_match:
+                wid = html.escape(work_match.group(1))
+                rest = _format_inline_md(work_match.group(2))
+                out.append(
+                    f'<h3 class="report-work-heading" data-work-heading="{wid}">'
+                    f'<span class="work-badge">{wid}</span><span>{rest}</span></h3>'
+                )
+            else:
+                out.append(f"<h3>{_format_inline_md(heading_text)}</h3>")
         elif stripped.startswith("- "):
-            if not in_list:
+            if list_tag != "ul":
+                close_list()
                 out.append("<ul>")
-                in_list = True
-            out.append(f"<li>{html.escape(stripped[2:])}</li>")
+                list_tag = "ul"
+            out.append(f"<li>{_format_inline_md(stripped[2:])}</li>")
+        elif (ordered := _ORDERED_ITEM_RE.match(stripped)) is not None:
+            if list_tag != "ol":
+                close_list()
+                out.append("<ol>")
+                list_tag = "ol"
+            out.append(f"<li>{_format_inline_md(ordered.group(1))}</li>")
         elif stripped == "":
-            if in_list:
-                out.append("</ul>")
-                in_list = False
+            close_list()
         else:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            escaped = html.escape(stripped)
-            escaped = re.sub(r"\[(W\d+-E\d+)\]", r'<button type="button" class="ev-chip tag" data-eid="\1">[\1]</button>', escaped)
-            out.append(f"<p>{escaped}</p>")
-    if in_list:
-        out.append("</ul>")
+            close_list()
+            out.append(f"<p>{_format_inline_md(stripped)}</p>")
+    close_list()
     return "\n".join(out)
 
 
@@ -778,61 +787,18 @@ def _render_html(
     audit_report: AuditReport | None = None,
 ) -> str:
     return render_dashboard(
-        config, _md_to_html(report_body), stats, evidence_records, all_traces,
-        selection, pool, corpus_store, ecosystem, human_audit, ablation, audit_report,
-    )
-    # Legacy renderer retained below for callers introspecting the old static layout.
-    records_view = [
-        {
-            "evidence_id": r.evidence_id,
-            "citing_title": r.citing_title,
-            "citing_year": r.citing_year,
-            "category_label": r.citation_category.value,
-            "verification_status": r.verification_status.value,
-            "included_in_positive_impact": r.included_in_positive_impact,
-            "version_label": r.version_read.version_label,
-            "version_url": r.version_read.read_url,
-            "decision_rationale": r.decision_rationale,
-            "notable_authors": [
-                {
-                    "name": a.name,
-                    "author_role": a.author_role.value,
-                    "honor_title": a.honor_title,
-                    "url": a.verification_url,
-                }
-                for a in r.notable_authors
-            ],
-            "mentions": [
-                {
-                    "verbatim_quote": m.verbatim_quote,
-                    "location_label": m.location_label,
-                    "section_title": m.section_title,
-                }
-                for m in r.mentions
-            ],
-        }
-        for r in evidence_records
-    ]
-    traces_view = [
-        {
-            "trigger_code": t.trigger_code.value,
-            "citing_work_id": t.citing_work_id,
-            "observed_gap": t.observed_gap,
-            "action_taken": t.action_taken,
-            "action_result": t.action_result,
-            "conclusion_delta": t.conclusion_delta,
-        }
-        for t in all_traces
-    ]
-    return _HTML_TEMPLATE.render(
-        scholar_zh=config.scholar_name_zh,
-        scholar_en=config.scholar_name_en,
-        generated_at=stats.generated_at,
-        breakdowns=[b.model_dump(mode="json") for b in stats.per_work]
-        + ([_coverage_total(stats)] if len(stats.per_work) > 1 else []),
-        body_html=Markup(_md_to_html(report_body)),
-        records=records_view,
-        traces=traces_view,
+        config,
+        _md_to_html(report_body),
+        stats,
+        evidence_records,
+        all_traces,
+        selection,
+        pool,
+        corpus_store,
+        ecosystem,
+        human_audit,
+        ablation,
+        audit_report,
     )
 
 
@@ -860,33 +826,41 @@ def run_part_b_m5(
     auditor = RestraintAuditor(corpus_store)
     report_body = _generate_report_body(llm, selection, evidence_records, stats)
 
-    violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
+    # Only LLM report_body violations should trigger LLM _revise_report rounds.
+    body_violations = auditor.audit(report_body, evidence_records, ecosystem)
     revision_rounds = 0
-    while violations and revision_rounds < 2:
-        revised = _revise_report(llm, report_body, violations)
+    while body_violations and revision_rounds < 2:
+        revised = _revise_report(llm, report_body, body_violations)
         if not revised:
             break
         report_body = revised
         revision_rounds += 1
-        violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
+        body_violations = auditor.audit(report_body, evidence_records, ecosystem)
 
-    if any(v.severity == "error" for v in violations):
+    if any(v.severity == "error" for v in body_violations):
         headings = list(re.finditer(r"^###\s+(W\d+)\b[^\n]*", report_body, re.MULTILINE))
         generated = {
             heading.group(1): report_body[heading.start():end].strip()
-            for heading, end in zip(headings, [h.start() for h in headings[1:]] + [len(report_body)])
+            for heading, end in zip(
+                headings, [h.start() for h in headings[1:]] + [len(report_body)]
+            )
         }
         breakdowns = {item.target_work_id: item for item in stats.per_work}
         sections = []
         for work in selection.representative_works:
             work_records = [r for r in evidence_records if r.target_work_id == work.work_id]
             section = generated.get(work.work_id, "")
-            if not section or any(v.severity == "error" for v in auditor.audit(section, work_records)):
+            if not section or any(
+                v.severity == "error"
+                for v in auditor.audit(section, work_records, ecosystem)
+            ):
                 section = _deterministic_section(work, breakdowns[work.work_id], work_records)
             sections.append(section)
         report_body = "\n\n".join(sections)
-        violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation)
 
+    violations = auditor.audit(
+        report_body, evidence_records, ecosystem, human_audit, ablation
+    )
     errors = [v for v in violations if v.severity == "error"]
     audit_report = AuditReport(
         passed=len(errors) == 0,
@@ -898,10 +872,22 @@ def run_part_b_m5(
         ),
     )
 
-    md_text = _render_markdown(config, report_body, stats, evidence_records, pool, ecosystem, human_audit, ablation)
+    md_text = _render_markdown(
+        config, report_body, stats, evidence_records, pool, ecosystem, human_audit, ablation
+    )
     html_text = _render_html(
-        config, report_body, stats, evidence_records, all_traces, selection, pool,
-        corpus_store, ecosystem, human_audit, ablation, audit_report,
+        config,
+        report_body,
+        stats,
+        evidence_records,
+        all_traces,
+        selection,
+        pool,
+        corpus_store,
+        ecosystem,
+        human_audit,
+        ablation,
+        audit_report,
     )
 
     md_path = out_dir / "survey_report.md"

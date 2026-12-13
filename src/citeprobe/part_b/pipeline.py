@@ -1,12 +1,14 @@
 """Part B pipeline entrypoint, maintained by GPT for stage three.
 
-Follow docs/LAB_PART_B_DEEPSEEK.md Task 4 to wire M4 -> M5 using Part A JSON artifacts or mvp_mock fixtures.
+Follow docs/LAB_PART_B_DEEPSEEK.md Task 4 and docs/LAB_STAGE3_PART_B_GPT.md to wire
+M4 -> M5 using Part A JSON artifacts or mvp_mock fixtures.
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import logging
 from pathlib import Path
 
 from citeprobe.contracts import (
@@ -28,22 +30,56 @@ from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
 from citeprobe.part_b.verification_agent import run_part_b_m4
-import logging
 
 logger = logging.getLogger(__name__)
 
 
-def _read_optional_result(directories, filename: str, model_cls):
-    """Read an optional stage-three artifact from the run output or Part A output."""
+def _read_optional_result(directories, filename: str, model_cls, validator=None):
+    """Read an optional stage-three artifact from candidate directories with compatibility checks."""
+    seen: set[Path] = set()
     for directory in directories:
+        if directory is None:
+            continue
+        resolved = directory.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         path = directory / filename
         if path.is_file():
             try:
-                return read_json_model(path, model_cls)
+                loaded = read_json_model(path, model_cls)
             except (OSError, ValueError) as exc:
                 logger.warning("忽略无效的可选产物 %s：%s", path, exc)
                 continue
+            if validator is not None and not validator(loaded, directory):
+                logger.info("跳过与当前代表作范围不匹配的可选产物 %s", path)
+                continue
+            return loaded
     return None
+
+
+def _is_compatible_ecosystem(
+    ecosystem: EcosystemImpactResult,
+    config: ScholarConfig,
+    selection: WorkSelectionResult,
+) -> bool:
+    if ecosystem.scholar_name_en and config.scholar_name_en:
+        if ecosystem.scholar_name_en.strip().casefold() != config.scholar_name_en.strip().casefold():
+            return False
+    work_ids = {w.work_id for w in selection.representative_works}
+    linked = {a.linked_work_id for a in ecosystem.artifacts if a.linked_work_id}
+    if linked and len(work_ids) > 1 and not linked.issubset(work_ids):
+        return False
+    return True
+
+
+def _is_compatible_human_audit(
+    audit_diff: HumanAuditDiffResult,
+    selection: WorkSelectionResult,
+) -> bool:
+    work_ids = {w.work_id for w in selection.representative_works}
+    audit_work_ids = {item.target_work_id for item in audit_diff.items if item.target_work_id}
+    return bool(audit_work_ids) and audit_work_ids.issubset(work_ids)
 
 
 def write_evidence_csv(path: Path, records: list[EvidenceRecord]) -> Path:
@@ -110,9 +146,33 @@ def run_part_b(
     pool = read_json_model(part_a_dir / "citing_candidates.json", CandidatePoolResult)
     corpus_store = CorpusStore.from_json(part_a_dir / "parsed_citations.json")
     prior_traces = read_jsonl_models(part_a_dir / "part_a_traces.jsonl", DecisionTraceEvent)
-    ecosystem = _read_optional_result((part_a_dir, out_dir), "ecosystem_impact.json", EcosystemImpactResult)
-    human_audit = _read_optional_result((out_dir, part_a_dir), "human_audit_diff.json", HumanAuditDiffResult)
-    ablation = _read_optional_result((out_dir, part_a_dir), "ablation_metrics.json", AblationBenchmarkResult)
+
+    parent_dirs = [part_a_dir.parent] if part_a_dir.name == "part_a" else []
+    ablation_dirs = (out_dir, part_a_dir, *parent_dirs)
+
+    ecosystem = _read_optional_result(
+        (part_a_dir, out_dir, *parent_dirs),
+        "ecosystem_impact.json",
+        EcosystemImpactResult,
+        validator=lambda obj, _d: _is_compatible_ecosystem(obj, config, selection),
+    )
+    human_audit = _read_optional_result(
+        ablation_dirs,
+        "human_audit_diff.json",
+        HumanAuditDiffResult,
+        validator=lambda obj, _d: _is_compatible_human_audit(obj, selection),
+    )
+    total_candidates = len(pool.candidates)
+    ablation = _read_optional_result(
+        ablation_dirs,
+        "ablation_metrics.json",
+        AblationBenchmarkResult,
+        validator=lambda obj, d: (
+            human_audit is not None
+            or (d in (out_dir, part_a_dir) and len(selection.representative_works) >= 1 and total_candidates >= obj.benchmark_sample_size)
+            or (len(selection.representative_works) > 1 and total_candidates >= obj.benchmark_sample_size)
+        ),
+    )
 
     evidence_records, all_traces = run_part_b_m4(
         config=config,

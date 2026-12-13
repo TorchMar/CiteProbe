@@ -3,147 +3,485 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CiteProbe · {{ config.scholar_name_zh }}学术影响溯源看板</title>
+  <title>CiteProbe · {{ config.scholar_name_zh }}学术影响证据溯源看板</title>
   <style>{{ style }}</style>
 </head>
 <body>
 <header class="masthead">
-  <a class="wordmark" href="#top">CiteProbe</a>
-  <nav class="section-nav" aria-label="页面导航">
-    <a href="#overview">总览</a><a href="#relations">关系图</a><a href="#evidence">证据索引</a><a href="#report">核查结论</a>
+  <div class="masthead-brand">
+    <a class="wordmark" href="#top" lang="en">CiteProbe</a>
+    <span class="masthead-tag">正向学术影响证据溯源看板</span>
+  </div>
+  <nav class="section-nav" aria-label="页面章节导航">
+    <a href="#overview">覆盖总览</a>
+    <a href="#relations">学者团队图谱</a>
+    <a href="#report">核查正文</a>
+    <a href="#evidence">证据检索台</a>
+    {% if ecosystem and ecosystem.artifacts %}<a href="#ecosystem">开源生态</a>{% endif %}
+    {% if human_audit or ablation %}<a href="#ablation">消融与复核</a>{% endif %}
   </nav>
 </header>
+
 <main id="top">
   <section class="hero">
-    <h1>{{ config.scholar_name_zh }}的学术影响溯源</h1>
-    <p>{{ config.scholar_name_en }} · {{ breakdowns|rejectattr("target_work_id", "equalto", "合计")|list|length }} 篇代表作</p>
+    <div class="hero-top">
+      <div>
+        <h1>{{ config.scholar_name_zh }}的学术影响证据溯源</h1>
+        <p class="hero-meta">
+          <span lang="en">{{ config.scholar_name_en }}</span>
+          <span class="dot">·</span>
+          <span>纳入核查 {{ works|length }} 篇代表作</span>
+          <span class="dot">·</span>
+          <span>精查施引 {{ records|length }} 篇</span>
+          <span class="dot">·</span>
+          <span>生成于 {{ stats.generated_at[:19].replace("T", " ") }}</span>
+        </p>
+      </div>
+      <div class="audit-pill {% if not audit or audit.passed %}pass{% else %}warn{% endif %}" id="hero-audit-pill">
+        <span class="status-dot"></span>
+        <span>{% if not audit or audit.passed %}克制性审计通过 · 0 违规{% else %}审计待复核{% endif %}</span>
+      </div>
+    </div>
+
+    <nav class="work-tabs" aria-label="代表作视角切换">
+      <button type="button" class="work-tab active" data-work="all">
+        <span class="tab-code">全部合计</span>
+        <span class="tab-sub">{{ works|length }} 篇代表作</span>
+      </button>
+      {% for work in works %}
+      <button type="button" class="work-tab" data-work="{{ work.work_id }}" title="{{ work.work_id }} {{ work.title }}">
+        <span class="tab-code" lang="en">{{ work.work_id }}</span>
+        {% if work.year %}<span class="tab-year">{{ work.year }}</span>{% endif %}
+        {% if work.title and work.title != work.work_id %}<span class="tab-title" lang="en">{{ work.title }}</span>{% endif %}
+        <span class="tab-count">正向 {{ work.positive_count }}</span>
+      </button>
+      {% endfor %}
+    </nav>
+
+    <div id="active-work-banner" class="active-work-banner" hidden></div>
   </section>
 
-  <nav class="work-tabs" aria-label="代表作筛选">
-    <button class="work-tab active" data-work="all">全部合计</button>
-    {% for work in (selection.representative_works if selection else []) %}
-    <button class="work-tab" data-work="{{ work.work_id }}">{{ work.work_id }} <span>{{ work.year }}</span></button>
-    {% endfor %}
-  </nav>
-
-  <section class="kpi-grid" id="overview" aria-label="覆盖概览">
-    <article class="kpi"><span>双库施引记录</span><strong id="kpi-raw">—</strong></article>
-    <article class="kpi"><span>去重后施引</span><strong id="kpi-dedup">—</strong></article>
-    <article class="kpi"><span>正文精查</span><strong id="kpi-selected">—</strong><small id="kpi-fulltext">全文解析 —</small></article>
-    <article class="kpi kpi-accent"><span>正向实质影响</span><strong id="kpi-positive">—</strong><small id="kpi-independent">独立第三方 —</small></article>
-    <article class="kpi"><span>仅资源复用</span><strong id="kpi-resource">—</strong></article>
-    <article class="kpi"><span>自主决策轨迹</span><strong id="kpi-traces">—</strong><small id="kpi-audit">审计状态 —</small></article>
-  </section>
-
-  <details class="coverage-table-panel">
-    <summary>查看覆盖数据表</summary>
-    <div class="table-scroll"><table><thead><tr><th>代表作</th><th>去重前</th><th>去重后</th><th>精查</th><th>全文成功</th><th>正向影响</th><th>资源复用</th></tr></thead><tbody>
-      {% for b in breakdowns %}<tr><td>{{ b.target_work_id }}</td><td>{{ b.raw_citation_records }}</td><td>{{ b.deduplicated_total }}</td><td>{{ b.selected_for_fulltext }}</td><td>{{ b.selected_for_fulltext - b.unknown_no_fulltext_count }}</td><td>{{ b.positive_impact_count }}</td><td>{{ b.resource_reuse_only_count }}</td></tr>{% endfor %}
-    </tbody></table></div>
-  </details>
-
-  <section class="chart-grid">
-    <article class="panel">
-      <h2>从检索到核查</h2>
-      <ol id="funnel-chart" class="funnel-chart" aria-label="引用覆盖漏斗"></ol>
+  <section class="kpi-grid" id="overview" aria-label="覆盖漏斗核心指标">
+    <article class="kpi">
+      <span class="kpi-label">双库原始记录</span>
+      <strong id="kpi-raw">—</strong>
+      <small id="kpi-raw-sub">OpenAlex 与 Semantic Scholar</small>
     </article>
-    <article class="panel">
-      <h2>施引论文怎么引用</h2>
-      <p id="category-note" class="chart-note"></p>
-      <div id="category-chart" class="category-chart"></div>
+    <article class="kpi">
+      <span class="kpi-label">多版本去重后</span>
+      <strong id="kpi-dedup">—</strong>
+      <small id="kpi-dedup-sub">跨库同源合并</small>
+    </article>
+    <article class="kpi">
+      <span class="kpi-label">抽样正文精查</span>
+      <strong id="kpi-selected">—</strong>
+      <small id="kpi-fulltext">全文获取 —</small>
+    </article>
+    <article class="kpi kpi-accent">
+      <span class="kpi-label">正向实质影响</span>
+      <strong id="kpi-positive">—</strong>
+      <div class="kpi-split" id="kpi-independent">独立第三方 —</div>
+    </article>
+    <article class="kpi kpi-amber">
+      <span class="kpi-label">仅资源复用</span>
+      <strong id="kpi-resource">—</strong>
+      <small>红线 R2 剥离 · 不计入正向</small>
+    </article>
+    <article class="kpi">
+      <span class="kpi-label">自主决策轨迹</span>
+      <strong id="kpi-traces">—</strong>
+      <small id="kpi-audit">审计状态 —</small>
+    </article>
+  </section>
+
+  <div class="disclosure-bar">
+    <p class="independence-note" id="independence-banner">{{ independence }}</p>
+    <details class="coverage-table-panel">
+      <summary>查看覆盖数据表</summary>
+      <div class="table-scroll">
+        <table class="coverage-data-table">
+          <thead>
+            <tr><th>代表作</th><th>去重前</th><th>去重后</th><th>精查</th><th>全文成功</th><th>正向影响</th><th>资源复用</th></tr>
+          </thead>
+          <tbody>
+            {% for b in breakdowns %}<tr><td>{{ b.target_work_id }}</td><td>{{ b.raw_citation_records }}</td><td>{{ b.deduplicated_total }}</td><td>{{ b.selected_for_fulltext }}</td><td>{{ b.selected_for_fulltext - b.unknown_no_fulltext_count }}</td><td>{{ b.positive_impact_count }}</td><td>{{ b.resource_reuse_only_count }}</td></tr>{% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </div>
+
+  <section class="chart-grid" aria-label="漏斗与分布可视化">
+    <article class="panel chart-panel">
+      <div class="panel-head">
+        <div>
+          <h2>从双库检索到实质影响收敛漏斗</h2>
+          <p class="chart-note">渐进梯形宽度兼顾千级初筛与个位数精查，右侧显示逐阶留存比例。</p>
+        </div>
+      </div>
+      <div id="funnel-chart" class="funnel-wrap" aria-label="引用覆盖漏斗图"></div>
+    </article>
+
+    <article class="panel chart-panel">
+      <div class="panel-head">
+        <div>
+          <h2>施引性质七类分布</h2>
+          <p id="category-note" class="chart-note">点击任意类别柱条可直接联动过滤下方证据列表。</p>
+        </div>
+        <button type="button" id="clear-category-btn" class="ghost-btn" hidden>清除类别筛选</button>
+      </div>
+      <div id="category-chart" class="category-chart" role="group" aria-label="七类引用性质分布"></div>
     </article>
   </section>
 
   <section class="panel relation-panel" id="relations">
-    <h2>代表作与施引团队</h2>
-    <p class="chart-note">点击节点查看施引证据与原文。</p>
-    <div class="relation-scroll" tabindex="0" aria-label="可滚动的施引关系图">
-      <div class="relation-canvas">
-        <div class="relation-head"><span>代表作</span><span>施引证据</span><span>学者所在团队</span></div>
-        <svg id="relation-chart" role="group" aria-label="代表作、证据与学者团队关系图"></svg>
-        <p class="empty-state" id="relation-empty" hidden>当前范围没有已核验的高声望学者团队记录。</p>
+    <div class="relation-toolbar">
+      <div class="relation-title-group">
+        <h2>高声望学者团队引文关系图</h2>
+        <p class="chart-note" id="relation-note">同一代表作内自动归并学者团队节点；悬停高亮三元路径，点击代表作切换视角，点击证据或学者团队查看原文。</p>
+      </div>
+      <div class="relation-controls">
+        <div class="scope-switch" id="relation-scope-group" role="group" aria-label="关系图展示范围">
+          <button type="button" class="scope-btn active" data-rel-scope="focus" id="rel-scope-focus">重点脉络</button>
+          <button type="button" class="scope-btn" data-rel-scope="all" id="rel-scope-all">全部团队</button>
+        </div>
+        <div class="relation-legend" aria-label="学者核验来源图例">
+          <span class="legend-chip src-snapshot"><i></i>静态会士快照</span>
+          <span class="legend-chip src-homepage"><i></i>受控官方主页</span>
+          <span class="legend-chip src-metric"><i></i>高引学者指标</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="relation-scroll" tabindex="0" aria-label="高声望学者团队引文关系图画布">
+      <div class="relation-canvas" id="relation-canvas">
+        <div class="relation-head" id="relation-head">
+          <span>目标代表作（点击切换视角）</span>
+          <span>施引证据与引用性质（点击溯源）</span>
+          <span>高声望学者所在团队（按代表作去重归并）</span>
+        </div>
+        <svg id="relation-chart" role="group" aria-label="代表作、施引证据与高声望学者团队关系图"></svg>
+        <div class="relation-empty" id="relation-empty" hidden>
+          <svg width="56" height="40" viewBox="0 0 56 40" aria-hidden="true">
+            <circle cx="10" cy="20" r="5" fill="none" stroke="#9aa8a1" stroke-width="1.5"/>
+            <circle cx="28" cy="10" r="4" fill="none" stroke="#b6c2bc" stroke-width="1.5" stroke-dasharray="2 2"/>
+            <circle cx="28" cy="30" r="4" fill="none" stroke="#b6c2bc" stroke-width="1.5" stroke-dasharray="2 2"/>
+            <circle cx="46" cy="20" r="5" fill="none" stroke="#9aa8a1" stroke-width="1.5"/>
+            <line x1="15" y1="18" x2="24" y2="12" stroke="#c5d0ca" stroke-width="1.2"/>
+            <line x1="15" y1="22" x2="24" y2="28" stroke="#c5d0ca" stroke-width="1.2"/>
+            <line x1="32" y1="12" x2="41" y2="18" stroke="#c5d0ca" stroke-width="1.2"/>
+          </svg>
+          <p id="relation-empty-text">当前筛选范围内暂无已核验的高声望学者团队记录。</p>
+        </div>
       </div>
     </div>
   </section>
 
   <section class="report-layout">
-    <article class="report-copy" id="report">
-      <div class="section-head"><h2>核查结论</h2></div>
-      <div class="report-body">{{ body_html }}</div>
-      {% if ecosystem and ecosystem.artifacts %}
-      <section class="ecosystem-section">
-        <h2>延伸维度：开源项目与数据集生态概况</h2>
-        <p>{{ ecosystem.isolation_statement }}</p>
-        <div class="table-scroll"><table><thead><tr><th>项目</th><th>平台</th><th>星标</th><th>派生仓库</th><th>近三十日下载</th><th>喜欢</th><th>下游模型</th><th>更新时间</th></tr></thead>
-        <tbody>{% for item in ecosystem.artifacts %}
-          <tr><td><a href="{{ item.url|safe_url }}" target="_blank" rel="noreferrer">{{ item.name }}</a><small>{{ item.repo_id }}</small></td>
-          <td>{{ item.platform }}</td><td>{{ item.stars if item.stars is not none else "—" }}</td>
-          <td>{{ item.forks if item.forks is not none else "—" }}</td>
-          <td>{{ item.downloads_30d if item.downloads_30d is not none else "—" }}</td>
-          <td>{{ item.likes if item.likes is not none else "—" }}</td>
-          <td>{{ item.downstream_model_count if item.downstream_model_count is not none else "—" }}</td>
-          <td>{{ item.last_updated or "—" }}</td></tr>
-        {% endfor %}</tbody></table></div>
-        <p class="muted">论文方法采纳依据正文证据判定，开源工具与数据集社区使用情况独立呈现。</p>
-      </section>
-      {% endif %}
-      {% if human_audit or ablation %}
-      <section class="ecosystem-section">
-        <h2>人工复核与对照实验</h2>
-        {% if human_audit %}<p>人工抽样 {{ human_audit.sampled_count }} 条，类别一致 {{ human_audit.exact_category_matches }} 条，准确率 {{ "%.1f"|format(human_audit.exact_accuracy * 100) }}%。</p>{% endif %}
-        {% if ablation %}<div class="table-scroll"><table><thead><tr><th>系统</th><th>七类准确率</th><th>宏平均 F1</th><th>原文可回查</th><th>克制合规</th></tr></thead><tbody>
-          {% for system in ablation.systems %}<tr><td>{{ system.system_label_zh }}</td><td>{{ "%.1f"|format(system.accuracy_7class * 100) }}%</td><td>{{ "%.1f"|format(system.macro_f1_7class * 100) }}%</td><td>{{ "%.1f"|format(system.verbatim_quote_grounding_rate * 100) }}%</td><td>{{ "%.1f"|format(system.restraint_compliance_rate * 100) }}%</td></tr>{% endfor %}
-        </tbody></table></div>{% endif %}
-      </section>
-      {% endif %}
-    </article>
-    <aside class="evidence-sidebar" id="evidence">
-      <div class="section-head"><h2>证据索引</h2><p class="chart-note" id="evidence-count" role="status">{{ records|length }} 篇</p></div>
-      <label class="search-field"><span>检索</span><input id="evidence-search" type="search" placeholder="标题、作者、原文关键词"></label>
-      <div class="filter-row">
-        <select id="category-filter" aria-label="引用性质"><option value="">全部性质</option>{% for value, label in categories.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select>
-        <select id="source-filter" aria-label="来源独立性"><option value="">全部来源</option><option>独立第三方</option><option>含目标学者或合作团队</option><option>待核验</option></select>
-        <select id="tier-filter" aria-label="全文来源"><option value="">全部全文状态</option><option value="L1">L1 公开 HTML</option><option value="L2">L2 公开 PDF</option><option value="L3">L3 预印本</option><option value="L4">L4 未获取</option></select>
+    <article class="report-copy panel" id="report">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">正文核查结论</span>
+          <h2>代表作正向学术影响分项核查</h2>
+        </div>
+        <p class="chart-note">点击正文内任意 <span class="chip-demo">[W1-E01]</span> 证据芯片可唤起右侧原文高亮段落与决策轨迹抽屉。</p>
       </div>
-      <div id="evidence-list" class="evidence-list">
+      <div class="report-body">{{ body_html }}</div>
+    </article>
+
+    <aside class="evidence-sidebar panel" id="evidence">
+      <div class="sidebar-head">
+        <div>
+          <span class="eyebrow">多维实时筛选</span>
+          <h2>证据溯源检索台</h2>
+        </div>
+        <div class="sidebar-status">
+          <span class="count-pill" id="evidence-count" role="status">显示 {{ records|length }} / {{ records|length }} 篇</span>
+          <button type="button" id="reset-filters-btn" class="ghost-btn" hidden>重置筛选</button>
+        </div>
+      </div>
+
+      <label class="search-field">
+        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="10.8" y1="10.8" x2="14.2" y2="14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <input id="evidence-search" type="search" placeholder="检索论文标题、作者姓名、原文引句或核查理由">
+      </label>
+
+      <div class="filter-grid">
+        <select id="work-filter" aria-label="按代表作筛选">
+          <option value="all">全部代表作</option>
+          {% for work in works %}
+          <option value="{{ work.work_id }}">{{ work.work_id }}{% if work.year %} · {{ work.year }}{% endif %}</option>
+          {% endfor %}
+        </select>
+        <select id="category-filter" aria-label="按引用性质筛选">
+          <option value="">全部引用性质</option>
+          {% for value, label in categories.items() %}
+          <option value="{{ value }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+        <select id="source-filter" aria-label="按来源独立性筛选">
+          <option value="">全部来源独立性</option>
+          <option value="独立第三方">仅独立第三方</option>
+          <option value="含目标学者或合作团队">含自引或核心合作者</option>
+          <option value="待核验">作者待核验</option>
+        </select>
+        <select id="tier-filter" aria-label="按全文获取层级筛选">
+          <option value="">全部全文层级</option>
+          <option value="L1">L1 公开 HTML</option>
+          <option value="L2">L2 公开正式版 PDF</option>
+          <option value="L3">L3 预印本回退</option>
+          <option value="L4">L4 未获取全文</option>
+        </select>
+      </div>
+
+      <div id="evidence-list" class="evidence-list" role="list">
         {% for record in records %}
-        <button class="evidence-row" data-eid="{{ record.evidence_id }}" data-work="{{ record.target_work_id }}">
-          <span class="row-id">{{ record.evidence_id }} <i>{{ record.category_label }}</i></span>
-          <strong>{{ record.citing_title }}</strong>
-          <span class="row-meta">{{ record.citing_year }} · {{ record.independence }}</span>
+        <button type="button" class="evidence-row" data-eid="{{ record.evidence_id }}" data-work="{{ record.target_work_id }}" role="listitem">
+          <span class="row-top">
+            <span class="row-eid" lang="en">{{ record.evidence_id }}</span>
+            <span class="cat-pill cat-{{ record.citation_category }}">{{ record.category_label }}</span>
+            <span class="tier-pill tier-{{ record.version_read.tier_short }}" lang="en">{{ record.version_read.tier_short }}</span>
+            {% if record.has_t2_expansion %}<span class="trace-micro">T2 扩读</span>{% endif %}
+            {% if record.has_t5_downgrade %}<span class="trace-micro amber">T5 降级</span>{% endif %}
+          </span>
+          <strong class="row-title" lang="en">{{ record.citing_title }}</strong>
+          <span class="row-meta">
+            <span>{{ record.citing_year }}</span>
+            <span class="dot">·</span>
+            <span class="indep-text {% if record.independence == '含目标学者或合作团队' %}coauth{% elif record.independence == '独立第三方' %}indep{% endif %}">{{ record.independence }}</span>
+            {% if record.notable_authors %}
+            <span class="dot">·</span>
+            <span class="notable-hint">{{ record.notable_authors|length }} 位高声望学者团队</span>
+            {% endif %}
+          </span>
         </button>
         {% endfor %}
       </div>
     </aside>
   </section>
 
+  {% if ecosystem and ecosystem.artifacts %}
+  <section class="isolation-zone ecosystem-section" id="ecosystem" aria-label="延伸维度开源项目与数据集生态">
+    <div class="isolation-head">
+      <div>
+        <span class="isolation-badge">独立隔离章节 · 红线 AUD-ECOSYSTEM 保护</span>
+        <h2>延伸维度：开源项目与数据集生态概况</h2>
+        <p class="isolation-statement">{{ ecosystem.isolation_statement }}</p>
+      </div>
+      <div class="isolation-meta">
+        <span>公开指标已获取 {{ ecosystem.ok_count }} / {{ ecosystem.total_count }} 项</span>
+        <span class="dot">·</span>
+        <span>采集时间 {{ ecosystem.generated_at[:19].replace("T", " ") }}</span>
+      </div>
+    </div>
+
+    <div class="table-scroll">
+      <table class="data-table eco-table">
+        <thead>
+          <tr>
+            <th>编号与开源项目</th>
+            <th>平台类型</th>
+            <th>关联代表作</th>
+            <th>状态</th>
+            <th class="num">星标 / 派生</th>
+            <th class="num">近30日下载 / 点赞</th>
+            <th class="num">下游衍生模型</th>
+            <th>许可证、更新与说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in ecosystem.artifacts %}
+          <tr>
+            <td class="eco-name-cell">
+              <div class="eco-title-line">
+                <span class="eco-id" lang="en">{{ item.artifact_id }}</span>
+                {% if item.url %}
+                <a href="{{ item.url }}" target="_blank" rel="noreferrer" class="eco-link" lang="en">{{ item.name }}</a>
+                {% else %}
+                <strong lang="en">{{ item.name }}</strong>
+                {% endif %}
+              </div>
+              <small class="mono-sub" lang="en">{{ item.repo_id }}</small>
+              {% if item.clean_role_note %}<small class="role-sub">{{ item.clean_role_note }}</small>{% endif %}
+            </td>
+            <td><span class="plat-pill">{{ item.platform_label }}</span></td>
+            <td>
+              {% if item.linked_work_id %}
+              <span class="work-badge-sm" lang="en">{{ item.linked_work_id }}</span>
+              {% else %}
+              <span class="muted-sm">独立延伸成果</span>
+              {% endif %}
+            </td>
+            <td>
+              <span class="status-badge status-{{ item.fetch_status }}">{{ item.status_label }}</span>
+            </td>
+            <td class="num">
+              {% if item.stars is not none or item.forks is not none %}
+              <strong>{{ "{:,}".format(item.stars) if item.stars is not none else "—" }}</strong>
+              <small>派生 {{ "{:,}".format(item.forks) if item.forks is not none else "—" }}</small>
+              {% else %}—{% endif %}
+            </td>
+            <td class="num">
+              {% if item.downloads_30d is not none or item.likes is not none %}
+              <strong>{{ "{:,}".format(item.downloads_30d) if item.downloads_30d is not none else "—" }}</strong>
+              <small>点赞 {{ "{:,}".format(item.likes) if item.likes is not none else "—" }}</small>
+              {% else %}—{% endif %}
+            </td>
+            <td class="num">
+              {% if item.downstream_model_count is not none %}
+              <strong>{{ "{:,}".format(item.downstream_model_count) }}</strong>
+              {% if item.downstream_examples %}
+              <small class="downstream-sub" lang="en" title="{{ item.downstream_examples|join(', ') }}">示例 {{ item.downstream_examples[0] }}{% if item.downstream_examples|length > 1 %} 等{% endif %}</small>
+              {% endif %}
+              {% else %}—{% endif %}
+            </td>
+            <td class="eco-note-cell">
+              <div class="eco-meta-pair">
+                <span>许可证：{{ item.license_name or "未提供" }}</span>
+                <span class="dot">·</span>
+                <span>更新：{{ item.last_updated_short }}</span>
+              </div>
+              {% if item.clean_note %}<small class="note-sub">{{ item.clean_note }}</small>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="isolation-footer">交叉说明：学术论文方法采纳严格依据施引正文证据逐篇核定；开源代码与数据集社区使用情况依据托管平台公开统计独立呈现，二者绝不混算。</p>
+  </section>
+  {% endif %}
+
+  {% if human_audit or ablation %}
+  <section class="isolation-zone ablation-section" id="ablation" aria-label="人工误差审计与定量消融对照">
+    <div class="isolation-head">
+      <div>
+        <span class="isolation-badge">定量评估 · 人工金标准与多基线消融</span>
+        <h2>人工误差审计与定量消融对照实验</h2>
+      </div>
+    </div>
+
+    {% if human_audit %}
+    <div class="audit-summary-block">
+      <div class="audit-stat-strip">
+        <div class="audit-stat"><span>人工抽样总量</span><strong>{{ human_audit.sampled_count }} 条</strong></div>
+        <div class="audit-stat"><span>七类完全一致</span><strong>{{ human_audit.exact_category_matches }} 条</strong></div>
+        <div class="audit-stat accent"><span>人工复核一致率</span><strong>{{ "%.1f"|format(human_audit.exact_accuracy * 100) }}%</strong></div>
+        <div class="audit-stat"><span>含自引或核心合作者</span><strong>{{ human_audit.self_or_coauthor_count }} 条</strong></div>
+      </div>
+      {% if human_audit.breakdown_rows %}
+      <div class="breakdown-chips" aria-label="误差归因分布">
+        {% for row in human_audit.breakdown_rows %}
+        <span class="cause-chip {% if row.is_match %}match{% endif %}">{{ row.label }} <strong>{{ row.count }}</strong></span>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if ablation %}
+    <div class="table-scroll">
+      <table class="data-table ablation-table">
+        <thead>
+          <tr>
+            <th>评估系统与口径</th>
+            <th class="num">样本数</th>
+            <th class="num">七类准确率</th>
+            <th class="num">七类宏平均 F1</th>
+            <th class="num">正向查准率</th>
+            <th class="num">正向 F1</th>
+            <th class="num">资源切分 F1</th>
+            <th class="num">原文可回查率</th>
+            <th class="num">克制合规率</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for system in ablation.systems %}
+          <tr class="{% if 'citeprobe_full' in system.system_id %}highlight-row{% endif %}">
+            <td>
+              <strong>{{ system.system_label_zh }}</strong>
+              {% if system.notes %}<small class="note-sub">{{ system.notes }}</small>{% endif %}
+            </td>
+            <td class="num">{{ system.evaluated_count }}</td>
+            <td class="num"><strong>{{ "%.1f"|format(system.accuracy_7class * 100) }}%</strong></td>
+            <td class="num">{{ "%.1f"|format(system.macro_f1_7class * 100) }}%</td>
+            <td class="num">{{ "%.1f"|format(system.positive_precision * 100) }}%</td>
+            <td class="num">{{ "%.1f"|format(system.positive_f1 * 100) }}%</td>
+            <td class="num">{{ "%.1f"|format(system.resource_separation_f1 * 100) }}%</td>
+            <td class="num">{{ "%.1f"|format(system.verbatim_quote_grounding_rate * 100) }}%</td>
+            <td class="num">{{ "%.1f"|format(system.restraint_compliance_rate * 100) }}%</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if ablation.key_findings %}
+    <ul class="ablation-findings">
+      {% for finding in ablation.key_findings %}
+      <li>{{ finding }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% endif %}
+  </section>
+  {% endif %}
+
   <details class="panel static-index">
-    <summary>查看完整证据目录</summary>
-    <div class="table-scroll"><table><thead><tr><th>编号</th><th>施引论文</th><th>年份</th><th>性质</th><th>独立性</th><th>高声望学者</th></tr></thead><tbody>
-      {% for record in records %}<tr><td><button class="ev-chip" data-eid="{{ record.evidence_id }}">{{ record.evidence_id }}</button></td><td>{{ record.citing_title }}</td><td>{{ record.citing_year }}</td><td>{{ record.category_label }}</td><td>{{ record.independence }}</td><td>{% for author in record.notable_authors %}{{ author.name }} 所在团队{% if not loop.last %}、{% endif %}{% else %}—{% endfor %}</td></tr>{% endfor %}
-    </tbody></table></div>
+    <summary>查看完整证据目录（全量 {{ records|length }} 条结构化索引表）</summary>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr><th>证据编号</th><th>施引论文标题</th><th class="num">年份</th><th>引用性质</th><th>来源独立性</th><th>全文层级</th><th>高声望学者团队</th></tr>
+        </thead>
+        <tbody>
+          {% for record in records %}
+          <tr>
+            <td><button type="button" class="ev-chip" data-eid="{{ record.evidence_id }}">[{{ record.evidence_id }}]</button></td>
+            <td lang="en">{{ record.citing_title }}</td>
+            <td class="num">{{ record.citing_year }}</td>
+            <td><span class="cat-pill cat-{{ record.citation_category }}">{{ record.category_label }}</span></td>
+            <td>{{ record.independence }}</td>
+            <td lang="en">{{ record.version_read.tier_short }}</td>
+            <td>{% for author in record.notable_authors %}{{ author.display_team_name }}（{{ author.role_label }}）{% if not loop.last %}、{% endif %}{% else %}—{% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   </details>
+
   <noscript>
     <section class="panel static-index">
-      <h2>原文证据与决策轨迹</h2>
+      <h2>原文证据与决策轨迹（静态无脚本降级视图）</h2>
       {% for record in records %}
-      <details><summary>{{ record.evidence_id }} · {{ record.citing_title }} · {{ record.category_label }}</summary>
+      <details>
+        <summary>{{ record.evidence_id }} · {{ record.citing_title }} · {{ record.category_label }}</summary>
         <p>{{ record.decision_rationale }}</p>
-        {% for mention in record.mentions %}<blockquote>{{ mention.verbatim_quote }}</blockquote>{% endfor %}
-        {% for trace in record.traces %}<p>{{ trace.trigger_code }} · {{ trace.conclusion_delta }}</p>{% endfor %}
+        {% for mention in record.mentions %}<blockquote><mark>{{ mention.verbatim_quote }}</mark></blockquote>{% endfor %}
+        {% for trace in record.traces %}<p>{{ trace.trigger_label }} · {{ trace.conclusion_delta }}</p>{% endfor %}
       </details>
       {% endfor %}
-      <ul>{% for trace in traces %}<li>{{ trace.trigger_code }} · {{ trace.action_result }} · {{ trace.conclusion_delta }}</li>{% endfor %}</ul>
+      <ul>{% for trace in traces %}<li>{{ trace.trigger_label }} · {{ trace.action_result }} · {{ trace.conclusion_delta }}</li>{% endfor %}</ul>
     </section>
   </noscript>
 </main>
-<footer>报告生成时间 {{ stats.generated_at }}</footer>
+
+<footer>
+  <div class="footer-inner">
+    <span>CiteProbe 学术影响克制溯源系统 · 单文件离线自包含报告</span>
+    <span>生成时间 {{ stats.generated_at }}</span>
+  </div>
+</footer>
 
 <div id="drawer-scrim" class="drawer-scrim"></div>
-<aside id="ev-drawer" class="ev-drawer" aria-hidden="true" aria-label="证据与决策详情">
-  <button id="drawer-close" class="drawer-close" aria-label="关闭">关闭 <kbd>Esc</kbd></button>
+<aside id="ev-drawer" class="ev-drawer" role="dialog" aria-modal="false" aria-hidden="true" aria-label="施引证据与自主决策溯源详情">
+  <div class="drawer-topbar">
+    <span class="drawer-kicker" id="drawer-kicker">施引证据原文与决策轨迹溯源</span>
+    <button type="button" id="drawer-close" class="drawer-close" aria-label="关闭证据详情抽屉">关闭 <kbd>Esc</kbd></button>
+  </div>
   <div id="drawer-content"></div>
 </aside>
+
 <script id="citeprobe-state" type="application/json">{{ state }}</script>
 <script>{{ script }}</script>
 </body>

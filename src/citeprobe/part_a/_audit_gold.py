@@ -4,6 +4,24 @@ from citeprobe.contracts import CitationCategory as C, ErrorCauseCode as E
 
 SPOTLIGHT = ("W4-E18", "W4-E04", "W4-E06", "W4-E08", "W3-E15", "W3-E07")
 
+# The extracted quotes are literal, but none cites the target work.
+QUOTE_ANCHOR_MISMATCH = {"W2-E07", "W2-E09"}
+
+SNIPPET_SUPPORT = {
+    "W2-E09": ("SG-Net (Zhang et al., 2020c)",),
+    "W2-E15": ("syntax (Zhang et al. 2020c; Xu et al. 2021)",),
+    "W4-E09": ("3.5 BLEU and 2.0 MetricX gains with MAPS", "We consider five modular prompting strategies: MAPS"),
+}
+
+FULLTEXT_SUPPORT = {
+    "W2-E09": ((35, SNIPPET_SUPPORT["W2-E09"][0]),),
+    "W2-E15": ((131, SNIPPET_SUPPORT["W2-E15"][0]),),
+    "W4-E09": ((128, "the traces obtained after applying modular translation-specific prompting strategies"),
+               (129, "MAPS: a modular process comprising source analysis"),
+               (133, "we apply all steps of each selected prompting strategy"),
+               (176, "+3.5 BLEU and -2.0 MetricX with MAPS")),
+}
+
 GOLD = {
     "W1-E01": (C.Background_Mention, E.None_Match, "第39段把目标作列入数据选择文献，本文的个性化适应另有实现。"),
     "W1-E02": (C.Background_Mention, E.None_Match, "第51段在相关工作介绍目标作如何区分域内外样本权重，未用于当前方案。"),
@@ -22,8 +40,8 @@ GOLD = {
     "W2-E05": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本缺少可读正文，不能判断目标作在视频定位中的作用。"),
     "W2-E07": (C.Background_Mention, E.None_Match, "第1段末尾以2022年丙项列举开放领域方法，可确认背景提及。系统摘出的同段首句只到2022年甲项，原句虽然可回查，却没有目标作的引文。"),
     "W2-E08": (C.Background_Mention, E.None_Match, "第46段在相关工作并列列举依存树和注意力限制研究，未把目标工作绑定到本文新方案。"),
-    "W2-E09": (C.Unknown_No_FullText, E.Implicit_Contrast_Or_Context_Gap, "第5和39段引用的是同年甲项双重协同匹配网络。混合参考条目中目标作是同年丙项。所抽正文无法核验目标作的用途，全文本身可读。"),
-    "W2-E15": (C.Unknown_No_FullText, E.Implicit_Contrast_Or_Context_Gap, "冻结样本标记取得全文，却没有保留目标引文或邻接段落，不能据此确认背景性使用。多位核心合作者参与署名。"),
+    "W2-E09": (C.Background_Mention, E.Implicit_Contrast_Or_Context_Gap, "全文第35段与索引短句均将2020c的目标作 SG-Net 列作背景，系统分类正确。第5、39段所摘引句错指同作者的2020a双重协同匹配网络。"),
+    "W2-E15": (C.Background_Mention, E.Self_Or_Coauthor_Boundary, "全文第131段与索引短句将目标作列为句法预训练背景。初筛漏切作者与年份之间无逗号的引用锚点，系统没有摘录引句。多位核心合作者参与署名。"),
     "W2-E17": (C.Background_Mention, E.None_Match, "第12段在视觉问答综述中列举变换器在自然语言处理的成功，不构成方法采用。"),
     "W3-E02": (C.Method_Extension, E.None_Match, "第13段明确受目标作启发，把要素拆分改成面向输出表格的格式要素解释和结构化生成。"),
     "W3-E07": (C.Resource_Reuse_Only, E.Self_Or_Coauthor_Boundary, "数据集段落明确复用要素感知标注集构建训练和评测样本。后文另把目标方法用作比较来源，未作自身训练算法。目标学者参与署名。"),
@@ -40,7 +58,7 @@ GOLD = {
     "W4-E04": (C.Background_Mention, E.Survey_Exposition_Overreach, "提示工程综述第三节在翻译条目复述知识挖掘、候选生成及选择，没有将这些步骤用作自己的方案。"),
     "W4-E06": (C.Negative_Or_Limitation, E.Baseline_Comparison_Overreach, "第36段将目标作列作对照基线，第41段报告各方法结果。归入基线对比口径，所取原句本身未批评目标作。目标学者参与署名。"),
     "W4-E08": (C.Background_Mention, E.Survey_Exposition_Overreach, "综述第34和35段分别介绍重排和多角度提示，所述十一语对结果来自被综述研究，并非该文独立实验。"),
-    "W4-E09": (C.Background_Mention, E.Resource_Vs_Method_Boundary, "第44段提到目标作的2024年翻译提示。第72段实际使用的模板指向何等人2025年的另一项工作，不能算作目标作资源复用。"),
+    "W4-E09": (C.Method_Extension, E.Resource_Vs_Method_Boundary, "第72段的提示模板来自何等人2025年的另一项工作。第128–133段另述执行 MAPS 全部模块化步骤，将翻译推理轨迹用于思考型翻译模型的蒸馏训练。第176段报告 BLEU 最多提高3.5分、MetricX 降低2.0分。"),
     "W4-E10": (C.Unknown_No_FullText, E.Paywall_Or_Parser_Limitation, "冻结样本无可读引文，不能从低资源机器翻译主题推定沿用目标作。"),
     "W4-E13": (C.Background_Mention, E.None_Match, "第11段把目标作列入自动生成提示的相关工作，类比推理流程不见目标方法迁移。"),
     "W4-E16": (C.Background_Mention, E.None_Match, "附录第77段把目标作举为机器翻译应用示例，不是该综述提出的方法扩展。"),

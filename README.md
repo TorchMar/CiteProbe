@@ -58,15 +58,22 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yam
 # 全链路端到端运行（阶段一单篇 MVP）
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_mvp.yaml --part all
 
-# 全链路端到端运行（阶段二四篇代表作全量冻结）
-$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final
+# 阶段三四篇代表作全链路演示
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id stage3_full_demo
 
 # 零外网离线缓存完整重放验证（无需 API 或外网）
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part all --run-id final_replay --replay-from-cache
 
 # 阶段三 40 样本人工误差审计与三组定量消融对照评测
 $env:PYTHONPATH="src"; python -m citeprobe audit-ablation --out-dir runs/stage3_ablation_raw
+
+# 只读复用演示的 Part A 产物，在新报告中展示复核和消融结果
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part b --from-dir runs/stage3_full_demo_raw/part_a --ablation-dir runs/stage3_ablation_raw --run-id stage3_report
 ```
+
+`runs/final_raw/` 和 `runs/mvp_stage1_raw/` 是已冻结基线，CLI 禁止覆盖。可用 `--from-dir runs/final_raw/part_a` 只读复用原始输入。
+
+`--ablation-dir` 适用于 `--part b` 和 `--part all`。CLI 校验两份可用的复核与消融 JSON 的结构和学者英文名，只复制输出目录中尚不存在的文件。旧产物若缺少 `scholar_name_en`，请重新运行 `audit-ablation`。消融指标始终对应冻结的 40 条样本。
 
 ## 仓库目录与协作文档导航
 

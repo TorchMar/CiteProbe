@@ -97,7 +97,7 @@ def _huggingface(http: PublicHTTP, record: EcosystemArtifactRecord) -> Ecosystem
         return record
     try:
         models = http.json_list("huggingface", f"{_HF}/api/models", {
-            "filter": f"dataset:{record.repo_id}", "limit": _MODEL_LIMIT,
+            "filter": f"dataset:{record.repo_id}", "sort": "downloads", "direction": "-1", "limit": _MODEL_LIMIT,
         })
     except FetchError as exc:
         return _failure(record, "衍生模型查询", exc)
@@ -110,7 +110,8 @@ def _huggingface(http: PublicHTTP, record: EcosystemArtifactRecord) -> Ecosystem
     ranked = sorted(by_name, key=lambda name: (-by_name[name], name.casefold(), name))
     return EcosystemArtifactRecord.model_validate({
         **record.model_dump(), "downstream_model_count": len(ranked), "downstream_examples": ranked[:3],
-        "note": "衍生数量为该数据集标签首批返回的公开模型数，达到查询上限时仅代表下界。",
+        "note": (f"衍生数量达到单页查询上限 {_MODEL_LIMIT}，仅代表公开衍生模型下界。"
+                 if len(models) >= _MODEL_LIMIT else ""),
     })
 
 

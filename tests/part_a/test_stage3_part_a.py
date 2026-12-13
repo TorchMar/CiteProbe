@@ -11,12 +11,14 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from citeprobe import cli
 from citeprobe.contracts import (
     AblationBenchmarkResult, CandidatePoolResult, CitationCategory as C, EcosystemImpactResult,
     ErrorCauseCode as E, HumanAuditDiffResult, ParsedCorpusResult, WorkSelectionResult,
     load_scholar_config, read_json_model,
 )
 from citeprobe.infra import CacheMissInReplayError, SQLiteCache
+from citeprobe.part_a import ablation_benchmark as benchmark
 from citeprobe.part_a._http import PublicHTTP, http_for
 from citeprobe.part_a.ablation_benchmark import run_audit_and_ablation
 from citeprobe.part_a.ecosystem_collector import run_part_a_ecosystem
@@ -61,7 +63,9 @@ class Stage3PartATests(unittest.TestCase):
                 return httpx.Response(200, json={"downloads": 501, "likes": 11,
                     "cardData": {"task_categories": ["text-generation"], "license": "mit"}})
             if path == "/api/models":
-                self.assertEqual(dict(request.url.params), {"filter": "dataset:zwhe99/DeepMath-103K", "limit": "100"})
+                self.assertEqual(dict(request.url.params), {
+                    "filter": "dataset:zwhe99/DeepMath-103K", "sort": "downloads", "direction": "-1", "limit": "100",
+                })
                 return httpx.Response(200, json=[{"id": "lab/low", "downloads": 1},
                     {"id": "lab/max", "downloads": 90}, {"id": "lab/second", "downloads": 29},
                     {"id": "lab/third", "downloads": 20}, {"id": "lab/max", "downloads": 2}])
@@ -76,6 +80,7 @@ class Stage3PartATests(unittest.TestCase):
                          (15, 0, "MIT", "https://github.com/cooelf/SG-Net"))
         self.assertEqual((dataset.downloads_30d, dataset.downstream_model_count, dataset.downstream_examples),
                          (501, 4, ["lab/max", "lab/second", "lab/third"]))
+        self.assertEqual(dataset.note, "")
         self.assertEqual((model.primary_language_or_task, model.license_name, model.likes),
                          ("text-generation", "apache-2.0", 0))
         self.assertEqual(len(seen), 4)
@@ -83,6 +88,21 @@ class Stage3PartATests(unittest.TestCase):
         with self.mock_http(lambda request: self.fail(f"Unexpected network call: {request.url}")):
             offline = run_part_a_ecosystem(config, replay)
         self.assertEqual(offline.artifacts, result.artifacts)
+
+    def test_downstream_count_discloses_only_a_full_page_as_a_lower_bound(self):
+        config = self.config.model_copy(update={"ecosystem_targets": [self.config.ecosystem_targets[-2]]})
+
+        def respond(request):
+            if request.url.path.startswith("/api/datasets/"):
+                return httpx.Response(200, json={"downloads": 12})
+            self.assertEqual(request.url.path, "/api/models")
+            return httpx.Response(200, json=[{"id": f"lab/model-{i}", "downloads": i} for i in range(100)])
+
+        with self.mock_http(respond):
+            dataset, = run_part_a_ecosystem(config, self.cache).artifacts
+        self.assertEqual(dataset.downstream_model_count, 100)
+        self.assertEqual(dataset.downstream_examples, ["lab/model-99", "lab/model-98", "lab/model-97"])
+        self.assertEqual(dataset.note, "衍生数量达到单页查询上限 100，仅代表公开衍生模型下界。")
 
     def test_official_hosts_do_not_follow_cross_host_redirects_and_errors_degrade(self):
         targets = self.config.ecosystem_targets
@@ -152,7 +172,8 @@ class Stage3PartATests(unittest.TestCase):
         for source, url, params, expected in (
             ("github", "https://api.github.com/repos/cooelf/SG-Net", {}, {"private": True}),
             ("github", "https://api.github.com/repos/Alsace08/SumCoT", {}, None),
-            ("huggingface", "https://huggingface.co/api/models", {"filter": "dataset:zwhe99/DeepMath-103K", "limit": 100},
+            ("huggingface", "https://huggingface.co/api/models",
+             {"filter": "dataset:zwhe99/DeepMath-103K", "sort": "downloads", "direction": "-1", "limit": 100},
              [{"id": "lab/public-model", "downloads": 9}]),
         ):
             cache_key = self.cache.make_key({"url": url, "params": params})
@@ -222,6 +243,23 @@ class Stage3PartATests(unittest.TestCase):
         audit = read_json_model(outputs["human_audit_diff"], HumanAuditDiffResult)
         by_id = {row.evidence_id: row for row in audit.items}
         self.assertEqual(audit.sampled_count, 40)
+        self.assertEqual(audit.exact_category_matches, 34)
+        for sample in seed["samples"]:
+            item = by_id[sample["evidence_id"]]
+            self.assertEqual(item.human_gold_category == C.Unknown_No_FullText, not sample["has_fulltext"],
+                             item.evidence_id)
+        for key in ("W2-E09", "W2-E15"):
+            self.assertEqual(by_id[key].human_gold_category, C.Background_Mention)
+            self.assertTrue(by_id[key].category_match)
+        for key in ("W2-E07", "W2-E09"):
+            self.assertFalse(by_id[key].quote_verified_in_fulltext)
+            self.assertIn("字面可回查但引句未覆盖目标作引用锚点", by_id[key].audit_notes)
+        self.assertEqual(by_id["W2-E15"].error_cause, E.Self_Or_Coauthor_Boundary)
+        self.assertNotIn("Hai  Yan Zhao", by_id["W2-E15"].overlapping_authors)
+        self.assertEqual(by_id["W4-E09"].human_gold_category, C.Method_Extension)
+        self.assertEqual(by_id["W4-E09"].error_cause, E.Resource_Vs_Method_Boundary)
+        for key in ("W1-E04", "W1-E16", "W2-E05"):
+            self.assertTrue(by_id[key].notable_author_verified, key)
         survey = by_id["W4-E18"]
         self.assertEqual((survey.human_gold_category, survey.error_cause), (C.Background_Mention, E.Survey_Exposition_Overreach))
         self.assertTrue({"Rui Wang", "Hai Zhao", "Zhuosheng Zhang"}.issubset(survey.overlapping_authors))
@@ -239,6 +277,9 @@ class Stage3PartATests(unittest.TestCase):
         self.assertEqual(direct.hallucinated_or_unverified_rate, 0.5)
         self.assertEqual(direct.accuracy_7class, 1 / 40)
         self.assertEqual(full.accuracy_7class, audit.exact_accuracy)
+        self.assertEqual(full.restraint_compliance_rate, 36 / 40)
+        self.assertEqual(full.prestige_verification_accuracy, 1)
+        self.assertEqual(full.verbatim_quote_grounding_rate, 62 / 63)
         self.assertEqual(independent.evaluated_count, 40 - audit.self_or_coauthor_count)
         for metric in ("verbatim_quote_grounding_rate", "resource_separation_f1", "restraint_compliance_rate"):
             self.assertGreater(getattr(full, metric), getattr(direct, metric))
@@ -246,6 +287,126 @@ class Stage3PartATests(unittest.TestCase):
         summary = outputs["ablation_summary"].read_text(encoding="utf-8")
         self.assertIn("综述复述过判", summary)
         self.assertNotRegex(summary, r"[\u4e00-\u9fff]\s*[（(]\s*[A-Za-z]")
+        self.assertNotRegex(summary, "颠覆|奠基|里程碑|开创性|划时代|革命性")
+
+    def test_author_keys_close_hyphens_but_keep_full_middle_names(self):
+        keys = benchmark._author_match_keys
+        for name, canonical in (
+            ("Zhuo-Sheng Zhang", "Zhuosheng Zhang"), ("Zhuo Sheng Zhang", "Zhuosheng Zhang"),
+            ("Ruí Wang 0015", "Rui Wang"), ("Christopher D. Manning", "Christopher Manning"),
+            ("Dragomir R. Radev", "Dragomir Radev"), ("Rui M. Wang", "Rui Wang"),
+        ):
+            self.assertTrue(keys(name) & keys(canonical), name)
+        for hyphen in "-‐‑‒–—―−﹘﹣－":
+            self.assertIn("space:zhuosheng zhang", keys(f"ZHUO{hyphen}Sheng Zhang"))
+        for name in ("Hai  Yan Zhao", "Rui-Lin Wang", "Rui Ming Wang", "Rui M. Ming Wang"):
+            self.assertFalse(keys(name) & (keys("Hai Zhao") | keys("Rui Wang")), name)
+
+    def test_fulltext_outside_seed_window_and_minimum_quote_length(self):
+        seed = benchmark._load_seed(_SEED, self.temp, self.config)
+        first = seed.samples[0]
+        quote = "This sentence appears only outside the seed window."
+        self.assertFalse(benchmark._quote_grounded(first, quote))
+        docs = []
+        for sample in seed.samples:
+            paragraphs = {p.para_idx: p.text for p in sample.context_paragraphs}
+            paragraphs.update(benchmark.FULLTEXT_SUPPORT.get(sample.evidence_id, ()))
+            if sample is first:
+                paragraphs[999] = quote + " 这是完整正文引句。"
+            docs.append({
+                "target_work_id": sample.target_work_id, "citing_work_id": sample.citing_work_id,
+                "has_fulltext": sample.has_fulltext, "version_read": sample.evidence_record.version_read.model_dump(),
+                "paragraphs": [{"para_idx": i, "text": text} for i, text in paragraphs.items()],
+            })
+        corpus = self.temp / "parsed_citations.json"
+        corpus.write_text(json.dumps({"documents": docs}), encoding="utf-8")
+        loaded = benchmark._load_seed(_SEED, self.temp, self.config).samples[0]
+        self.assertTrue(benchmark._quote_grounded(loaded, quote.replace(" ", " \n "), 999))
+        self.assertTrue(benchmark._quote_grounded(loaded, "这是完整正文引句"))
+        self.assertFalse(benchmark._quote_grounded(loaded, quote, 998))
+        for short in ("", "This", "This sentence", "这是完整正文"):
+            self.assertFalse(benchmark._quote_grounded(loaded, short))
+        corpus.write_text(corpus.read_text(encoding="utf-8").replace("SG-Net", "other"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "frozen full text: W2-E09"):
+            benchmark._load_seed(_SEED, self.temp, self.config)
+
+    def test_prestige_verifies_alias_position_and_homepage_and_detects_omissions(self):
+        seed = benchmark._load_seed(_SEED, self.temp, self.config)
+        sample = next(s for s in seed.samples if s.evidence_id == "W1-E04")
+        fellows = json.loads((_ROOT / "data/fellows_snapshot_seed.json").read_text(encoding="utf-8"))["scholars"]
+        expected = benchmark._verified_authors(sample, fellows)
+        self.assertIn("ACL Fellow", expected["Dragomir R. Radev"][0])
+        claims = sample.evidence_record.notable_authors
+        homepage = claims[-1].model_copy(update={
+            "name": "Dragomir Radev", "verification_source_type": "official_homepage",
+            "verification_url": "https://example.edu/faculty/radev", "honor_title": "ACL Fellow",
+        })
+        for changes, valid in (({}, True), ({"verification_url": "file:///local"}, False),
+                               ({"honor_title": "高指标学者"}, False), ({"honor_title": " "}, False),
+                               ({"author_role": benchmark.AuthorRole.first}, False)):
+            claims[-1] = homepage.model_copy(update=changes)
+            full = benchmark._full_prediction(sample, expected)
+            self.assertEqual(benchmark._audit_item(sample, self.config, full, expected).notable_author_verified,
+                             valid, changes)
+        claims[-1] = homepage
+        without_snapshot = {k: v for k, v in expected.items() if k != "Dragomir R. Radev"}
+        full = benchmark._full_prediction(sample, without_snapshot)
+        item = benchmark._audit_item(sample, self.config, full, without_snapshot)
+        self.assertTrue(item.notable_author_verified)
+        key = sample.evidence_id
+        score = benchmark._score("citeprobe_full", [sample], {key: item}, {key: full}, {key: without_snapshot})
+        self.assertEqual(score.prestige_verification_accuracy, 1)
+        claims.pop()
+        full = benchmark._full_prediction(sample, expected)
+        self.assertFalse(benchmark._audit_item(sample, self.config, full, expected).notable_author_verified)
+
+    def test_direct_highest_similarity_wins_and_unquoted_claims_cost_one_each(self):
+        seed = benchmark._load_seed(_SEED, self.temp, self.config)
+        rows = {s.evidence_id: s.evidence_record for s in seed.samples}
+        first, second = rows["W1-E01"], rows["W1-E02"]
+        near = first.citing_title[:-2] + "xy"
+        self.assertTrue(benchmark._match_title(near, first.citing_year, [seed.samples[0]]))
+        llm = Mock()
+        llm.chat_json.side_effect = [{"papers": [
+            {"title": near, "year": first.citing_year, "citation_category": "Method_Adoption"},
+            {"title": first.citing_title, "year": first.citing_year, "citation_category": "Background_Mention",
+             "verbatim_quote": first.mentions[0].verbatim_quote},
+            {"title": second.citing_title, "year": second.citing_year, "citation_category": "Resource_Reuse_Only"},
+        ]}, {"papers": []}, {"papers": []}, {"papers": []}]
+        outputs = run_audit_and_ablation(self.config, _SEED, self.temp / "frozen", self.temp / "report",
+                                         self.cache, llm)
+        direct = read_json_model(outputs["ablation_metrics"], AblationBenchmarkResult).systems[0]
+        self.assertEqual(direct.accuracy_7class, 1 / 40)
+        self.assertEqual(direct.verbatim_quote_grounding_rate, 1 / 3)
+        self.assertEqual(direct.restraint_compliance_rate, 1 / 3)
+        self.assertEqual(direct.hallucinated_or_unverified_rate, 1 / 3)
+        self.assertIn("开放式样本外正向主张 1 条", direct.notes)
+        struc = next(s for s in seed.samples if s.evidence_id == "W3-E02")
+        self.assertTrue(benchmark._match_title(struc.evidence_record.citing_title, 2024, [struc]))
+        self.assertFalse(benchmark._match_title(struc.evidence_record.citing_title, 2025, [struc]))
+        version = struc.citing_candidate.merged_versions[0].model_copy(update={"year": 2025})
+        struc.citing_candidate.merged_versions.append(version)
+        self.assertTrue(benchmark._match_title(struc.evidence_record.citing_title, 2025, [struc]))
+
+    def test_restraint_requires_r4_grounding_and_verified_team_claims(self):
+        seed = benchmark._load_seed(_SEED, self.temp, self.config)
+        sample = next(s for s in seed.samples if s.evidence_id == "W1-E04")
+        key = sample.evidence_id
+        expected = {"Dragomir R. Radev": ("ACL Fellow", "", True)}
+        full = benchmark._full_prediction(sample, expected)
+        audit = benchmark._audit_item(sample, self.config, full, expected)
+        for category, title, team, compliant in (
+            (C.Background_Mention, "ACL Fellow", True, 1),
+            (C.Background_Mention, "ACL Fellow", False, 0),
+            (C.Background_Mention, "Other Fellow", True, 0),
+            (C.Unknown_No_FullText, "ACL Fellow", True, 0),
+            (C.Method_Adoption, "ACL Fellow", True, 0),
+        ):
+            claim = benchmark._Honor("Dragomir Radev", title, team)
+            prediction = benchmark._Prediction(category, full.quotes, (claim,))
+            answers = benchmark._DirectAnswers({key: prediction}, [], 0, 0)
+            score = benchmark._score("direct_llm_qa", [sample], {key: audit}, answers.matched, {key: expected}, answers)
+            self.assertEqual(score.restraint_compliance_rate, compliant, (category, title, team))
 
     def test_direct_scoring_counts_only_explicit_valid_categories_and_deduplicates_outputs(self):
         seed = json.loads(_SEED.read_text(encoding="utf-8"))
@@ -275,14 +436,73 @@ class Stage3PartATests(unittest.TestCase):
         self.assertIn("重复 2 条", direct.notes)
         self.assertIn("未匹配 1 条，格式无效 1 条", direct.notes)
 
+    def test_run_blocks_frozen_outputs_before_cache_or_pipeline(self):
+        with patch.object(cli, "load_dotenv_if_exists") as dotenv, patch.object(cli, "SQLiteCache") as cache, \
+             patch.object(cli, "run_part_a") as part_a:
+            for name in ("final", "mvp_stage1", "final_raw/nested", "mvp_stage1_raw/nested"):
+                args = cli.build_parser().parse_args(["run", "--config", "unused", "--run-id", name])
+                with self.assertRaisesRegex(ValueError, "Refusing to overwrite frozen baseline directory"):
+                    cli.cmd_run(args)
+            dotenv.assert_not_called()
+            cache.assert_not_called()
+            part_a.assert_not_called()
+
+    def test_abstention_and_cli_import_with_frozen_read_only_input(self):
+        llm = Mock()
+        llm.chat_json.return_value = {"papers": []}
+        source = self.temp / "ablation"
+        outputs = run_audit_and_ablation(self.config, _SEED, self.temp / "frozen", source, self.cache, llm)
+        direct = read_json_model(outputs["ablation_metrics"], AblationBenchmarkResult).systems[0]
+        self.assertIn("模型未返回可评估条目（0/0）", direct.notes)
+        self.assertIn(direct.notes, outputs["ablation_summary"].read_text(encoding="utf-8"))
+        self.assertEqual((direct.accuracy_7class, direct.restraint_compliance_rate,
+                          direct.verbatim_quote_grounding_rate, direct.prestige_verification_accuracy), (0, 0, 0, 0))
+        frozen_input = _ROOT / "runs/final_raw/part_a"
+        args = cli.build_parser().parse_args([
+            "run", "--config", str(_ROOT / "configs/wang_rui_full.yaml"), "--part", "b",
+            "--from-dir", str(frozen_input), "--ablation-dir", str(source),
+            "--out-root", str(self.temp), "--run-id", "view",
+        ])
+        report = self.temp / "view_raw"
+        pipeline = Mock()
+        pipeline.run_part_b.return_value = {}
+        with patch.dict("sys.modules", {"citeprobe.part_b.pipeline": pipeline}), \
+             patch.object(cli, "load_dotenv_if_exists"), patch.object(cli, "SQLiteCache"), \
+             patch.object(cli, "LLMClient"), patch("builtins.print"):
+            self.assertEqual(cli.cmd_run(args), 0)
+        self.assertEqual(pipeline.run_part_b.call_args.kwargs["part_a_dir"], frozen_input)
+        self.assertEqual(pipeline.run_part_b.call_args.kwargs["out_dir"], report)
+        for name in ("human_audit_diff.json", "ablation_metrics.json"):
+            self.assertEqual((report / name).read_bytes(), (source / name).read_bytes())
+        existing = report / "human_audit_diff.json"
+        existing.write_bytes(b"preserve")
+        cli._copy_ablation_results(source, report, self.config.scholar_name_en)
+        self.assertEqual(existing.read_bytes(), b"preserve")
+        metrics = outputs["ablation_metrics"]
+        raw = json.loads(metrics.read_bytes())
+        for scholar in ("Another Scholar", None):
+            raw["scholar_name_en"] = scholar
+            metrics.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "scholar_name_en"):
+                cli._copy_ablation_results(source, self.temp / "invalid", self.config.scholar_name_en)
+            self.assertFalse((self.temp / "invalid").exists())
+        metrics.write_text(json.dumps({"scholar_name_en": self.config.scholar_name_en, "systems": "invalid"}),
+                           encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cli._copy_ablation_results(source, self.temp / "invalid", self.config.scholar_name_en)
+        self.assertFalse((self.temp / "invalid").exists())
+
     def test_audit_rejects_changed_gold_evidence_before_model_calls(self):
         llm = Mock()
-        for kind in ("context", "bibliography"):
+        for kind in ("context", "bibliography", "snippet"):
             with self.subTest(kind=kind):
                 seed = json.loads(_SEED.read_text(encoding="utf-8"))
                 if kind == "context":
                     s = next(row for row in seed["samples"] if row["evidence_id"] == "W4-E18")
                     next(row for row in s["context_paragraphs"] if row["para_idx"] == 84)["text"] = "Different evidence."
+                elif kind == "snippet":
+                    s = next(row for row in seed["samples"] if row["evidence_id"] == "W4-E09")
+                    s["citing_candidate"]["s2_contexts"] = []
                 else:
                     s = next(row for row in seed["samples"] if row["evidence_id"] == "W2-E09")
                     for row in s["initial_slices"]:

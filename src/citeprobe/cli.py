@@ -9,11 +9,13 @@ from datetime import datetime
 from pathlib import Path
 
 from citeprobe.contracts import (
+    AblationBenchmarkResult,
     CandidatePoolResult,
     CitingCandidate,
     DecisionTraceEvent,
     EcosystemImpactResult,
     EvidenceRecord,
+    HumanAuditDiffResult,
     ParsedCorpusResult,
     WorkSelectionResult,
     load_scholar_config,
@@ -24,7 +26,6 @@ from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient, load_dotenv_if_exists
 from citeprobe.part_a.pipeline import run_part_a
-from citeprobe.part_b.pipeline import run_part_b
 
 
 def _repo_root() -> Path:
@@ -118,11 +119,49 @@ def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_writable_run_dir(target_dir: Path, root: Path) -> None:
+    if target_dir.is_symlink() or any(
+        target_dir.resolve().is_relative_to((root / "runs" / baseline).resolve())
+        for baseline in ("final_raw", "mvp_stage1_raw")
+    ):
+        raise ValueError(f"Refusing to overwrite frozen baseline directory or symlink: {target_dir}")
+
+
+def _copy_ablation_results(source: Path, run_dir: Path, scholar_name_en: str) -> None:
+    pending = {}
+    for filename, model in (("human_audit_diff.json", HumanAuditDiffResult),
+                            ("ablation_metrics.json", AblationBenchmarkResult)):
+        path, target = source / filename, run_dir / filename
+        if target.is_symlink() or path.is_symlink():
+            raise ValueError(f"Refusing symlink for ablation artifact: {filename}")
+        if target.exists() or not path.is_file():
+            continue
+        content = path.read_bytes()
+        raw = json.loads(content)
+        model.model_validate(raw)
+        if raw.get("scholar_name_en") != scholar_name_en:
+            raise ValueError(f"Missing or mismatched scholar_name_en in {path}")
+        pending[target] = content
+    if pending:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        for target, content in pending.items():
+            with target.open("xb") as output:
+                output.write(content)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    load_dotenv_if_exists()
-    config = load_scholar_config(args.config)
     run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = Path(args.out_root) / f"{run_id}_raw"
+    _ensure_writable_run_dir(run_dir, _repo_root())
+    if args.part in ("all", "a"):
+        _ensure_writable_run_dir(run_dir / "part_a", _repo_root())
+    elif not args.from_dir:
+        print("[ERROR] --part b requires --from-dir pointing to Part A outputs or tests/fixtures/mvp_mock.")
+        return 2
+    config = load_scholar_config(args.config)
+    if args.part in ("all", "b") and args.ablation_dir:
+        _copy_ablation_results(Path(args.ablation_dir), run_dir, config.scholar_name_en)
+    load_dotenv_if_exists()
     cache = SQLiteCache(db_path=args.cache_db, replay_only=args.replay_from_cache)
     llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
     fellows_path = Path(args.fellows_snapshot)
@@ -134,12 +173,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         for name, p in part_a_paths.items():
             print(f"     - {name}: {p}")
     else:
-        if not args.from_dir:
-            print("[ERROR] --part b requires --from-dir pointing to Part A outputs or tests/fixtures/mvp_mock.")
-            return 2
         part_a_dir = Path(args.from_dir)
 
     if args.part in ("all", "b"):
+        from citeprobe.part_b.pipeline import run_part_b
+
         part_b_paths = run_part_b(
             config=config,
             part_a_dir=part_a_dir,
@@ -202,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--config", required=True, help="Path to scholar YAML config (e.g., configs/wang_rui_mvp.yaml).")
     p_run.add_argument("--part", choices=["all", "a", "b"], default="all", help="Which pipeline stage to execute.")
     p_run.add_argument("--from-dir", default="", help="Input directory for --part b (e.g., tests/fixtures/mvp_mock).")
+    p_run.add_argument("--ablation-dir", default="", help="Optional audit-ablation results for --part b or all.")
     p_run.add_argument("--run-id", default="", help="Optional run identifier for runs/<run_id>_raw.")
     p_run.add_argument("--out-root", default=str(root / "runs"), help="Root directory for frozen raw run outputs.")
     p_run.add_argument("--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path.")
