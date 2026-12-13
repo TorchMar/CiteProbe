@@ -1,4 +1,4 @@
-"""Part B (Assigned to DeepSeek): Evidence Verification Agent, Restraint Auditor & Report Engine."""
+"""Part B evidence verification and reporting, maintained by GPT for stage three."""
 
 from citeprobe.part_b.pipeline import run_part_b
 

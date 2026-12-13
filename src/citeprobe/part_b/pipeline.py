@@ -1,4 +1,4 @@
-"""Part B Pipeline Entrypoint (Assigned to DeepSeek).
+"""Part B pipeline entrypoint, maintained by GPT for stage three.
 
 Follow docs/LAB_PART_B_DEEPSEEK.md Task 4 to wire M4 -> M5 using Part A JSON artifacts or mvp_mock fixtures.
 """
@@ -10,9 +10,12 @@ import json
 from pathlib import Path
 
 from citeprobe.contracts import (
+    AblationBenchmarkResult,
     CandidatePoolResult,
     DecisionTraceEvent,
+    EcosystemImpactResult,
     EvidenceRecord,
+    HumanAuditDiffResult,
     ScholarConfig,
     WorkSelectionResult,
     read_json_model,
@@ -25,6 +28,22 @@ from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
 from citeprobe.part_b.verification_agent import run_part_b_m4
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def _read_optional_result(directories, filename: str, model_cls):
+    """Read an optional stage-three artifact from the run output or Part A output."""
+    for directory in directories:
+        path = directory / filename
+        if path.is_file():
+            try:
+                return read_json_model(path, model_cls)
+            except (OSError, ValueError) as exc:
+                logger.warning("忽略无效的可选产物 %s：%s", path, exc)
+                continue
+    return None
 
 
 def write_evidence_csv(path: Path, records: list[EvidenceRecord]) -> Path:
@@ -91,6 +110,9 @@ def run_part_b(
     pool = read_json_model(part_a_dir / "citing_candidates.json", CandidatePoolResult)
     corpus_store = CorpusStore.from_json(part_a_dir / "parsed_citations.json")
     prior_traces = read_jsonl_models(part_a_dir / "part_a_traces.jsonl", DecisionTraceEvent)
+    ecosystem = _read_optional_result((part_a_dir, out_dir), "ecosystem_impact.json", EcosystemImpactResult)
+    human_audit = _read_optional_result((out_dir, part_a_dir), "human_audit_diff.json", HumanAuditDiffResult)
+    ablation = _read_optional_result((out_dir, part_a_dir), "ablation_metrics.json", AblationBenchmarkResult)
 
     evidence_records, all_traces = run_part_b_m4(
         config=config,
@@ -120,6 +142,9 @@ def run_part_b(
         all_traces=all_traces,
         out_dir=out_dir,
         llm=llm,
+        ecosystem=ecosystem,
+        human_audit=human_audit,
+        ablation=ablation,
     )
     stats_path = write_json_model(out_dir / "coverage_stats.json", stats)
     audit_path = write_json_model(out_dir / "audit_report.json", audit_report)
