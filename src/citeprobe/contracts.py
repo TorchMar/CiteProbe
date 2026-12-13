@@ -155,6 +155,10 @@ class RepresentativeWork(BaseModel):
         default_factory=list,
         description="配套公开数据集、评测基准、标注集或代码工具名称，用于区分仅资源复用。",
     )
+    first_author_surname: str = Field(
+        default="",
+        description="真实第一作者英文姓氏小写或规范形式，供目标学者任通讯或末位作者时跨模块对齐引文切片。",
+    )
 
 
 class WorkSelectionResult(BaseModel):
@@ -607,6 +611,28 @@ class AblationBenchmarkResult(BaseModel):
     benchmark_sample_size: int = Field(ge=35)
     systems: list[AblationSystemMetrics] = Field(min_length=3)
     key_findings: list[str] = Field(min_length=1)
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 Contracts — Release Desensitization, Conservation & Replay Check
+# ---------------------------------------------------------------------------
+
+
+class ReleaseCheckItem(BaseModel):
+    check_id: str
+    category: Literal["security", "reproducibility", "conservation", "deliverable"]
+    passed: bool
+    detail: str
+    checked_paths: list[str] = Field(default_factory=list)
+
+
+class ReleaseCheckResult(BaseModel):
+    passed: bool
+    checked_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    target_runs: list[str] = Field(default_factory=list)
+    checks: list[ReleaseCheckItem] = Field(default_factory=list)
+    blocking_failures: list[str] = Field(default_factory=list)
+    summary: str
 
 
 # ---------------------------------------------------------------------------

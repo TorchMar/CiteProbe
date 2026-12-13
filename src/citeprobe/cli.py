@@ -17,6 +17,7 @@ from citeprobe.contracts import (
     EvidenceRecord,
     HumanAuditDiffResult,
     ParsedCorpusResult,
+    ReleaseCheckResult,
     WorkSelectionResult,
     load_scholar_config,
     read_json_model,
@@ -77,7 +78,7 @@ def cmd_check_env(_args: argparse.Namespace) -> int:
 def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
     root = _repo_root()
     print("=== CiteProbe Contract & Fixture Verification ===")
-    for cfg_name in ("wang_rui_mvp.yaml", "wang_rui_full.yaml"):
+    for cfg_name in ("wang_rui_mvp.yaml", "wang_rui_full.yaml", "chen_lu_smoke.yaml"):
         cfg = load_scholar_config(root / "configs" / cfg_name)
         print(
             f"[OK] Config {cfg_name}: {cfg.scholar_name_zh} ({cfg.mode}), "
@@ -222,6 +223,45 @@ def cmd_audit_ablation(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_release(args: argparse.Namespace) -> int:
+    root = _repo_root()
+    out_dir = Path(args.out_dir)
+    _ensure_writable_run_dir(out_dir, root)
+    try:
+        from citeprobe.part_a.release_checker import run_release_check
+    except ImportError as exc:
+        print(
+            "[ERROR] Stage 4 release_checker module is not available yet "
+            f"(Part A Stage 4 implementation pending): {exc}"
+        )
+        return 2
+
+    cfg = load_scholar_config(args.config)
+    smoke_cfg = load_scholar_config(args.smoke_config) if args.smoke_config else None
+    smoke_run_dir = Path(args.smoke_run_dir) if args.smoke_run_dir else None
+    load_dotenv_if_exists()
+    cache = SQLiteCache(db_path=args.cache_db, replay_only=True)
+    paths = run_release_check(
+        repo_root=root,
+        config=cfg,
+        run_dir=Path(args.run_dir),
+        out_dir=out_dir,
+        cache=cache,
+        smoke_config=smoke_cfg,
+        smoke_run_dir=smoke_run_dir,
+        verify_replay=bool(args.verify_replay),
+    )
+    print(f"[OK] Stage 4 release check completed -> {out_dir}")
+    for name, p in paths.items():
+        print(f"     - {name}: {p}")
+    report_path = paths.get("release_check_report", out_dir / "release_check_report.json")
+    if report_path and Path(report_path).is_file():
+        report = read_json_model(report_path, ReleaseCheckResult)
+        if not report.passed:
+            return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     root = _repo_root()
     parser = argparse.ArgumentParser(
@@ -291,6 +331,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Offline replay mode: serve all LLM/HTTP calls strictly from local SQLite cache.",
     )
     p_ablation.set_defaults(func=cmd_audit_ablation)
+
+    p_release = sub.add_parser(
+        "check-release",
+        help="Run Stage 4 read-only desensitization, conservation, deliverable, and offline replay checks.",
+    )
+    p_release.add_argument(
+        "--config",
+        default=str(root / "configs" / "wang_rui_full.yaml"),
+        help="Path to primary scholar YAML config (default: configs/wang_rui_full.yaml).",
+    )
+    p_release.add_argument(
+        "--run-dir",
+        default=str(root / "runs" / "final_raw"),
+        help="Read-only path to primary frozen run outputs (default: runs/final_raw).",
+    )
+    p_release.add_argument(
+        "--smoke-config",
+        default=str(root / "configs" / "chen_lu_smoke.yaml"),
+        help="Path to cross-scholar smoke test YAML config (default: configs/chen_lu_smoke.yaml).",
+    )
+    p_release.add_argument(
+        "--smoke-run-dir",
+        default="",
+        help="Optional read-only path to cross-scholar smoke run outputs.",
+    )
+    p_release.add_argument(
+        "--out-dir",
+        default=str(root / "runs" / "stage4_release_check_raw"),
+        help="Output directory for release_check_report.json and release_check_summary.md.",
+    )
+    p_release.add_argument(
+        "--cache-db",
+        default=str(root / ".cache" / "citeprobe_cache.sqlite3"),
+        help="SQLite cache path.",
+    )
+    p_release.add_argument(
+        "--verify-replay",
+        action="store_true",
+        help="Also verify zero-network offline replay consistency against SQLite cache.",
+    )
+    p_release.set_defaults(func=cmd_check_release)
     return parser
 
 

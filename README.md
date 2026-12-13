@@ -69,6 +69,12 @@ $env:PYTHONPATH="src"; python -m citeprobe audit-ablation --out-dir runs/stage3_
 
 # 只读复用演示的 Part A 产物，在新报告中展示复核和消融结果
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.yaml --part b --from-dir runs/stage3_full_demo_raw/part_a --ablation-dir runs/stage3_ablation_raw --run-id stage3_report
+
+# 阶段四跨学者泛化单篇冒烟运行，验证陈露老师非一作代表作检索与核查
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/chen_lu_smoke.yaml --part all --run-id chen_lu_smoke
+
+# 阶段四只读封版脱敏、数学守恒、交付物齐套与离线重放自检
+$env:PYTHONPATH="src"; python -m citeprobe check-release --run-dir runs/final_raw --smoke-run-dir runs/chen_lu_smoke_raw --out-dir runs/stage4_release_check_raw --verify-replay
 ```
 
 `runs/final_raw/` 和 `runs/mvp_stage1_raw/` 是已冻结基线，CLI 禁止覆盖。可用 `--from-dir runs/final_raw/part_a` 只读复用原始输入。
@@ -79,9 +85,12 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.ya
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 全局开发规划、四阶段推进表、双轨文件领地矩阵与阶段三直接可复制的 GPT 启动指令 |
-| [docs/LAB_STAGE3_PART_A_GPT.md](docs/LAB_STAGE3_PART_A_GPT.md) | 阶段三交给 GPT-A 的 Part A 实验指导书（开源生态采集、40 样本人工误差审计与三组定量消融评测） |
-| [docs/LAB_STAGE3_PART_B_GPT.md](docs/LAB_STAGE3_PART_B_GPT.md) | 阶段三交给 GPT-B 的 Part B 实验指导书（离线交互式证据看板、自引边界标注与生态隔离渲染审计） |
+| [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 全局开发规划、四阶段推进表、双轨文件领地矩阵与当前阶段直接可复制的启动指令 |
+| [docs/LAB_STAGE4_PART_A_GPT.md](docs/LAB_STAGE4_PART_A_GPT.md) | 阶段四交给 GPT-A 的 Part A 实验指导书，涵盖跨学者一作姓氏泛化、同名学者消歧增强与只读封版自检器 |
+| [docs/LAB_STAGE4_PART_B_GPT.md](docs/LAB_STAGE4_PART_B_GPT.md) | 阶段四交给 GPT-B 的 Part B 实验指导书，涵盖跨学者引句归属、合著会士独立性审计、出版级打印样式与答辩四问走查卡 |
+| [docs/STAGE4_REPORT_AND_DEFENSE_GUIDE.md](docs/STAGE4_REPORT_AND_DEFENSE_GUIDE.md) | 阶段四课程设计报告七章真值对账账本、课堂汇报答辩四问标准脚本与封版四件套清单 |
+| [docs/LAB_STAGE3_PART_A_GPT.md](docs/LAB_STAGE3_PART_A_GPT.md) | 阶段三 Part A 实验指导书，已完成归档 |
+| [docs/LAB_STAGE3_PART_B_GPT.md](docs/LAB_STAGE3_PART_B_GPT.md) | 阶段三 Part B 实验指导书，已完成归档 |
 | [docs/LAB_STAGE2_PART_A_GPT.md](docs/LAB_STAGE2_PART_A_GPT.md) | 阶段二 Part A 调优与四篇全量指导书，已完成归档 |
 | [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](docs/LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二 Part B 调优与四篇全量指导书，已完成归档 |
 | [docs/LAB_PART_A_GPT.md](docs/LAB_PART_A_GPT.md) | 阶段一 Part A 实验指导书（已完成归档） |

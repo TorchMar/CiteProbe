@@ -28,6 +28,9 @@ from citeprobe.contracts import (
     HumanAuditItem,
     NotableAuthor,
     ParsedCorpusResult,
+    ReleaseCheckItem,
+    ReleaseCheckResult,
+    RepresentativeWork,
     VerificationStatus,
     VersionReadInfo,
     VersionRef,
@@ -37,7 +40,9 @@ from citeprobe.contracts import (
     load_scholar_config,
     read_json_model,
     read_jsonl_models,
+    write_json_model,
 )
+from citeprobe.cli import build_parser, cmd_check_release
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient, extract_json_object
@@ -332,6 +337,142 @@ Let me inspect the citation carefully. It only uses the test split.
             self.assertEqual(replay_cache.get("dblp", key), {"pid": "162/0530-15"})
             with self.assertRaises(CacheMissInReplayError):
                 replay_cache.get("dblp", "nonexistent_key")
+
+    def test_stage4_contracts_smoke_config_and_check_release_cli(self) -> None:
+        # 1. Backward compatibility of RepresentativeWork.first_author_surname
+        mock_selection = read_json_model(MOCK_DIR / "representative_works.json", WorkSelectionResult)
+        self.assertEqual(mock_selection.representative_works[0].first_author_surname, "")
+
+        smoke_work = RepresentativeWork(
+            work_id="W1",
+            title="LGESQL: Line Graph Enhanced Text-to-SQL Model with Mixed Local and Non-Local Relations",
+            year=2021,
+            venue="ACL 2021",
+            doi="10.18653/v1/2021.acl-long.198",
+            arxiv_id="2106.01093",
+            selection_rationale="Cross-scholar generalization smoke test.",
+            core_method_anchors=["LGESQL", "line graph enhanced text-to-SQL"],
+            resource_anchors=["LGESQL codebase"],
+            first_author_surname="cao",
+        )
+        self.assertEqual(smoke_work.first_author_surname, "cao")
+
+        # 2. ReleaseCheckItem & ReleaseCheckResult serialization and validation
+        with self.assertRaises(ValidationError):
+            ReleaseCheckItem(
+                check_id="CHK-BAD",
+                category="unknown_category",  # type: ignore[arg-type]
+                passed=True,
+                detail="Invalid category must fail.",
+            )
+
+        check_result = ReleaseCheckResult(
+            passed=True,
+            checked_at="2026-12-14T00:00:00+00:00",
+            target_runs=["runs/final_raw", "runs/chen_lu_smoke_raw"],
+            checks=[
+                ReleaseCheckItem(
+                    check_id="SEC-01",
+                    category="security",
+                    passed=True,
+                    detail="未检出密钥或私有路径残留。",
+                    checked_paths=["configs/chen_lu_smoke.yaml"],
+                ),
+                ReleaseCheckItem(
+                    check_id="CON-01",
+                    category="conservation",
+                    passed=True,
+                    detail="漏斗计数与引句回查全部守恒。",
+                ),
+                ReleaseCheckItem(
+                    check_id="DEL-01",
+                    category="deliverable",
+                    passed=True,
+                    detail="调研报告与结构化证据表齐全。",
+                ),
+                ReleaseCheckItem(
+                    check_id="REP-01",
+                    category="reproducibility",
+                    passed=True,
+                    detail="本地缓存就绪。",
+                ),
+            ],
+            blocking_failures=[],
+            summary="封版自检通过：共 4 项检查全部合格。",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "release_check_report.json"
+            write_json_model(report_path, check_result)
+            loaded = read_json_model(report_path, ReleaseCheckResult)
+            self.assertTrue(loaded.passed)
+            self.assertEqual(len(loaded.checks), 4)
+            self.assertEqual(loaded.checks[0].category, "security")
+
+        # 3. Load and validate configs/chen_lu_smoke.yaml
+        smoke_cfg = load_scholar_config(REPO_ROOT / "configs" / "chen_lu_smoke.yaml")
+        self.assertEqual(smoke_cfg.mode, "mvp")
+        self.assertEqual(smoke_cfg.scholar_name_zh, "陈露")
+        self.assertEqual(smoke_cfg.scholar_name_en, "Lu Chen")
+        self.assertEqual(smoke_cfg.disambiguation_ids.dblp_pid, "69/157-2")
+        self.assertEqual(smoke_cfg.disambiguation_ids.orcid, "0000-0001-8687-4806")
+        self.assertEqual(smoke_cfg.max_representative_works, 1)
+        self.assertEqual(smoke_cfg.max_citing_per_work, 8)
+        self.assertEqual(smoke_cfg.api_budget.max_http_requests, 180)
+        self.assertEqual(len(smoke_cfg.pinned_works), 1)
+        self.assertEqual(smoke_cfg.pinned_works[0].doi, "10.18653/v1/2021.acl-long.198")
+        self.assertEqual(len(smoke_cfg.ecosystem_targets), 0)
+        self.assertIn("Kai Yu", smoke_cfg.core_coauthors)
+        self.assertIn("Ruisheng Cao", smoke_cfg.core_coauthors)
+
+        # 4. CLI check-release parser defaults, frozen-dir protection, and lazy dispatch signature
+        parser = build_parser()
+        default_args = parser.parse_args(["check-release"])
+        self.assertEqual(Path(default_args.config), REPO_ROOT / "configs" / "wang_rui_full.yaml")
+        self.assertEqual(Path(default_args.run_dir), REPO_ROOT / "runs" / "final_raw")
+        self.assertEqual(Path(default_args.smoke_config), REPO_ROOT / "configs" / "chen_lu_smoke.yaml")
+        self.assertEqual(default_args.smoke_run_dir, "")
+        self.assertEqual(Path(default_args.out_dir), REPO_ROOT / "runs" / "stage4_release_check_raw")
+        self.assertFalse(default_args.verify_replay)
+
+        frozen_args = parser.parse_args(["check-release", "--out-dir", str(REPO_ROOT / "runs" / "final_raw")])
+        with self.assertRaises(ValueError):
+            cmd_check_release(frozen_args)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir) / "release_out"
+            cache_db = Path(tmpdir) / "cache.sqlite3"
+            custom_args = parser.parse_args(
+                [
+                    "check-release",
+                    "--smoke-run-dir",
+                    str(REPO_ROOT / "runs" / "chen_lu_smoke_raw"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--cache-db",
+                    str(cache_db),
+                    "--verify-replay",
+                ]
+            )
+            captured: dict[str, object] = {}
+
+            def fake_release_check(**kwargs):
+                captured.update(kwargs)
+                out_path = kwargs["out_dir"] / "release_check_report.json"
+                write_json_model(out_path, check_result)
+                return {"release_check_report": out_path}
+
+            fake_module = unittest.mock.MagicMock(run_release_check=fake_release_check)
+            with patch.dict("sys.modules", {"citeprobe.part_a.release_checker": fake_module}):
+                exit_code = cmd_check_release(custom_args)
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(captured["repo_root"], REPO_ROOT)
+            self.assertEqual(captured["run_dir"], REPO_ROOT / "runs" / "final_raw")
+            self.assertEqual(captured["out_dir"], out_dir)
+            self.assertEqual(captured["smoke_run_dir"], REPO_ROOT / "runs" / "chen_lu_smoke_raw")
+            self.assertTrue(captured["verify_replay"])
+            self.assertEqual(captured["smoke_config"].scholar_name_en, "Lu Chen")
+            self.assertTrue(captured["cache"].replay_only)
 
 
 class TestLLMClient(unittest.TestCase):

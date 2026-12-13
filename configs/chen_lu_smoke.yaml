@@ -1,0 +1,41 @@
+mode: mvp
+scholar_name_zh: "陈露"
+scholar_name_en: "Lu Chen"
+affiliation_history:
+  - "Shanghai Jiao Tong University"
+  - "X-LANCE Lab"
+  - "CoAI Group"
+disambiguation_ids:
+  dblp_pid: "69/157-2"
+  orcid: "0000-0001-8687-4806"
+  google_scholar_id: ""
+  homepage_url: "https://coai-sjtu.github.io/"
+core_coauthors:
+  - "Kai Yu"
+  - "Su Zhu"
+  - "Zihan Zhao"
+  - "Ruisheng Cao"
+  - "Zhi Chen"
+  - "Xingyu Chen"
+  - "Da Ma"
+year_range:
+  - 2016
+  - 2026
+max_representative_works: 1
+max_citing_per_work: 8
+api_budget:
+  max_llm_calls: 60
+  max_http_requests: 180
+focus_questions:
+  - "后续研究是否实质采用或扩展 LGESQL 线图增强关系建模与图剪枝辅助任务机制，抑或仅复用开源代码与预处理图结构资源"
+  - "在施引作者包含核心合作者与会士团队时，严格区分课题组延续合著工作与外部独立第三方高声望学者团队引用"
+watchlist_scholars: []
+pinned_works:
+  - work_id: "W1"
+    title: "LGESQL: Line Graph Enhanced Text-to-SQL Model with Mixed Local and Non-Local Relations"
+    year: 2021
+    venue: "ACL 2021"
+    doi: "10.18653/v1/2021.acl-long.198"
+    arxiv_id: "2106.01093"
+    selection_rationale: "阶段四跨学者泛化单篇冒烟定标代表作：第一作者为学生 Ruisheng Cao、陈露老师通讯指导、俞凯老师合著，集中检验非一作代表作引文切片召回、OpenAlex 同名学者消歧及合著会士独立性边界。"
+ecosystem_targets: []
