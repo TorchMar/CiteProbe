@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from bs4 import BeautifulSoup, Tag
 
 from citeprobe.contracts import CitationAnchorSlice, DocParagraph, RepresentativeWork
-from citeprobe.part_a._identity import normalized_text, surname
+from citeprobe.part_a._identity import normalized_text, specific_resource, surname
 
 _STOP = set("a an and as at by for from in into of on or the to using with".split())
 _REFERENCE_HEADING = re.compile(
@@ -90,14 +90,14 @@ def _matches_reference(text: str, work: RepresentativeWork) -> bool:
 
 
 def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str):
-    family = default_surname
+    family = default_surname or surname(work.first_author_surname)
     labels = {str(year) for year in _citation_years(work)}
     if bibliography:
         entry = _NUMERIC_ENTRY.sub("", bibliography)
         lead = re.split(r"\b(?:19|20)\d\d[a-z]?\b|,|;", entry, maxsplit=1)[0]
         if re.match(r"^[^.\d]+(?:\s+[^\d]+){0,3}$", lead.strip()) and len(lead.split()) <= 5:
             family = surname(lead) or family
-        elif initial := re.match(r"^(?:[A-Z]\.\s*)+([^\W\d_]+)", entry):
+        elif initial := re.match(r"^(?:[A-Z]\.(?:-[A-Z]\.)?\s*)+([^\W\d_]+(?:-[^\W\d_]+)?)", entry):
             family = initial.group(1)
         printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.I)
         if printed:
@@ -110,7 +110,8 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
 
 
 def _fallback_anchor(text: str, work: RepresentativeWork) -> str:
-    for anchor in work.core_method_anchors:
+    resources = [a for a in work.resource_anchors if specific_resource(a)]
+    for anchor in work.core_method_anchors + resources:
         flags = 0 if anchor.isupper() and len(anchor) <= 6 else re.I
         if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, flags):
             return match[0]

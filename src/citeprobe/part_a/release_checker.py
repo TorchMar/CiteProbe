@@ -1,0 +1,390 @@
+"""Validate release inputs without modifying the corpus, source tree or cache."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import subprocess
+import tempfile
+import tomllib
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+from pydantic import TypeAdapter
+
+from citeprobe.contracts import (
+    AblationBenchmarkResult, AuditReport, AuthorRole, CandidatePoolResult, CitationCategory as C,
+    CoverageStats, DecisionTraceEvent, EcosystemImpactResult, EvidenceRecord, HumanAuditDiffResult,
+    ParsedCorpusResult, ReleaseCheckItem, ReleaseCheckResult, ScholarConfig, VerificationStatus,
+    WorkSelectionResult, load_scholar_config, read_json_model, read_jsonl_models, write_json_model,
+)
+from citeprobe.infra import CacheMissInReplayError, LLMClient, SQLiteCache
+from citeprobe.part_a.pipeline import run_part_a
+
+_REQUIRED = (
+    "part_a/representative_works.json", "part_a/citing_candidates.json", "part_a/parsed_citations.json",
+    "part_a/part_a_traces.jsonl", "evidence_table.json", "evidence_table.csv", "decision_trace.jsonl",
+    "coverage_stats.json", "audit_report.json", "survey_report.md", "survey_report.html",
+)
+_EXTENSIONS = {
+    "ecosystem_impact.json": EcosystemImpactResult,
+    "human_audit_diff.json": HumanAuditDiffResult,
+    "ablation_metrics.json": AblationBenchmarkResult,
+}
+_COUNTS = {
+    C.Method_Adoption: "method_adoption_count", C.Method_Extension: "method_extension_count",
+    C.Positive_Evaluation: "positive_eval_only_count", C.Resource_Reuse_Only: "resource_reuse_only_count",
+    C.Background_Mention: "background_filtered_count", C.Negative_Or_Limitation: "negative_filtered_count",
+    C.Unknown_No_FullText: "unknown_no_fulltext_count",
+}
+_LABELS = {"security": "安全脱敏", "conservation": "统计与引句守恒",
+           "deliverable": "交付物齐备性", "reproducibility": "离线复现"}
+_SECRET = re.compile(
+    r"(sk-|ghp_|github_pat_|hf_)[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+)
+_PRIVATE = re.compile(
+    r"(?:[A-Za-z]:)?[/\\]+(?:Users|home)[/\\]+[^/\\\s]+[/\\]"
+    r"|[A-Za-z]:[/\\][^\s\"'<>\x60]*[\u4e00-\u9fff][^\s\"'<>\x60]*[/\\]", re.I,
+)
+_TEXT = {".py", ".yaml", ".yml", ".md", ".html", ".json", ".jsonl", ".csv", ".toml", ".txt", ".js", ".css"}
+
+
+class _Failure(Exception):
+    """Only fixed, non-sensitive diagnostics may be passed to the report."""
+
+
+def _require(condition, detail: str) -> None:
+    if not condition:
+        raise _Failure(detail)
+
+
+def _label(path: Path, root: Path) -> str:
+    name = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
+    return re.sub(r"[^\w./-]", "_", _SECRET.sub("已脱敏", name))
+
+
+def _link(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _regular(path: Path) -> bool:
+    return not _link(path) and path.is_file() and path.stat().st_nlink == 1
+
+
+def _inventory(root: Path, runs: list[Path]) -> dict[str, set[str]]:
+    issues = {f"SEC-0{i}": set() for i in range(1, 5)}
+    trees = [root / d for d in ("src", "configs", "docs", "tests", "data")] + runs
+    stack = trees + [root / "README.md", root / "pyproject.toml", root / ".env.example"]
+    while stack:
+        path = stack.pop()
+        name = _label(path, root)
+        try:
+            if _link(path):
+                issues["SEC-01"].add(name)
+                continue
+            if not path.exists():
+                continue
+            if path.name.lower().startswith(".env") and path != root / ".env.example":
+                issues["SEC-01"].add(name)
+                continue
+            if path.name in {"__pycache__", ".pytest_cache"} or path.suffix in {".pyc", ".pyo"}:
+                issues["SEC-04"].add(name)
+                continue
+            if path.is_dir():
+                stack.extend(path.iterdir())
+                continue
+            if not _regular(path):
+                issues["SEC-01"].add(name)
+                continue
+            if path.suffix.lower() not in _TEXT and path != root / ".env.example":
+                continue
+            content = path.read_text(encoding="utf-8-sig")
+            if hit := _SECRET.search(content):
+                issues["SEC-02"].add(f"{name} {hit.group(1) or '私钥'}***")
+            if not path.is_relative_to(root / "docs") and _PRIVATE.search(content):
+                issues["SEC-03"].add(name)
+        except (OSError, UnicodeError):
+            issues["SEC-01"].add(name)
+    return issues
+
+
+def _ignore_rules(root: Path) -> None:
+    ignore = root / ".gitignore"
+    _require(_regular(ignore), "缺少忽略规则文件")
+    rules = [s.strip().lstrip("/") for s in ignore.read_text(encoding="utf-8-sig").splitlines()]
+    for item in (".env", ".cache", "runs", "__pycache__"):
+        options = {item, item + "/", item + "/*", item + "/**"} if item != ".env" else {item}
+        _require(any(rule in options for rule in rules) and not any(
+            rule.startswith("!") and rule[1:].lstrip("/") in options for rule in rules
+        ), f"缺少有效忽略规则 {item}")
+    if (root / ".git").exists():
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--cached", "--",
+             ".env", ":(glob)**/.env"], cwd=root, capture_output=True, timeout=10,
+        )
+        _require(result.returncode == 0 and not result.stdout, "未能确认环境文件未被跟踪")
+
+
+def _security(root: Path, runs: list[Path]) -> list[ReleaseCheckItem]:
+    issues = _inventory(root, runs)
+    try:
+        _ignore_rules(root)
+    except _Failure as error:
+        issues["SEC-01"].add(str(error))
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        issues["SEC-01"].add("无法核验忽略规则")
+    labels = ("环境隔离与忽略规则", "明文令牌与私钥", "私有绝对路径", "字节码与临时目录")
+    checks = []
+    for (key, paths), title in zip(issues.items(), labels):
+        detail = title + ("检查通过" if not paths else "检查失败，涉及 " + "、".join(sorted(paths)[:8]))
+        checks.append(ReleaseCheckItem(check_id=key, category="security", passed=not paths, detail=detail,
+                                       checked_paths=sorted(paths)))
+    return checks
+
+
+def _file(folder: Path, name: str) -> Path:
+    path = folder / name
+    _require(not _link(folder) and not _link(path.parent) and _regular(path) and path.stat().st_size,
+             f"缺少非空普通文件 {name}")
+    return path
+
+
+def _evidence(run: Path) -> list[EvidenceRecord]:
+    return TypeAdapter(list[EvidenceRecord]).validate_json(_file(run, "evidence_table.json").read_bytes())
+
+
+def _conservation(run: Path, config: ScholarConfig | None) -> str:
+    coverage = read_json_model(_file(run, "coverage_stats.json"), CoverageStats)
+    pool = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
+    selection = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
+    records = _evidence(run)
+    _require(coverage.scholar_name_en == selection.scholar_name_en and
+             (config is None or config.scholar_name_en == selection.scholar_name_en), "目标学者不一致")
+    funnels = {f.target_work_id: f for f in pool.funnels}
+    ids = list(funnels)
+    _require(len(ids) == len(pool.funnels) and sorted(ids) == sorted(w.target_work_id for w in coverage.per_work)
+             == sorted(w.work_id for w in selection.representative_works), "代表作编号重复或不一致")
+    candidates = {c.citing_work_id: c.target_work_id for c in pool.candidates}
+    _require(len(records) == len(pool.candidates) == len(candidates) == len({r.evidence_id for r in records})
+             == len({r.citing_work_id for r in records}) == sum(w.selected_for_fulltext for w in coverage.per_work)
+             and candidates == {r.citing_work_id: r.target_work_id for r in records}, "候选与证据未一一对应")
+    for work in coverage.per_work:
+        work.validate_conservation()
+        funnel = funnels[work.target_work_id]
+        _require(all(getattr(work, field) == value for field, value in funnel.model_dump().items()),
+                 "检索漏斗与覆盖统计不一致")
+        rows = [r for r in records if r.target_work_id == work.target_work_id]
+        counts = Counter(r.citation_category for r in rows)
+        _require(len(rows) == work.selected_for_fulltext and
+                 all(counts[k] == getattr(work, field) for k, field in _COUNTS.items()) and
+                 sum(r.included_in_positive_impact for r in rows) == work.positive_impact_count,
+                 "分篇引用类别或正向计数不一致")
+    return f"核对代表作 {len(ids)} 篇，证据 {len(records)} 条"
+
+
+def _quotes(run: Path) -> str:
+    corpus = read_json_model(_file(run, "part_a/parsed_citations.json"), ParsedCorpusResult)
+    docs = {d.citing_work_id: d for d in corpus.documents}
+    rows = _evidence(run)
+    _require(len(docs) == len(corpus.documents) == len(rows) and set(docs) == {r.citing_work_id for r in rows},
+             "解析文档与证据编号不一致")
+    count = 0
+    for row in rows:
+        doc = docs[row.citing_work_id]
+        verified = row.verification_status == VerificationStatus.Verified_FullText
+        _require(doc.target_work_id == row.target_work_id and doc.has_fulltext == verified
+                 and doc.version_read == row.version_read, "全文状态或所读版本不一致")
+        if not verified:
+            _require(not row.mentions and not row.included_in_positive_impact
+                     and row.citation_category == C.Unknown_No_FullText, "无全文记录存在越界判断")
+        elif row.citation_category != C.Background_Mention:
+            _require(row.mentions, "缺少实质判断的原文短引")
+        paragraphs = [(p.para_idx, " ".join(p.text.split())) for p in doc.paragraphs]
+        for mention in row.mentions:
+            quote = " ".join(mention.verbatim_quote.split())
+            _require(quote and any(quote in text for idx, text in paragraphs
+                                   if mention.para_idx is None or mention.para_idx == idx), "原文短引无法回查")
+            count += 1
+        for author in row.notable_authors:
+            url = urlsplit(author.verification_url)
+            _require(url.scheme in {"http", "https"} and url.hostname and not re.search(r"\s", url.netloc)
+                     and (author.author_role == AuthorRole.sole or author.team_phrasing_required),
+                     "作者来源或合著归因不合规")
+    return f"逐段回查短引 {count} 条，均可定位"
+
+
+def _audit(run: Path) -> str:
+    audit = read_json_model(_file(run, "audit_report.json"), AuditReport)
+    _require(audit.passed and not any(v.severity == "error" for v in audit.violations), "克制审计未通过")
+    for prefix in ("", "part_a/"):
+        for name, model in _EXTENSIONS.items():
+            path = run / (prefix + name)
+            if path.exists() or _link(path):
+                read_json_model(_file(run, prefix + name), model)
+    return "克制审计及已有扩展评测通过"
+
+
+def _deliverables(run: Path) -> str:
+    for name in _REQUIRED:
+        _require(_file(run, name).read_bytes().strip(), f"文件内容为空 {name}")
+    for name in ("decision_trace.jsonl", "part_a/part_a_traces.jsonl"):
+        events = read_jsonl_models(_file(run, name), DecisionTraceEvent)
+        _require(events and all(all(field.strip() for field in (
+            e.observed_gap, e.action_taken, e.action_result, e.conclusion_delta
+        )) for e in events), "决策轨迹缺少必要信息")
+    return "十一项产物齐备，决策轨迹完整"
+
+
+def _dashboard(run: Path, root: Path) -> str:
+    html = _file(run, "survey_report.html").read_text(encoding="utf-8")
+    page = BeautifulSoup(html, "html.parser")
+    _require(html.strip() and not page.select('script[src], link[rel~="stylesheet" i][href]'),
+             "看板包含外部脚本或样式引用，或内容为空")
+    for style in page.find_all("style"):
+        _require(not re.search(r"@import|url\(\s*['\"]?(?:https?:)?//", style.get_text(), re.I),
+                 "看板样式依赖外部资源")
+    for name in ("wang_rui_mvp", "wang_rui_full", "chen_lu_smoke"):
+        load_scholar_config(_file(root, f"configs/{name}.yaml"))
+    data = json.loads(_file(root, "data/fellows_snapshot_seed.json").read_bytes())
+    _require(isinstance(data.get("scholars"), list) and data["scholars"] and
+             all(isinstance(row, dict) and row for row in data["scholars"]), "会士快照缺失或为空")
+    return "看板自包含，学者配置和会士快照可读"
+
+
+def _open_cache(db: Path) -> sqlite3.Connection:
+    _require(not db.name.lower().startswith(".env") and _regular(db) and db.stat().st_size, "缓存不存在或为空")
+    for suffix in ("-wal", "-journal"):
+        journal = db.with_name(db.name + suffix)
+        _require(not journal.exists() or not journal.stat().st_size, "缓存有未合并日志，请提供静态快照")
+    return sqlite3.connect(db.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def _health(root: Path, db: Path) -> str:
+    with closing(_open_cache(db)) as conn:
+        count = conn.execute("SELECT count(*) FROM kv_cache").fetchone()[0]
+        _require(count > 0, "缓存无记录")
+    project = tomllib.loads(_file(root, "pyproject.toml").read_text(encoding="utf-8"))
+    env = _file(root, ".env.example").read_text(encoding="utf-8")
+    _require(project.get("project", {}).get("name") and re.search(r"(?m)^LLM_API_KEY\s*=", env),
+             "项目声明或环境模板不完整")
+    return f"只读核验缓存 {count} 条，项目声明与环境模板可读"
+
+
+def _replay(run: Path, config: ScholarConfig, db: Path) -> str:
+    # SQLiteCache initializes its schema even for replay. Never construct it on the source.
+    _require(not Path(".env").exists(), "请从没有环境文件的目录启动重放")
+    with tempfile.TemporaryDirectory() as scratch:
+        tmp = Path(scratch)
+        copy = tmp / "snapshot.sqlite3"
+        with closing(_open_cache(db)) as src, closing(sqlite3.connect(copy)) as dst:
+            src.backup(dst)
+        cache = SQLiteCache(copy, replay_only=True)
+        llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+        paths = run_part_a(config=config, out_dir=tmp / "part_a", cache=cache, llm=llm)
+        expected = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
+        observed = read_json_model(paths["representative_works"], WorkSelectionResult)
+        _require([w.work_id for w in expected.representative_works] ==
+                 [w.work_id for w in observed.representative_works], "重放代表作编号不一致")
+        before = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
+        after = read_json_model(paths["citing_candidates"], CandidatePoolResult)
+        _require(before.funnels == after.funnels, "重放漏斗不一致")
+        _require(before.candidates == after.candidates, "重放施引候选或顺序不一致")
+    return "离线重放的代表作编号、漏斗和候选一致"
+
+
+def _check(key: str, category: str, path: str, fn, *args) -> ReleaseCheckItem:
+    # Never echo third-party response bodies, validation inputs, or database paths.
+    passed = False
+    try:
+        detail = fn(*args)
+        passed = True
+    except _Failure as error:
+        detail = str(error)
+    except CacheMissInReplayError as error:
+        match = re.search(r"namespace=['\"]?([a-zA-Z0-9_-]+)", str(error))
+        namespace = match[1] if match else ("llm_chat" if "LLM" in str(error) else "未知")
+        detail = "离线重放缺少缓存，命名空间为 " + _SECRET.sub("已脱敏", namespace)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        detail = "数据格式、契约或计数校验失败"
+    except (OSError, sqlite3.Error):
+        detail = "无法读取输入文件或缓存数据库"
+    except Exception:
+        detail = "自检未能完成，请检查输入与运行环境"
+    return ReleaseCheckItem(check_id=key, category=category, passed=passed, detail=detail,
+                            checked_paths=[path] if path else [])
+
+
+def _markdown(report: ReleaseCheckResult) -> str:
+    lines = ["# 封版自检摘要", "", report.summary, "", "## 被检运行目录", ""]
+    lines.extend(f"- `{name}`" for name in report.target_runs)
+    lines.extend(["", "## 检查汇总", "", "| 维度 | 通过 | 未通过 | 跳过 |", "|---|---:|---:|---:|"])
+    for category, title in _LABELS.items():
+        group = [item for item in report.checks if item.category == category]
+        skipped = sum(item.detail.startswith("跳过") for item in group)
+        failures = sum(not item.passed for item in group)
+        lines.append(f"| {title} | {len(group) - skipped - failures} | {failures} | {skipped} |")
+    lines.extend(["", "## 逐项明细", ""])
+    for item in report.checks:
+        status = "跳过" if item.detail.startswith("跳过") else "通过" if item.passed else "未通过"
+        detail = re.sub(r"[A-Za-z0-9_.*/-]*[a-zA-Z_][A-Za-z0-9_.*/-]*", r"`\g<0>`", item.detail)
+        lines.append(f"- `{item.check_id}`　{status}。{detail.removeprefix('跳过，')}。")
+    return "\n".join(lines) + "\n"
+
+
+def run_release_check(
+    repo_root: Path,
+    config: ScholarConfig,
+    run_dir: Path,
+    out_dir: Path,
+    cache: SQLiteCache,
+    smoke_config: ScholarConfig | None = None,
+    smoke_run_dir: Path | None = None,
+    verify_replay: bool = False,
+) -> dict[str, Path]:
+    root, output = repo_root.resolve(), out_dir.resolve()
+    db = Path(cache.db_path)
+    runs = [(run_dir, config)]
+    if smoke_run_dir is not None:
+        runs.append((smoke_run_dir, smoke_config))
+    protected = [path.resolve() for path, _ in runs]
+    protected += [root / "runs" / name for name in ("final_raw", "mvp_stage1_raw", "stage3_preview_raw")]
+    protected += [root / name for name in ("src", "tests", "configs", "data", "docs", ".git", ".cache")]
+    paths = {"release_check_report": output / "release_check_report.json",
+             "release_check_summary": output / "release_check_summary.md"}
+    if output == root or _link(out_dir) or any(output.is_relative_to(p) for p in protected):
+        raise ValueError("自检输出目录不得覆盖输入或受保护目录")
+    for path in paths.values():
+        if _link(path) or path.resolve() == db.resolve() or (path.exists() and not _regular(path)):
+            raise ValueError("自检报告路径与受保护文件冲突")
+
+    targets = [_label(run.resolve(), root) for run, _ in runs]
+    checks = _security(root, [r for r, _ in runs])
+    checks.append(_check("REP-01", "reproducibility", "", _health, root, db))
+    for index, (run, cfg) in enumerate(runs):
+        name = targets[index]
+        suffix = "-SMOKE" if index else ""
+        checks.extend([
+            _check("CON-01" + suffix, "conservation", name, _conservation, run, cfg),
+            _check("CON-02" + suffix, "conservation", name, _quotes, run),
+            _check("CON-03" + suffix, "conservation", name, _audit, run),
+            _check("DEL-01" + suffix, "deliverable", name, _deliverables, run),
+            _check("DEL-02" + suffix, "deliverable", name, _dashboard, run, root),
+        ])
+        if verify_replay and cfg:
+            checks.append(_check("REP-02" + suffix, "reproducibility", name, _replay, run, cfg, db))
+        else:
+            reason = "未启用离线重放" if not verify_replay else "未提供冒烟配置"
+            checks.append(ReleaseCheckItem(check_id="REP-02" + suffix, category="reproducibility",
+                                           passed=True, detail="跳过，" + reason, checked_paths=[name]))
+    failures = [f"{c.check_id}: {c.detail}" for c in checks if not c.passed]
+    summary = (f"封版自检未通过，共有 {len(failures)} 项阻断问题。" if failures
+               else "封版自检已通过所有启用的检查。")
+    report = ReleaseCheckResult(passed=not failures, target_runs=targets, checks=checks,
+                                blocking_failures=failures, summary=summary)
+    write_json_model(paths["release_check_report"], report)
+    paths["release_check_summary"].write_text(_markdown(report), encoding="utf-8")
+    return paths

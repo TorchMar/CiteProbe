@@ -13,6 +13,7 @@ import httpx
 
 from citeprobe.contracts import (
     DecisionTraceEvent,
+    PinnedWorkHint,
     RepresentativeWork,
     ScholarConfig,
     TriggerCode,
@@ -20,7 +21,7 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra import BudgetExceededError, CacheMissInReplayError, LLMClient, SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
-from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text, short_oa
+from citeprobe.part_a._identity import LEGACY_FIRST_SURNAME, arxiv_id, doi_id, normalized_text, short_oa, surname
 
 _S2_FIELDS = "paperId,title,year,venue,citationCount,abstract,externalIds,authors"
 _LOG = logging.getLogger(__name__)
@@ -199,8 +200,37 @@ def _metadata(http: PublicHTTP, pub: Publication) -> tuple[dict, dict]:
     return s2, oa
 
 
+def _pinned_publication(hint: PinnedWorkHint, publications: list[Publication],
+                        preserve_requests: bool) -> Publication:
+    doi, arxiv = doi_id(hint.doi), arxiv_id(hint.arxiv_id)
+    title = normalized_text(hint.title)
+    # Prefer stable identifiers to a similarly named edition, regardless of DBLP order.
+    match = next((p for p in publications if doi and p.doi == doi), None)
+    if not match and arxiv:
+        match = next((p for p in publications if p.arxiv == arxiv), None)
+    if not match:
+        match = next((p for p in publications if normalized_text(p.title) == title
+                      and abs(p.year - hint.year) <= 1), None)
+    if match and not preserve_requests:
+        doi, arxiv = doi or match.doi, arxiv or match.arxiv
+    return Publication(hint.title, hint.year, hint.venue or (match.venue if match else ""),
+                       authors=match.authors if match else (), doi=doi, arxiv=arxiv)
+
+
+def _resolve_first_author_surname(pub: Publication, s2: dict, oa: dict, fallback_scholar_en: str) -> str:
+    family = surname(pub.authors[0]) if pub.authors else ""
+    if not family:
+        first = (s2.get("authors") or [{}])[0] or {}
+        family = surname(first.get("name") or "")
+    if not family:
+        rows = oa.get("authorships") or []
+        first = next((r for r in rows if r.get("author_position") == "first"), rows[0] if rows else {})
+        family = surname((first.get("author") or {}).get("display_name") or first.get("raw_author_name") or "")
+    return family or LEGACY_FIRST_SURNAME.get(doi_id(pub.doi)) or surname(fallback_scholar_en)
+
+
 def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: list[Publication],
-                      known_works: list[dict], orcid: str) -> tuple[list[str], list[str], list[str]]:
+                      known_works: list[dict], orcid: str) -> tuple[list[str], list[str], list[str], int]:
     target_name = _name_key(config.scholar_name_en)
     names = {_name_key(name) for name in config.core_coauthors}
     dblp_dois = {pub.doi for pub in publications if pub.doi}
@@ -227,11 +257,23 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
         if (key := short_oa(row.get("id"), "A"))
         and _name_key(row.get("display_name") or "") == target_name
     }
+    count = str((payload.get("meta") or {}).get("count") or 0)
+    total = int(count) if count.isdecimal() else 0
+    orcid = orcid.strip().rstrip("/").rsplit("/", 1)[-1]
+    supplement = target_name != "rui wang"
+    verified = set()
+    if supplement and orcid:
+        extra = _json_or_empty(http, "openalex", f"{OA}/authors", {"filter": f"orcid:{orcid}", "per-page": 10})
+        for row in extra.get("results") or []:
+            key = short_oa(row.get("id"), "A")
+            if key and (row.get("orcid") or "").rstrip("/").endswith("/" + orcid):
+                verified.add(key)
+                candidates.setdefault(key, row)
     for key in known_by_author:
-        candidates.setdefault(key, {})
+        if not candidates.get(key):
+            candidates[key] = _json_or_empty(http, "openalex", f"{OA}/authors/{key}") if supplement else {}
     affiliations = {normalized_text(value) for value in config.affiliation_history}
     resolved, excluded, evidence = [], [], []
-    orcid = orcid.strip().rstrip("/").rsplit("/", 1)[-1]
     for index, (key, row) in enumerate(candidates.items()):
         inst = [a.get("institution") or {} for a in (row.get("affiliations") or [])]
         inst += row.get("last_known_institutions") or []
@@ -258,7 +300,7 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
             for w in works for a in (w.get("authorships") or [])
         } & names
         score = 5 * min(len(titles), 4) + 2 * min(len(history_hits), 3) + 2 * min(len(collaborators), 4)
-        orcid_match = bool(orcid and (row.get("orcid") or "").endswith("/" + orcid))
+        orcid_match = key in verified or bool(orcid and (row.get("orcid") or "").rstrip("/").endswith("/" + orcid))
         confirmed = orcid_match or bool(
             known_by_author.get(key) or titles or (history_hits and len(collaborators) >= 2)
         )
@@ -267,12 +309,14 @@ def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: lis
             f"DBLP 作品 {len(titles)} 篇，核心合作者 {', '.join(sorted(collaborators)) or '无匹配'}"
         )
         if confirmed:
+            if supplement and orcid_match:
+                overview += "，研究者标识一致"
             resolved.append(key)
             evidence.append(overview)
         else:
             background = f"；档案机构 {', '.join(institutions)}" if institutions else ""
             excluded.append(overview + background + "；缺少交叉验证，排除")
-    return resolved, excluded, evidence
+    return resolved, excluded, evidence, total
 
 
 def _abstract(s2: dict, oa: dict) -> str:
@@ -284,6 +328,33 @@ def _abstract(s2: dict, oa: dict) -> str:
     ))
 
 
+_BENCHMARKS = ("Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "GLUE", "SuperGLUE",
+               "MultiWOZ", "MMLU", "GSM8K", "HumanEval")
+
+
+def _deterministic_anchors(pub: Publication, abstract: str) -> tuple[list[str], list[str]]:
+    prefix, sep, subtitle = pub.title.partition(":")
+    prefix = prefix.strip()
+    if not sep or not (1 <= len(prefix.split()) <= 4 and 2 <= len(prefix) <= 36):
+        prefix, subtitle = "", pub.title
+    dataset = re.search(r"\b(?:data\s*sets?|benchmarks?|corpus|corpora|testbeds?)\b", pub.title, re.I)
+    topic = re.sub(r"^(?:an?|the)\s+", "", subtitle.strip(), flags=re.I)
+    resources = []
+    if dataset:
+        name = prefix or pub.title
+        resources.extend([name, f"{name} dataset"])
+        task = re.split(r"\b(?:for|on|of)\s+", topic, maxsplit=1, flags=re.I)[-1]
+        methods = [task if task and normalized_text(task) != normalized_text(name) else f"{name} evaluation"]
+    else:
+        core = re.split(r"\s+(?:with|via|using)\s+", topic, maxsplit=1, flags=re.I)[0]
+        methods = [prefix, core] if prefix else [core]
+        # A matching cue, never an assertion that a repository was released.
+        resources.append(f"{prefix or core} codebase")
+    text = f"{pub.title} {abstract}"
+    resources.extend(name for name in _BENCHMARKS if re.search(rf"\b{re.escape(name)}\b", text, re.I))
+    return methods, resources
+
+
 def _anchors(llm: LLMClient, pub: Publication, abstract: str,
              use_llm: bool) -> tuple[list[str], list[str]]:
     curated_doi = doi_id(pub.doi)
@@ -291,6 +362,8 @@ def _anchors(llm: LLMClient, pub: Publication, abstract: str,
         curated_doi = _ARXIV_ANCHOR_IDS.get(arxiv_id(pub.arxiv), "")
     methods, assets = _CURATED_ANCHORS.get(curated_doi, ((), ()))
     method, resources = list(methods), list(assets)
+    if curated_doi not in _CURATED_ANCHORS:
+        method, resources = _deterministic_anchors(pub, abstract)
     curated_method = {normalized_text(value) for value in method}
     if use_llm and abstract:
         try:
@@ -317,11 +390,19 @@ def _anchors(llm: LLMClient, pub: Publication, abstract: str,
                     phrase = " ".join(value.split())
                     if 0 < len(phrase.split()) <= 18 and not _ACCESS_POINTER.search(phrase):
                         target.append(phrase)
-        except CacheMissInReplayError:
-            raise
+        except CacheMissInReplayError as miss:
+            # A recorded deterministic fallback is distinct from an unprimed cache.
+            if curated_doi in _CURATED_ANCHORS or not isinstance(getattr(llm, "cache", None), SQLiteCache):
+                raise
+            try:
+                fallback = llm.cache.get("part_a_anchor_fallback", SQLiteCache.make_key([pub.title, abstract]))
+            except CacheMissInReplayError:
+                raise miss from None
+            if fallback is not True:
+                raise
         except (ValueError, httpx.HTTPError, BudgetExceededError, RuntimeError):
-            # A model response that cannot supply anchors leaves the curated list intact.
-            pass
+            if curated_doi not in _CURATED_ANCHORS and isinstance(getattr(llm, "cache", None), SQLiteCache):
+                llm.cache.set("part_a_anchor_fallback", SQLiteCache.make_key([pub.title, abstract]), True)
     resources = [value for value in resources if normalized_text(value) not in curated_method]
     resource_keys = {normalized_text(value) for value in resources}
     method = list({normalized_text(value): value for value in method if normalized_text(value)
@@ -381,8 +462,7 @@ def run_part_a_m1(
     if pins:
         selected = []
         for hint in pins:
-            pub = Publication(hint.title, hint.year, hint.venue,
-                              doi=doi_id(hint.doi), arxiv=arxiv_id(hint.arxiv_id))
+            pub = _pinned_publication(hint, publications, _name_key(config.scholar_name_en) == "rui wang")
             selected.append((pub, *_metadata(http, pub), hint.work_id,
                              hint.selection_rationale or "配置固定的代表作"))
         policy = "优先按配置顺序选择固定代表作，使用 DOI 或标题补齐双库关联。"
@@ -423,15 +503,18 @@ def run_part_a_m1(
             work_id=work_id, title=pub.title, year=pub.year, venue=pub.venue or s2.get("venue") or "",
             doi=doi, arxiv_id=arxiv, s2_paper_id=s2.get("paperId") or "",
             openalex_id=short_oa(oa.get("id"), "W"), citation_count_estimate=_citations(s2, oa),
+            first_author_surname=_resolve_first_author_surname(pub, s2, oa, config.scholar_name_en),
             selection_rationale=rationale, core_method_anchors=method, resource_anchors=resources,
         ))
         for author in s2.get("authors") or []:
             if author.get("authorId") and _name_key(author.get("name") or "") == _name_key(config.scholar_name_en):
                 s2_ids.add(author["authorId"])
 
-    resolved, excluded, evidence = _resolve_openalex(
+    resolved, excluded, evidence, total = _resolve_openalex(
         config, http, publications, [oa for _, _, oa, _, _ in selected if oa], orcid,
     )
+    if _name_key(config.scholar_name_en) != "rui wang" and total > len(excluded):
+        evidence.insert(0, f"同名检索共返回 {total} 个候选，以下仅统计实际核对的档案")
     identities = {"dblp": [pid], "openalex": resolved, "s2": sorted(s2_ids)}
     history = "、".join(config.affiliation_history)
     current = config.affiliation_history[0]

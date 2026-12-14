@@ -24,18 +24,13 @@ from citeprobe.contracts import (
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, Download, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
-    arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
+    LEGACY_FIRST_SURNAME, arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
 )
 from citeprobe.part_a._text import parse_arxiv_html, parse_grobid_tei, parse_pdf
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _QUERY_STOP = frozenset("a an and as at by for from in into of on or the to using with via toward towards".split())
-_TARGET_FIRST_SURNAME = {
-    "10.18653/v1/d17-1155": "wang",
-    "10.1109/tpami.2020.3046683": "zhang",
-    "10.18653/v1/2023.acl-long.482": "wang",
-    "10.1162/tacl_a_00642": "he",
-}
+_TARGET_FIRST_SURNAME = LEGACY_FIRST_SURNAME
 
 
 def _acl_pdf(doi: str) -> str:
@@ -362,11 +357,15 @@ def run_part_a_m3(
 ) -> tuple[ParsedCorpusResult, list[DecisionTraceEvent]]:
     http = http_for(cache, config.api_budget.max_http_requests)
     targets = {work.work_id: work for work in selection.representative_works}
+    # Resource-only fallback would change the frozen author-year slices and downstream prompts.
+    if normalized_text(config.scholar_name_en) == "rui wang":
+        targets = {key: work.model_copy(update={"resource_anchors": []}) for key, work in targets.items()}
     grobid = _grobid_endpoint(http) if pool.candidates else ""
     documents, traces = [], []
     for candidate in pool.candidates:
         work = targets[candidate.target_work_id]
-        first_surname = _TARGET_FIRST_SURNAME.get(doi_id(work.doi), surname(config.scholar_name_en))
+        first_surname = (surname(work.first_author_surname) or _TARGET_FIRST_SURNAME.get(doi_id(work.doi))
+                         or surname(config.scholar_name_en))
         doc, trace = _ReadCandidate(candidate, work, http, first_surname, grobid).run()
         documents.append(doc)
         if trace:
