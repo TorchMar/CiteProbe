@@ -10,6 +10,7 @@ import tempfile
 import tomllib
 from collections import Counter
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,6 +24,7 @@ from citeprobe.contracts import (
     WorkSelectionResult, load_scholar_config, read_json_model, read_jsonl_models, write_json_model,
 )
 from citeprobe.infra import CacheMissInReplayError, LLMClient, SQLiteCache
+from citeprobe.part_a._identity import arxiv_id, doi_id, normalized_text
 from citeprobe.part_a.pipeline import run_part_a
 
 _REQUIRED = (
@@ -44,12 +46,13 @@ _COUNTS = {
 _LABELS = {"security": "安全脱敏", "conservation": "统计与引句守恒",
            "deliverable": "交付物齐备性", "reproducibility": "离线复现"}
 _SECRET = re.compile(
-    r"(sk-|ghp_|github_pat_|hf_)[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+    r"(?<![A-Za-z0-9])(sk-|ghp_|github_pat_|hf_)[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 )
 _PRIVATE = re.compile(
-    r"(?:[A-Za-z]:)?[/\\]+(?:Users|home)[/\\]+[^/\\\s]+[/\\]"
-    r"|[A-Za-z]:[/\\][^\s\"'<>\x60]*[\u4e00-\u9fff][^\s\"'<>\x60]*[/\\]", re.I,
+    r"(?:[A-Za-z]:|(?<![\w./-]))[/\\]+(?:Users|home)[/\\]+[^/\\\s]+[/\\]"
+    r"|[A-Za-z]:(?:\\+|/(?!/))[^\s\"'<>\x60]*[\u4e00-\u9fff][^\s\"'<>\x60]*[/\\]", re.I,
 )
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\/")
 _TEXT = {".py", ".yaml", ".yml", ".md", ".html", ".json", ".jsonl", ".csv", ".toml", ".txt", ".js", ".css"}
 
 
@@ -103,6 +106,9 @@ def _inventory(root: Path, runs: list[Path]) -> dict[str, set[str]]:
             if path.suffix.lower() not in _TEXT and path != root / ".env.example":
                 continue
             content = path.read_text(encoding="utf-8-sig")
+            if path.suffix.lower() in {".json", ".jsonl"}:
+                # Scan JSON-escaped path separators and Unicode even in malformed records.
+                content = _JSON_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else "/", content)
             if hit := _SECRET.search(content):
                 issues["SEC-02"].add(f"{name} {hit.group(1) or '私钥'}***")
             if not path.is_relative_to(root / "docs") and _PRIVATE.search(content):
@@ -157,21 +163,37 @@ def _evidence(run: Path) -> list[EvidenceRecord]:
     return TypeAdapter(list[EvidenceRecord]).validate_json(_file(run, "evidence_table.json").read_bytes())
 
 
-def _conservation(run: Path, config: ScholarConfig | None) -> str:
+def _conservation(run: Path, config: ScholarConfig | None, evidence) -> str:
     coverage = read_json_model(_file(run, "coverage_stats.json"), CoverageStats)
     pool = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
     selection = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
-    records = _evidence(run)
+    records = evidence(run)
     _require(coverage.scholar_name_en == selection.scholar_name_en and
              (config is None or config.scholar_name_en == selection.scholar_name_en), "目标学者不一致")
     funnels = {f.target_work_id: f for f in pool.funnels}
     ids = list(funnels)
     _require(len(ids) == len(pool.funnels) and sorted(ids) == sorted(w.target_work_id for w in coverage.per_work)
              == sorted(w.work_id for w in selection.representative_works), "代表作编号重复或不一致")
-    candidates = {c.citing_work_id: c.target_work_id for c in pool.candidates}
+    if config and config.pinned_works:
+        pins = config.pinned_works[:config.max_representative_works]
+        _require(len(pins) == len(ids) and all(
+            pin.work_id == work.work_id and pin.year == work.year
+            and normalized_text(pin.title) == normalized_text(work.title)
+            and (not pin.doi or doi_id(pin.doi) == doi_id(work.doi))
+            and (not pin.arxiv_id or arxiv_id(pin.arxiv_id) == arxiv_id(work.arxiv_id))
+            for pin, work in zip(pins, selection.representative_works)
+        ), "代表作与指定配置不一致")
+    years = {w.work_id: w.year for w in selection.representative_works}
+    candidates = {c.citing_work_id: c for c in pool.candidates}
     _require(len(records) == len(pool.candidates) == len(candidates) == len({r.evidence_id for r in records})
-             == len({r.citing_work_id for r in records}) == sum(w.selected_for_fulltext for w in coverage.per_work)
-             and candidates == {r.citing_work_id: r.target_work_id for r in records}, "候选与证据未一一对应")
+             == sum(w.selected_for_fulltext for w in coverage.per_work)
+             and candidates.keys() == {r.citing_work_id for r in records}, "候选与证据未一一对应")
+    for row in records:
+        c = candidates[row.citing_work_id]
+        _require(c.target_work_id == row.target_work_id and c.target_work_year == years.get(row.target_work_id)
+                 and c.canonical_title == row.citing_title and c.year == row.citing_year
+                 and c.doi == row.doi and c.arxiv_id == row.arxiv_id and c.merged_versions == row.merged_versions,
+                 "施引论文或所引代表作与证据不一致")
     for work in coverage.per_work:
         work.validate_conservation()
         funnel = funnels[work.target_work_id]
@@ -186,10 +208,10 @@ def _conservation(run: Path, config: ScholarConfig | None) -> str:
     return f"核对代表作 {len(ids)} 篇，证据 {len(records)} 条"
 
 
-def _quotes(run: Path) -> str:
+def _quotes(run: Path, evidence) -> str:
     corpus = read_json_model(_file(run, "part_a/parsed_citations.json"), ParsedCorpusResult)
     docs = {d.citing_work_id: d for d in corpus.documents}
-    rows = _evidence(run)
+    rows = evidence(run)
     _require(len(docs) == len(corpus.documents) == len(rows) and set(docs) == {r.citing_work_id for r in rows},
              "解析文档与证据编号不一致")
     count = 0
@@ -197,17 +219,20 @@ def _quotes(run: Path) -> str:
         doc = docs[row.citing_work_id]
         verified = row.verification_status == VerificationStatus.Verified_FullText
         _require(doc.target_work_id == row.target_work_id and doc.has_fulltext == verified
-                 and doc.version_read == row.version_read, "全文状态或所读版本不一致")
+                 and doc.version_read == row.version_read
+                 and verified == (doc.version_read.source_tier != "L4_none")
+                 and verified == (doc.version_read.parser_engine != "none"), "全文状态或所读版本不一致")
         if not verified:
             _require(not row.mentions and not row.included_in_positive_impact
                      and row.citation_category == C.Unknown_No_FullText, "无全文记录存在越界判断")
         elif row.citation_category != C.Background_Mention:
             _require(row.mentions, "缺少实质判断的原文短引")
-        paragraphs = [(p.para_idx, " ".join(p.text.split())) for p in doc.paragraphs]
+        paragraphs = {p.para_idx: " ".join(p.text.split()) for p in doc.paragraphs}
+        _require(len(paragraphs) == len(doc.paragraphs), "段落编号重复，无法唯一定位")
         for mention in row.mentions:
             quote = " ".join(mention.verbatim_quote.split())
-            _require(quote and any(quote in text for idx, text in paragraphs
-                                   if mention.para_idx is None or mention.para_idx == idx), "原文短引无法回查")
+            texts = paragraphs.values() if mention.para_idx is None else [paragraphs.get(mention.para_idx, "")]
+            _require(quote and any(quote in text for text in texts), "原文短引无法回查")
             count += 1
         for author in row.notable_authors:
             url = urlsplit(author.verification_url)
@@ -217,36 +242,44 @@ def _quotes(run: Path) -> str:
     return f"逐段回查短引 {count} 条，均可定位"
 
 
-def _audit(run: Path) -> str:
+def _audit(run: Path, config: ScholarConfig | None) -> str:
     audit = read_json_model(_file(run, "audit_report.json"), AuditReport)
     _require(audit.passed and not any(v.severity == "error" for v in audit.violations), "克制审计未通过")
     for prefix in ("", "part_a/"):
         for name, model in _EXTENSIONS.items():
             path = run / (prefix + name)
             if path.exists() or _link(path):
-                read_json_model(_file(run, prefix + name), model)
+                result = read_json_model(_file(run, prefix + name), model)
+                if config and isinstance(result, EcosystemImpactResult):
+                    _require(result.scholar_name_en == config.scholar_name_en, "生态指标所用学者不一致")
     return "克制审计及已有扩展评测通过"
 
 
 def _deliverables(run: Path) -> str:
-    for name in _REQUIRED:
-        _require(_file(run, name).read_bytes().strip(), f"文件内容为空 {name}")
+    files = {name: _file(run, name) for name in _REQUIRED}
+    for name, path in files.items():
+        with path.open("rb") as stream:
+            _require(any(chunk.strip() for chunk in iter(lambda: stream.read(8192), b"")), f"文件内容为空 {name}")
     for name in ("decision_trace.jsonl", "part_a/part_a_traces.jsonl"):
-        events = read_jsonl_models(_file(run, name), DecisionTraceEvent)
-        _require(events and all(all(field.strip() for field in (
-            e.observed_gap, e.action_taken, e.action_result, e.conclusion_delta
-        )) for e in events), "决策轨迹缺少必要信息")
+        events = read_jsonl_models(files[name], DecisionTraceEvent)
+        _require(events and len(events) == len({e.trace_id for e in events}) and all(all(field.strip() for field in (
+            e.trace_id, e.observed_gap, e.action_taken, e.action_result, e.conclusion_delta
+        )) for e in events), "决策轨迹编号重复或缺少必要信息")
     return "十一项产物齐备，决策轨迹完整"
 
 
 def _dashboard(run: Path, root: Path) -> str:
     html = _file(run, "survey_report.html").read_text(encoding="utf-8")
     page = BeautifulSoup(html, "html.parser")
-    _require(html.strip() and not page.select('script[src], link[rel~="stylesheet" i][href]'),
-             "看板包含外部脚本或样式引用，或内容为空")
-    for style in page.find_all("style"):
-        _require(not re.search(r"@import|url\(\s*['\"]?(?:https?:)?//", style.get_text(), re.I),
-                 "看板样式依赖外部资源")
+    # Navigation to evidence is fine. Rendering the dashboard must work offline.
+    _require(html.strip(), "看板内容为空")
+    for tag, attr in (("[src]", "src"), ("[poster]", "poster"), ("object[data]", "data"),
+                      ('link[rel~="stylesheet" i][href], image[href], use[href]', "href")):
+        for node in page.select(tag):
+            _require(node[attr].strip().lower().startswith(("data:", "#")), "看板依赖外部资源")
+    styles = [s.get_text() for s in page.find_all("style")] + [s["style"] for s in page.select("[style]")]
+    for css in styles:
+        _require(not re.search(r"@import|url\((?!\s*['\"]?(?:data:|#))", css, re.I), "看板样式依赖外部资源")
     for name in ("wang_rui_mvp", "wang_rui_full", "chen_lu_smoke"):
         load_scholar_config(_file(root, f"configs/{name}.yaml"))
     data = json.loads(_file(root, "data/fellows_snapshot_seed.json").read_bytes())
@@ -287,13 +320,20 @@ def _replay(run: Path, config: ScholarConfig, db: Path) -> str:
         paths = run_part_a(config=config, out_dir=tmp / "part_a", cache=cache, llm=llm)
         expected = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
         observed = read_json_model(paths["representative_works"], WorkSelectionResult)
-        _require([w.work_id for w in expected.representative_works] ==
-                 [w.work_id for w in observed.representative_works], "重放代表作编号不一致")
+        _require(expected.scholar_name_en == observed.scholar_name_en == config.scholar_name_en and
+                 len(expected.representative_works) == len(observed.representative_works), "重放学者或代表作数量不一致")
+        for old, new in zip(expected.representative_works, observed.representative_works):
+            # Frozen selections from before stage four lack the optional surname.
+            exclude = set() if old.first_author_surname else {"first_author_surname"}
+            _require(old.model_dump(exclude=exclude) == new.model_dump(exclude=exclude), "重放代表作内容或顺序不一致")
         before = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
         after = read_json_model(paths["citing_candidates"], CandidatePoolResult)
         _require(before.funnels == after.funnels, "重放漏斗不一致")
         _require(before.candidates == after.candidates, "重放施引候选或顺序不一致")
-    return "离线重放的代表作编号、漏斗和候选一致"
+        original = read_json_model(_file(run, "part_a/parsed_citations.json"), ParsedCorpusResult)
+        replayed = read_json_model(paths["parsed_citations"], ParsedCorpusResult)
+        _require(original == replayed, "重放正文、切片或版本不一致")
+    return "离线重放的代表作、漏斗、候选和正文切片一致"
 
 
 def _check(key: str, category: str, path: str, fn, *args) -> ReleaseCheckItem:
@@ -364,13 +404,14 @@ def run_release_check(
     targets = [_label(run.resolve(), root) for run, _ in runs]
     checks = _security(root, [r for r, _ in runs])
     checks.append(_check("REP-01", "reproducibility", "", _health, root, db))
+    evidence = lru_cache(maxsize=1)(_evidence)  # Share only within this check, never across runs.
     for index, (run, cfg) in enumerate(runs):
         name = targets[index]
         suffix = "-SMOKE" if index else ""
         checks.extend([
-            _check("CON-01" + suffix, "conservation", name, _conservation, run, cfg),
-            _check("CON-02" + suffix, "conservation", name, _quotes, run),
-            _check("CON-03" + suffix, "conservation", name, _audit, run),
+            _check("CON-01" + suffix, "conservation", name, _conservation, run, cfg, evidence),
+            _check("CON-02" + suffix, "conservation", name, _quotes, run, evidence),
+            _check("CON-03" + suffix, "conservation", name, _audit, run, cfg),
             _check("DEL-01" + suffix, "deliverable", name, _deliverables, run),
             _check("DEL-02" + suffix, "deliverable", name, _dashboard, run, root),
         ])

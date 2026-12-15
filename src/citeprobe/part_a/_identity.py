@@ -12,6 +12,9 @@ LEGACY_FIRST_SURNAME = {
     "10.1162/tacl_a_00642": "he",
 }
 
+BENCHMARKS = ("Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "GLUE", "SuperGLUE",
+               "MultiWOZ", "MMLU", "GSM8K", "HumanEval")
+
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
 _ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"
 
@@ -21,9 +24,20 @@ def normalized_text(value: str) -> str:
     return " ".join(words)
 
 
+def name_key(name: str) -> str:
+    return " ".join(sorted(word for word in normalized_text(name).split() if not word.isdecimal()))
+
+
+def citation_surname(name: str) -> str:
+    # Keep compound names intact without changing historical title/author deduplication.
+    parts = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", unicodedata.normalize("NFKC", name.split(",")[0]))
+    return parts[-1].casefold() if parts else ""
+
+
 def specific_resource(value: str) -> bool:
     return len(value.strip()) >= 4 and (len(value.split()) >= 2 or bool(re.search(r"[A-Z0-9]", value))) and (
-        normalized_text(value) not in {"dataset", "datasets", "benchmark", "codebase", "corpus", "test set"}
+        normalized_text(value) not in {"dataset", "datasets", "benchmark", "codebase", "corpus", "test set",
+                                       "training data", "test data", "evaluation data", "source code"}
     )
 
 

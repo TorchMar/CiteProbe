@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from bs4 import BeautifulSoup, Tag
 
 from citeprobe.contracts import CitationAnchorSlice, DocParagraph, RepresentativeWork
-from citeprobe.part_a._identity import normalized_text, specific_resource, surname
+from citeprobe.part_a._identity import citation_surname, normalized_text, specific_resource
 
 _STOP = set("a an and as at by for from in into of on or the to using with".split())
 _REFERENCE_HEADING = re.compile(
@@ -90,13 +90,17 @@ def _matches_reference(text: str, work: RepresentativeWork) -> bool:
 
 
 def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str):
-    family = default_surname or surname(work.first_author_surname)
+    family = default_surname or citation_surname(work.first_author_surname)
     labels = {str(year) for year in _citation_years(work)}
     if bibliography:
         entry = _NUMERIC_ENTRY.sub("", bibliography)
-        lead = re.split(r"\b(?:19|20)\d\d[a-z]?\b|,|;", entry, maxsplit=1)[0]
+        if re.match(r"\s*(?:and\b|&)", entry, re.I):
+            # A clipped bibliography can start at the last coauthor. Its year alone
+            # cannot disambiguate two references to a common surname.
+            return None
+        lead = re.split(r"\b(?:19|20)\d\d[a-z]?\b|[,;&]|\s+(?:and|et al\b)\s*", entry, maxsplit=1)[0]
         if re.match(r"^[^.\d]+(?:\s+[^\d]+){0,3}$", lead.strip()) and len(lead.split()) <= 5:
-            family = surname(lead) or family
+            family = family or citation_surname(lead)
         elif initial := re.match(r"^(?:[A-Z]\.(?:-[A-Z]\.)?\s*)+([^\W\d_]+(?:-[^\W\d_]+)?)", entry):
             family = initial.group(1)
         printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.I)
@@ -209,10 +213,24 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
                     anchors.setdefault(marker, reference)
         for marker, reference in anchors.items():
             _append_slice(paragraph, marker, reference, slices, document_id)
-        if not anchors and not any(ref.get("target") for ref in refs):
+        if anchors:
+            return
+        linked = [ref for ref in refs if ref.get("target")]
+        if not linked:
             fallback_paragraphs.append(paragraph)
-            if author_year and (match := author_year.search(text)):
-                _append_slice(paragraph, match[0], primary_reference, slices, document_id)
+        elif not work.first_author_surname:
+            # A scholar-name fallback cannot disambiguate a mixed citation paragraph.
+            return
+        elif author_year:
+            # The original paragraph is already stored. Mask only the linked spans,
+            # preserving each following tail so plain author-year citations remain visible.
+            for ref in linked:
+                tail = ref.tail
+                ref.clear()
+                ref.text, ref.tail = " | ", tail
+            text = _clean("".join(node.itertext()))
+        if author_year and (match := author_year.search(text)):
+            _append_slice(paragraph, match[0], primary_reference, slices, document_id)
 
     read(body, "")
     if not slices:
@@ -266,19 +284,27 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
             continue
         paragraph = DocParagraph(para_idx=len(paragraphs), section_title=section, text=text)
         paragraphs.append(paragraph)
-        links = node.select("a[href], cite, bibref, [data-bibref]")
+        links = [(link, keys) for link in node.select("a[href], cite, bibref, [data-bibref]")
+                 if (keys := _bib_keys(link))]
         anchors: dict[str, str] = {}
-        for link in links:
-            for key in sorted(_bib_keys(link) & matched.keys()):
+        for link, keys in links:
+            for key in sorted(keys & matched.keys()):
                 anchor = _clean(link.get_text()) or key
                 anchors.setdefault(anchor, matched[key])
         if anchors:
             for anchor, entry in anchors.items():
                 _append_slice(paragraph, anchor, entry, slices, document_id)
-        elif not any(_bib_keys(link) for link in links):
+            continue
+        if not links:
             fallback_paragraphs.append(paragraph)
-            if author_year and (match := author_year.search(text)):
-                _append_slice(paragraph, match[0], fallback_bib, slices, document_id)
+        elif not work.first_author_surname:
+            continue
+        elif author_year:
+            for link, _ in links:
+                link.replace_with(" | ")
+            text = _clean(node.get_text())
+        if author_year and (match := author_year.search(text)):
+            _append_slice(paragraph, match[0], fallback_bib, slices, document_id)
     if not slices:
         for paragraph in fallback_paragraphs:
             _append_slice(paragraph, _fallback_anchor(paragraph.text, work), fallback_bib, slices, document_id)

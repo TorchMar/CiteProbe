@@ -21,7 +21,7 @@ from citeprobe.part_a.citation_collector import _RESOURCES, _resource_pattern_fo
 from citeprobe.part_a.fulltext_slicer import run_part_a_m3
 from citeprobe.part_a.release_checker import run_release_check
 from citeprobe.part_a.scholar_profiler import (
-    Publication, _anchors, _resolve_first_author_surname, run_part_a_m1,
+    Publication, _anchors, _metadata, _pinned_publication, _resolve_first_author_surname, run_part_a_m1,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,11 +37,13 @@ class ScholarTests(unittest.TestCase):
         self.cache = SQLiteCache(Path(tmp.name) / "test.sqlite3")
         self.urls = []
 
-    def profile(self, config=CHEN, outside=False):
+    def profile(self, config=CHEN, outside=False, conflicting=False):
         work = config.pinned_works[0]
         name = config.scholar_name_en
         orcid = "https://orcid.org/" + config.disambiguation_ids.orcid
         author = {"id": "A5100605099", "display_name": name}
+        if conflicting:
+            author["orcid"] = "https://orcid.org/0000-0002-1825-0097"
         authors = ["Ruisheng Cao", "Lu Chen 0002", "Zhi Chen", "Yanbin Zhao", "Su Zhu", "Kai Yu"]
         if config == WANG:
             authors = ["Yiming Wang", "Rui Wang 0015"]
@@ -56,7 +58,7 @@ class ScholarTests(unittest.TestCase):
                 return httpx.Response(200, text=xml)
             if url.path.endswith("/authors") and url.params.get("filter"):
                 return httpx.Response(200, json={"results": [
-                    {"id": "A5100605093", "orcid": orcid + "/"},
+                    {"id": "A5100605093", "orcid": config.disambiguation_ids.orcid if conflicting else orcid + "/"},
                     {"id": "A45", "orcid": "https://orcid.org/other"},
                 ]})
             if url.path.endswith("/authors"):
@@ -94,6 +96,24 @@ class ScholarTests(unittest.TestCase):
         self.assertIn("A5100605099", selection.resolved_author_ids["openalex"])
         self.assertEqual(sum(u.path.endswith("/authors/A5100605099") for u in self.urls), 1)
 
+    def test_conflicting_orcid_overrides_same_name_and_work(self):
+        selection, traces = self.profile(conflicting=True)
+        self.assertIn("保留论文记录，排除个人档案", traces[0].action_result)
+        self.assertIn("A5100605099", traces[0].action_result)
+        self.assertEqual(selection.resolved_author_ids["openalex"], ["A5100605093"])
+        self.assertTrue(any("A5100605099" in row and "标识" in row for row in selection.excluded_homonyms))
+
+    def test_title_match_cannot_override_conflicting_doi(self):
+        hint = CHEN.pinned_works[0]
+        wrong = Publication(hint.title, hint.year, "ACL", authors=("Wrong Name",), doi="10.1234/other")
+        pinned = _pinned_publication(hint, [wrong], False)
+        self.assertFalse(pinned.authors)
+        http = Mock()
+        http.json.side_effect = lambda _, url, params: (
+            {"data": [{"title": hint.title, "externalIds": {"DOI": wrong.doi}}]} if url.endswith("/match") else {}
+        )
+        self.assertEqual(_metadata(http, pinned), ({}, {}))
+
     def test_wang_no_supplement_or_sampling_drift(self):
         selection, _ = self.profile(WANG)
         work = selection.representative_works[0]
@@ -113,6 +133,31 @@ class ScholarTests(unittest.TestCase):
         s2 = {"authors": [{"name": "Rui Wang 0015"}]}
         self.assertEqual(_resolve_first_author_surname(pub, s2, oa, "Lu Chen"), "wang")
         self.assertEqual(_resolve_first_author_surname(pub, {}, {}, "Lu Chen 0002"), "chen")
+
+    def test_arxiv_alias_of_conference_paper_is_valid(self):
+        hint = CHEN.pinned_works[0]
+        paper = _pinned_publication(hint, [], False)
+        preprint = {"externalIds": {"DOI": "10.48550/arXiv." + hint.arxiv_id, "ArXiv": hint.arxiv_id}}
+        http = Mock()
+        http.json.side_effect = [preprint, {"doi": hint.doi}]
+        self.assertEqual(_metadata(http, paper)[0], preprint)
+        self.assertEqual(http.json.call_count, 2)
+
+    def test_compound_surname_and_two_author_byline(self):
+        pub = Publication("Title", 2021, "ACL", authors=("R.-S. Cao-Yu 0002",))
+        self.assertEqual(_resolve_first_author_surname(pub, {}, {}, "Lu Chen"), "cao-yu")
+        work = self.profile()[0].representative_works[0]
+        pattern = _author_year_pattern(work, "Ruisheng Cao and Lu Chen. 2021. LGESQL.", "cao")
+        self.assertRegex("Cao et al., 2021", pattern)
+        self.assertNotRegex("Chen et al., 2021", pattern)
+        self.assertIsNone(_author_year_pattern(work, "and Lu Chen. 2021. LGESQL.", "cao"))
+
+    def test_model_evaluated_on_benchmark_is_not_a_dataset(self):
+        pub = Publication("SQLNet: A Model Evaluated on the Spider Benchmark", 2021, "ACL")
+        methods, resources = _anchors(Mock(), pub, "", False)
+        self.assertIn("SQLNet", methods)
+        self.assertIn("Spider", resources)
+        self.assertNotIn("SQLNet", resources)
 
     def test_anchors_without_abstract_and_with_conflicting_llm(self):
         pub = Publication(CHEN.pinned_works[0].title, 2021, "ACL")
@@ -162,9 +207,23 @@ class ScholarTests(unittest.TestCase):
             corpus, _ = run_part_a_m3(CHEN, selection, pool, self.cache)
             self.assertEqual(corpus.documents[0].initial_slices[0].anchor_text, "Cao et al. (2021)")
 
+    def test_unrelated_links_do_not_hide_unlinked_citations(self):
+        work = self.profile()[0].representative_works[0]
+        for parser, wrapper, linked in [
+            (parse_arxiv_html, "<article><section><p>{}</p></section></article>", "<a href='#bib.b2'>{}</a>"),
+            (parse_grobid_tei, "<TEI xmlns='http://www.tei-c.org/ns/1.0'><text><body><p>{}</p></body></text></TEI>",
+             "<ref type='bibr' target='#b2'>{}</ref>"),
+        ]:
+            with self.subTest(parser=parser.__name__):
+                cite = "Cao et al. (2021)"
+                html = wrapper.format(f"We compare {cite} with {linked.format('[2]')}.")
+                self.assertEqual([s.anchor_text for s in parser(html.encode(), work, "W1-C01")[1]], [cite])
+                hidden = wrapper.format(f"We compare against {linked.format(cite)}.")
+                self.assertFalse(parser(hidden.encode(), work, "W1-C01")[1])
+
     def test_only_recorded_anchor_fallback_can_be_replayed(self):
         pub = Publication(CHEN.pinned_works[0].title, 2021, "ACL")
-        model = Mock(cache=self.cache)
+        model = Mock(cache=self.cache, base_url="https://example.org", fast_model="original-model")
         model.chat_json.side_effect = RuntimeError("service unavailable")
         expected = _anchors(model, pub, "Spider", True)
         model.cache = SQLiteCache(self.cache.db_path, replay_only=True)
@@ -172,6 +231,18 @@ class ScholarTests(unittest.TestCase):
         self.assertEqual(_anchors(model, pub, "Spider", True), expected)
         with self.assertRaises(CacheMissInReplayError):
             _anchors(model, pub, "Unrelated abstract", True)
+        model.fast_model = "different-model"
+        with self.assertRaises(CacheMissInReplayError):
+            _anchors(model, pub, "Spider", True)
+        model.fast_model = "original-model"
+        model.cache = self.cache
+        model.chat_json.side_effect = None
+        model.chat_json.return_value = {"core_method_anchors": ["Example"]}
+        self.assertIn("Example", _anchors(model, pub, "Spider", True)[0])
+        model.cache = SQLiteCache(self.cache.db_path, replay_only=True)
+        model.chat_json.side_effect = CacheMissInReplayError("llm_chat")
+        with self.assertRaises(CacheMissInReplayError):
+            _anchors(model, pub, "Spider", True)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -250,6 +321,44 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn(secret, content)
             self.assertNotIn("TestStudent", content)
 
+    def test_public_urls_and_local_paths_in_json(self):
+        self.write("public.json", {"url": "https://example.org/users/author/论文/1",
+                                   "title": "task-classification-benchmark"})
+        self.check()
+        private = "E:" + "/文档/文件"
+        (self.run_dir / "private.json").write_text(json.dumps({"source": private}), encoding="utf-8")
+        self.check("SEC-03")
+
+    def test_wrong_publication_and_mismatched_evidence(self):
+        for name, field in [("part_a/representative_works.json", "representative_works"),
+                            ("evidence_table.json", None)]:
+            with self.subTest(name=name):
+                path = self.run_dir / name
+                original = path.read_bytes()
+                data = json.loads(original)
+                (data[field] if field else data)[0]["doi"] = "10.1234/other"
+                self.write(name, data)
+                self.check("CON-01")
+                path.write_bytes(original)
+
+    def test_duplicate_paragraph_number(self):
+        path = "part_a/parsed_citations.json"
+        data = json.loads((self.run_dir / path).read_bytes())
+        paragraphs = data["documents"][0]["paragraphs"]
+        paragraphs.append({**paragraphs[0], "text": "conflicting paragraph"})
+        self.write(path, data)
+        self.check("CON-02")
+
+    def test_external_dashboard_assets_and_duplicate_trace(self):
+        path = self.run_dir / "survey_report.html"
+        path.write_text('<a href="https://example.org/source">来源</a><img src="data:image/png;base64,AA==">',
+                        encoding="utf-8")
+        self.check()
+        path.write_text('<img src="//example.org/image.png">', encoding="utf-8")
+        trace = self.run_dir / "decision_trace.jsonl"
+        trace.write_bytes(trace.read_bytes() + b"\n" + trace.read_bytes())
+        self.check("DEL-01", "DEL-02")
+
     def test_invalid_quote_and_counter(self):
         record = json.loads((self.run_dir / "evidence_table.json").read_bytes())[0]
         record["mentions"][0]["verbatim_quote"] = "invented sentence that never occurred"
@@ -259,6 +368,11 @@ class ReleaseTests(unittest.TestCase):
         stats["per_work"][0]["raw_citation_records"] += 1
         self.write("coverage_stats.json", stats)
         self.check("CON-01", "CON-02")
+
+    def test_ecosystem_must_belong_to_target_scholar(self):
+        self.write("part_a/ecosystem_impact.json", dict(scholar_name_zh=CHEN.scholar_name_zh,
+                                                       scholar_name_en=CHEN.scholar_name_en))
+        self.check("CON-03")
 
     def test_invalid_audit_and_missing_deliverables(self):
         self.write("part_a/ablation_metrics.json", {})
@@ -274,13 +388,28 @@ class ReleaseTests(unittest.TestCase):
             send.assert_not_called()
         self.assertIn("part_a_http_dblp", report.checks[-1].detail)
 
+    def test_replay_compares_work_identity_and_paragraphs(self):
+        original = {k: self.run_dir / "part_a" / (k + ".json")
+                    for k in ("representative_works", "citing_candidates", "parsed_citations")}
+        for key in ("representative_works", "parsed_citations"):
+            with self.subTest(key=key):
+                data = json.loads(original[key].read_bytes())
+                if key == "representative_works":
+                    data[key][0]["title"] = "Another paper"
+                else:
+                    data["documents"][0]["paragraphs"][0]["text"] = "Different text"
+                self.write("changed.json", data)
+                changed = {**original, key: self.run_dir / "changed.json"}
+                with patch("citeprobe.part_a.release_checker.run_part_a", return_value=changed):
+                    self.check("REP-02", verify_replay=True)
+
     def test_replay_uses_disposable_copy_and_checks_smoke(self):
         def replay(config, out_dir, cache, llm):
             self.assertIs(cache, llm.cache)
             self.assertTrue(cache.replay_only)
             self.assertNotEqual(cache.db_path, self.cache.db_path)
             return {k: self.run_dir / "part_a" / (k + ".json")
-                    for k in ("representative_works", "citing_candidates")}
+                    for k in ("representative_works", "citing_candidates", "parsed_citations")}
         smoke = self.root / "runs/smoke"
         shutil.copytree(self.run_dir, smoke)
         with patch("citeprobe.part_a.release_checker.run_part_a", side_effect=replay) as runner:

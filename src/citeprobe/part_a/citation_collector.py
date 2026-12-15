@@ -23,7 +23,8 @@ from citeprobe.contracts import (
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
-    arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, specific_resource, surname, token_overlap,
+    BENCHMARKS, arxiv_id, doi_id, is_preprint_location, name_key, normalized_text, short_oa,
+    specific_resource, surname, token_overlap,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -501,12 +502,11 @@ def _prestige(row: _Citation) -> tuple[int, int]:
 
 
 def _resource_pattern_for_work(work: RepresentativeWork, scholar_name_en: str) -> re.Pattern[str]:
-    if sorted(normalized_text(scholar_name_en).split()) == ["rui", "wang"]:
+    if name_key(scholar_name_en) == "rui wang":
         return _RESOURCES
-    terms = ["corpora", "corpus", "leaderboard", "codebase", "spider", "wikisql", "cosql", "sparc",
-             "squad", "glue", "superglue", "multiwoz"]
+    terms = ["corpora", "corpus", "leaderboard", "codebase", *BENCHMARKS]
     terms.extend(a.strip() for a in work.resource_anchors if specific_resource(a))
-    extra = "|".join(map(re.escape, terms))
+    extra = "|".join(map(re.escape, dict.fromkeys(terms)))
     return re.compile(rf"{_RESOURCES.pattern}|(?<!\w)(?:{extra})(?!\w)", re.I)
 
 
