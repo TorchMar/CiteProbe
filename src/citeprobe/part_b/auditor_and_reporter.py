@@ -36,10 +36,12 @@ from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.part_b.dashboard import (
     ROLE_LABELS,
+    build_report_reconciliation_pack,
     detect_coauthor_overlap,
     ecosystem_markdown,
     independence_statement,
     render_dashboard,
+    _name_keys,
 )
 from citeprobe.part_b.prestige_verifier import _name_pattern
 
@@ -181,6 +183,8 @@ class RestraintAuditor:
         ecosystem: EcosystemImpactResult | None = None,
         human_audit: HumanAuditDiffResult | None = None,
         ablation: AblationBenchmarkResult | None = None,
+        config: ScholarConfig | None = None,
+        pool: CandidatePoolResult | None = None,
     ) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         violations += self._audit_tag(report_text, evidence_records)
@@ -190,10 +194,43 @@ class RestraintAuditor:
         violations += self._audit_resource(report_text, evidence_records)
         violations += self._audit_cn_paren(report_text)
         violations += self._audit_ecosystem(report_text, ecosystem)
+        if config is not None and pool is not None:
+            violations += self._audit_independence(report_text, evidence_records, config, pool)
         if (ecosystem and ecosystem.artifacts) or human_audit or ablation:
             extension = ecosystem_markdown(ecosystem, human_audit, ablation)
             violations += self._audit_hype(extension)
             violations += self._audit_cn_paren(extension)
+        return violations
+
+    def _audit_independence(
+        self,
+        report_text: str,
+        evidence_records: list[EvidenceRecord],
+        config: ScholarConfig,
+        pool: CandidatePoolResult,
+    ) -> list[AuditViolation]:
+        overlaps = detect_coauthor_overlap(config, pool)
+        positive_sections = _sections_named(report_text, "正向实质学术影响核查结论")
+        disclosure_terms = ("延续", "合著", "合作团队", "共同署名", "参与署名", "联合团队", "课题组延续")
+        violations: list[AuditViolation] = []
+        for record in evidence_records:
+            if not record.included_in_positive_impact or not overlaps.get(record.citing_work_id):
+                continue
+            tagged_sentences = [
+                sentence
+                for section in positive_sections
+                for sentence in re.split(r"(?<=[。！？!?])\s*|\n", section)
+                if f"[{record.evidence_id}]" in sentence
+            ]
+            if not tagged_sentences or not any(
+                term in sentence for sentence in tagged_sentences for term in disclosure_terms
+            ):
+                violations.append(AuditViolation(
+                    rule_id="AUD-INDEPENDENCE",
+                    severity="error",
+                    location=record.evidence_id,
+                    message="合著延续性正向证据必须在引用所在句披露合作关系。",
+                ))
         return violations
 
     def _audit_ecosystem(
@@ -426,10 +463,34 @@ _REPORT_AUDIT_RULES = (
     "「#### 正向实质学术影响核查结论」小节内引用。"
     "严禁在该小节引用任何 Resource_Reuse_Only 证据标签，须将此类标签单列于"
     "「#### 配套资源复用独立说明」。"
+    "凡来源独立性标记为含目标学者或合作团队的正向证据，在正文中必须明确写明系目标学者参与合著或合作团队的延续性工作，"
+    "严禁将目标学者本人或核心合作者表述为独立外部团队背书。"
 )
 
 
-def _actor_phrase(record: EvidenceRecord) -> str:
+def _actor_phrase(
+    record: EvidenceRecord,
+    config: ScholarConfig | None = None,
+    pool: CandidatePoolResult | None = None,
+) -> str:
+    overlap = (
+        detect_coauthor_overlap(config, pool).get(record.citing_work_id, [])
+        if config is not None and pool is not None else []
+    )
+    if overlap:
+        internal_keys: set[str] = set()
+        for internal_name in [config.scholar_name_en, *config.core_coauthors]:
+            internal_keys.update(_name_keys(internal_name))
+        external_notable = next(
+            (
+                author for author in record.notable_authors
+                if not internal_keys.intersection(_name_keys(author.name))
+            ),
+            None,
+        )
+        if external_notable is not None:
+            return f"{config.scholar_name_zh}与{external_notable.name}联合团队在延续性工作"
+        return f"{config.scholar_name_zh}所在合作团队在延续性工作"
     for na in record.notable_authors:
         if na.team_phrasing_required:
             return f"{na.name} 所在团队"
@@ -444,7 +505,8 @@ _CATEGORY_VERB = {
 
 
 def _deterministic_section(
-    work, breakdown: WorkCoverageBreakdown, records: list[EvidenceRecord]
+    work, breakdown: WorkCoverageBreakdown, records: list[EvidenceRecord],
+    config: ScholarConfig | None = None, pool: CandidatePoolResult | None = None,
 ) -> str:
     work_records = [r for r in records if r.target_work_id == work.work_id]
     pos_records = [r for r in work_records if r.included_in_positive_impact]
@@ -465,7 +527,7 @@ def _deterministic_section(
     lines.append("#### 正向实质学术影响核查结论")
     if pos_records:
         for r in pos_records:
-            actor = _actor_phrase(r)
+            actor = _actor_phrase(r, config, pool)
             verb = _CATEGORY_VERB[r.citation_category]
             lines.append(f"- {actor}在《{r.citing_title}》中{verb} [{r.evidence_id}]。")
     else:
@@ -508,7 +570,15 @@ def _llm_report_section(
     work,
     breakdown: WorkCoverageBreakdown,
     records: list[EvidenceRecord],
+    config: ScholarConfig | None = None,
+    pool: CandidatePoolResult | None = None,
 ) -> str:
+    overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
+    candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
+    internal_keys: set[str] = set()
+    if config:
+        for name in [config.scholar_name_en, *config.core_coauthors]:
+            internal_keys.update(_name_keys(name))
     evidence_cards = [
         {
             "evidence_id": r.evidence_id,
@@ -518,6 +588,13 @@ def _llm_report_section(
             "rationale": r.decision_rationale,
             "secondary_positive_evaluation": r.secondary_positive_evaluation,
             "version_read": r.version_read.version_label,
+            "source_independence": (
+                "含目标学者或合作团队" if overlap_by_work.get(r.citing_work_id)
+                else "独立第三方"
+                if candidates_by_work.get(r.citing_work_id) and candidates_by_work[r.citing_work_id].authors
+                else "待核验"
+            ),
+            "overlapping_coauthors": overlap_by_work.get(r.citing_work_id, []),
             "mentions": [
                 {"section_title": m.section_title, "verbatim_quote": m.verbatim_quote}
                 for m in r.mentions
@@ -528,6 +605,7 @@ def _llm_report_section(
                     "role": na.author_role.value,
                     "title": na.honor_title,
                     "team_phrasing_required": na.team_phrasing_required,
+                    "is_target_or_core_coauthor": bool(internal_keys.intersection(_name_keys(na.name))),
                 }
                 for na in r.notable_authors
             ],
@@ -584,14 +662,16 @@ def _generate_report_body(
     selection: WorkSelectionResult,
     records: list[EvidenceRecord],
     stats: CoverageStats,
+    config: ScholarConfig | None = None,
+    pool: CandidatePoolResult | None = None,
 ) -> str:
     breakdown_by_work = {b.target_work_id: b for b in stats.per_work}
     sections: list[str] = []
     for work in selection.representative_works:
         breakdown = breakdown_by_work[work.work_id]
-        section = _llm_report_section(llm, work, breakdown, records)
+        section = _llm_report_section(llm, work, breakdown, records, config, pool)
         if not section:
-            section = _deterministic_section(work, breakdown, records)
+            section = _deterministic_section(work, breakdown, records, config, pool)
         sections.append(section)
     return "\n\n".join(sections)
 
@@ -824,10 +904,10 @@ def run_part_b_m5(
     stats = _compute_coverage_stats(selection, pool, evidence_records)
 
     auditor = RestraintAuditor(corpus_store)
-    report_body = _generate_report_body(llm, selection, evidence_records, stats)
+    report_body = _generate_report_body(llm, selection, evidence_records, stats, config, pool)
 
     # Only LLM report_body violations should trigger LLM _revise_report rounds.
-    body_violations = auditor.audit(report_body, evidence_records, ecosystem)
+    body_violations = auditor.audit(report_body, evidence_records, ecosystem, config=config, pool=pool)
     revision_rounds = 0
     while body_violations and revision_rounds < 2:
         revised = _revise_report(llm, report_body, body_violations)
@@ -835,7 +915,7 @@ def run_part_b_m5(
             break
         report_body = revised
         revision_rounds += 1
-        body_violations = auditor.audit(report_body, evidence_records, ecosystem)
+        body_violations = auditor.audit(report_body, evidence_records, ecosystem, config=config, pool=pool)
 
     if any(v.severity == "error" for v in body_violations):
         headings = list(re.finditer(r"^###\s+(W\d+)\b[^\n]*", report_body, re.MULTILINE))
@@ -852,14 +932,14 @@ def run_part_b_m5(
             section = generated.get(work.work_id, "")
             if not section or any(
                 v.severity == "error"
-                for v in auditor.audit(section, work_records, ecosystem)
+                for v in auditor.audit(section, work_records, ecosystem, config=config, pool=pool)
             ):
-                section = _deterministic_section(work, breakdowns[work.work_id], work_records)
+                section = _deterministic_section(work, breakdowns[work.work_id], work_records, config, pool)
             sections.append(section)
         report_body = "\n\n".join(sections)
 
     violations = auditor.audit(
-        report_body, evidence_records, ecosystem, human_audit, ablation
+        report_body, evidence_records, ecosystem, human_audit, ablation, config, pool
     )
     errors = [v for v in violations if v.severity == "error"]
     audit_report = AuditReport(
@@ -890,12 +970,23 @@ def run_part_b_m5(
         audit_report,
     )
 
+    from citeprobe.part_b.dashboard import select_defense_cases
+
+    defense_cases = select_defense_cases(evidence_records, all_traces, config, pool)
+    reconciliation = build_report_reconciliation_pack(
+        config, selection, pool, stats, evidence_records, all_traces, audit_report,
+        defense_cases, corpus_store, ecosystem, human_audit, ablation,
+    )
+
     md_path = out_dir / "survey_report.md"
     html_path = out_dir / "survey_report.html"
+    reconciliation_path = out_dir / "defense_and_report_pack.json"
     md_path.write_text(md_text, encoding="utf-8")
     html_path.write_text(html_text, encoding="utf-8")
+    reconciliation_path.write_text(json.dumps(reconciliation, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return stats, audit_report, {
         "survey_report_md": md_path,
         "survey_report_html": html_path,
+        "defense_and_report_pack": reconciliation_path,
     }

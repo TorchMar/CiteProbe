@@ -29,6 +29,7 @@ from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
+from citeprobe.part_b.dashboard import ROLE_LABELS, detect_coauthor_overlap, safe_url
 from citeprobe.part_b.verification_agent import run_part_b_m4
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,12 @@ def _is_compatible_human_audit(
     return bool(audit_work_ids) and audit_work_ids.issubset(work_ids)
 
 
-def write_evidence_csv(path: Path, records: list[EvidenceRecord]) -> Path:
+def write_evidence_csv(
+    path: Path,
+    records: list[EvidenceRecord],
+    config: ScholarConfig | None = None,
+    pool: CandidatePoolResult | None = None,
+) -> Path:
     """Export flattened human-readable CSV table from EvidenceRecord list."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
@@ -102,7 +108,13 @@ def write_evidence_csv(path: Path, records: list[EvidenceRecord]) -> Path:
         "verbatim_quotes",
         "decision_rationale",
         "linked_trace_ids",
+        "version_read_tier",
+        "source_independence",
+        "overlapping_coauthors",
+        "notable_author_verifications",
     ]
+    overlaps = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
+    candidates = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -122,11 +134,28 @@ def write_evidence_csv(path: Path, records: list[EvidenceRecord]) -> Path:
                     "version_read_label": rec.version_read.version_label,
                     "version_read_url": rec.version_read.read_url,
                     "notable_authors": "; ".join(
-                        f"{a.name} ({a.author_role.value}, {a.honor_title})" for a in rec.notable_authors
+                        f"{a.name}{' 所在团队' if a.team_phrasing_required else ''}，"
+                        f"{ROLE_LABELS.get(a.author_role.value, a.author_role.value)}，{a.honor_title}"
+                        for a in rec.notable_authors
                     ),
                     "verbatim_quotes": " || ".join(m.verbatim_quote for m in rec.mentions),
                     "decision_rationale": rec.decision_rationale,
                     "linked_trace_ids": ", ".join(rec.linked_trace_ids),
+                    "version_read_tier": rec.version_read.source_tier,
+                    "source_independence": (
+                        "待核验" if pool is None else
+                        "含目标学者或合作团队" if overlaps.get(rec.citing_work_id) else
+                        "独立第三方" if candidates.get(rec.citing_work_id) and candidates[rec.citing_work_id].authors else
+                        "待核验"
+                    ),
+                    "overlapping_coauthors": "; ".join(overlaps.get(rec.citing_work_id, [])),
+                    "notable_author_verifications": " || ".join(
+                        f"{a.name}{' 所在团队' if a.team_phrasing_required else ''} | "
+                        f"{ROLE_LABELS.get(a.author_role.value, a.author_role.value)} | {a.honor_title} | "
+                        f"{ {'static_fellow_snapshot': '静态会士快照', 'official_homepage': '受控官方主页', 'openalex_metric_only': '高引学者指标'}.get(a.verification_source_type, a.verification_source_type) } | "
+                        f"{safe_url(a.verification_url)}"
+                        for a in rec.notable_authors
+                    ),
                 }
             )
     return path
@@ -190,7 +219,9 @@ def run_part_b(
         json.dumps([r.model_dump(mode="json") for r in evidence_records], indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    evidence_csv_path = write_evidence_csv(out_dir / "evidence_table.csv", evidence_records)
+    evidence_csv_path = write_evidence_csv(
+        out_dir / "evidence_table.csv", evidence_records, config=config, pool=pool
+    )
     traces_path = write_jsonl_models(out_dir / "decision_trace.jsonl", all_traces)
 
     stats, audit_report, report_paths = run_part_b_m5(

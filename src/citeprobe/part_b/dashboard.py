@@ -527,6 +527,231 @@ def _clean_trace_dict(trace) -> dict:
     return dumped
 
 
+_DEFENSE_TRIGGER_PRIORITY = {
+    "T2_Context_Expansion": 0,
+    "T3_Preprint_Fallback": 1,
+    "T5_Resource_Downgrade": 2,
+    "T4_Prestige_Verification": 3,
+    "T1_Disambiguation": 4,
+    "T6_Stop_Unknown_Or_Budget": 5,
+}
+
+
+def select_defense_cases(records, traces, config, pool) -> list[dict]:
+    """Select up to two positive examples, one resource boundary, or a T6 fallback."""
+    overlap = detect_coauthor_overlap(config, pool)
+    candidates = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
+    traces_by_work: dict[str, list] = {}
+    for trace in traces:
+        traces_by_work.setdefault(trace.citing_work_id, []).append(trace)
+
+    def make_case(record, slot: str) -> dict:
+        relevant = traces_by_work.get(record.citing_work_id, [])
+        representative = min(
+            relevant,
+            key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99),
+            default=None,
+        )
+        mention = record.mentions[0] if record.mentions else None
+        citation_candidate = candidates.get(record.citing_work_id)
+        independence = (
+            "含目标学者或合作团队" if overlap.get(record.citing_work_id)
+            else "独立第三方" if citation_candidate and citation_candidate.authors
+            else "待核验"
+        )
+        if record.included_in_positive_impact:
+            counterfactual = (
+                representative.conclusion_delta if representative
+                else "缺少正文与作者核验材料时，正向影响结论应降为待核验。"
+            )
+        elif record.citation_category.value == "Resource_Reuse_Only":
+            counterfactual = (
+                representative.conclusion_delta if representative
+                else "若缺少方法执行证据，应仅记录资源复用，不计入正向方法影响。"
+            )
+        else:
+            counterfactual = (
+                representative.conclusion_delta if representative
+                else "材料不足时保留未知，不据此推断学术影响。"
+            )
+        author_credentials = [
+            {
+                "name": author.name,
+                "display_name": f"{author.name} 所在团队" if author.team_phrasing_required else author.name,
+                "role": ROLE_LABELS.get(author.author_role.value, author.author_role.value),
+                "title": author.honor_title,
+                "source": PRESTIGE_SOURCE_LABELS.get(author.verification_source_type, author.verification_source_type),
+                "url": safe_url(author.verification_url),
+            }
+            for author in record.notable_authors
+        ]
+        trace_view = None
+        if representative:
+            trace_view = _clean_trace_dict(representative)
+        return {
+            "slot": slot,
+            "evidence_id": record.evidence_id,
+            "citing_work_id": record.citing_work_id,
+            "title": sanitize_external_text(record.citing_title, 300),
+            "year": record.citing_year,
+            "venue": sanitize_external_text(record.citing_venue, 120),
+            "category": record.citation_category.value,
+            "category_label": CATEGORY_LABELS.get(record.citation_category.value, record.citation_category.value),
+            "version_label": record.version_read.version_label,
+            "version_tier": TIER_LABELS.get(record.version_read.source_tier, record.version_read.source_tier),
+            "version_url": safe_url(record.version_read.read_url),
+            "independence": independence,
+            "authors": author_credentials,
+            "section_title": sanitize_external_text(mention.section_title, 160) if mention else "未提供段落定位",
+            "location_label": sanitize_external_text(mention.location_label, 120) if mention else "未提供段落定位",
+            "quote": mention.verbatim_quote if mention else "未提供可回查短引。",
+            "rationale": sanitize_external_text(record.decision_rationale, 500),
+            "trace": trace_view,
+            "conclusion_delta": sanitize_external_text(counterfactual, 500),
+            "boundary": "正向结论必须同时说明执行主体、方法步骤和可回查原句。"
+            if record.included_in_positive_impact
+            else "资源复用、全文缺失或预算止损均不得推断为正向方法影响。",
+            "has_t2": any(t.trigger_code.value == "T2_Context_Expansion" for t in relevant),
+            "has_t3": any(t.trigger_code.value == "T3_Preprint_Fallback" for t in relevant),
+        }
+
+    positive = [record for record in records if record.included_in_positive_impact]
+
+    def score(record) -> int:
+        related = traces_by_work.get(record.citing_work_id, [])
+        value = 100
+        if not overlap.get(record.citing_work_id):
+            value += 35
+        if any(t.trigger_code.value == "T2_Context_Expansion" for t in related):
+            value += 30
+        if any(t.trigger_code.value == "T3_Preprint_Fallback" for t in related):
+            value += 25
+        if record.notable_authors:
+            value += 20
+            if any(a.verification_source_type in {"static_fellow_snapshot", "official_homepage"} for a in record.notable_authors):
+                value += 15
+        if len(record.mentions) > 1 or any(m.was_expanded for m in record.mentions):
+            value += 15
+        return value
+
+    chosen = sorted(positive, key=lambda record: (-score(record), record.evidence_id))[:2]
+    cases = [make_case(record, "正向标杆") for record in chosen]
+    resource_cases = [
+        record for record in records
+        if record.citation_category.value == "Resource_Reuse_Only"
+        and any(t.trigger_code.value == "T5_Resource_Downgrade" for t in traces_by_work.get(record.citing_work_id, []))
+    ]
+    if not resource_cases:
+        resource_cases = [record for record in records if record.citation_category.value == "Resource_Reuse_Only"]
+    if resource_cases:
+        boundary = min(resource_cases, key=lambda record: record.evidence_id)
+        cases.append(make_case(boundary, "资源边界对照"))
+    elif not cases:
+        t6_records = [
+            record for record in records
+            if any(t.trigger_code.value == "T6_Stop_Unknown_Or_Budget" for t in traces_by_work.get(record.citing_work_id, []))
+        ]
+        if t6_records:
+            cases.append(make_case(min(t6_records, key=lambda record: record.evidence_id), "T6 止损回退"))
+    return cases[:3]
+
+
+def build_report_reconciliation_pack(
+    config, selection, pool, stats, records, traces, audit_report, defense_cases,
+    corpus_store=None, ecosystem=None, human_audit=None, ablation=None,
+) -> dict:
+    """Build the deterministic cross-deliverable ledger for the course report."""
+    overlap = detect_coauthor_overlap(config, pool)
+    candidates_with_authors = {c.citing_work_id for c in pool.candidates if c.authors}
+    conservation_ok = True
+    for breakdown in stats.per_work:
+        try:
+            breakdown.validate_conservation()
+        except ValueError:
+            conservation_ok = False
+            break
+    quotes_grounded = True
+    if corpus_store is not None:
+        for record in records:
+            try:
+                paragraphs = {p.para_idx: " ".join(p.text.split()).casefold() for p in corpus_store.get_doc(record.citing_work_id).paragraphs}
+            except KeyError:
+                paragraphs = {}
+            for mention in record.mentions:
+                quote = " ".join(mention.verbatim_quote.split()).casefold()
+                if not quote or quote not in paragraphs.get(mention.para_idx, ""):
+                    quotes_grounded = False
+                    break
+            if not quotes_grounded:
+                break
+    trigger_counts: dict[str, int] = {}
+    for trace in traces:
+        trigger_counts[trace.trigger_code.value] = trigger_counts.get(trace.trigger_code.value, 0) + 1
+    categories: dict[str, int] = {}
+    for record in records:
+        key = record.citation_category.value
+        categories[key] = categories.get(key, 0) + 1
+    tiers: dict[str, int] = {}
+    for record in records:
+        key = record.version_read.source_tier
+        tiers[key] = tiers.get(key, 0) + 1
+    positive = [record for record in records if record.included_in_positive_impact]
+    funnel_rows = [row.model_dump(mode="json") for row in stats.per_work]
+    totals = {key: sum(row[key] for row in funnel_rows) for key in funnel_rows[0] if key != "target_work_id"}
+    totals["target_work_id"] = "合计"
+    audit_zero_errors = bool(audit_report and audit_report.passed and not any(v.severity == "error" for v in audit_report.violations))
+    optional: dict = {}
+    if ecosystem:
+        optional["ecosystem"] = {
+            "total": len(ecosystem.artifacts),
+            "ok": sum(artifact.fetch_status == "ok" for artifact in ecosystem.artifacts),
+            "artifacts": [artifact.model_dump(mode="json") for artifact in ecosystem.artifacts],
+        }
+    if human_audit:
+        optional["human_audit"] = {
+            "sampled_count": human_audit.sampled_count,
+            "exact_category_matches": human_audit.exact_category_matches,
+            "exact_accuracy": human_audit.exact_accuracy,
+            "error_breakdown": human_audit.error_breakdown,
+        }
+    if ablation:
+        optional["ablation"] = {
+            "benchmark_sample_size": ablation.benchmark_sample_size,
+            "systems": [system.model_dump(mode="json") for system in ablation.systems],
+            "key_findings": ablation.key_findings,
+        }
+    return {
+        "scholar_and_scope": {
+            "scholar_name_zh": config.scholar_name_zh,
+            "scholar_name_en": config.scholar_name_en,
+            "disambiguation_anchor_count": sum(bool(value) for value in config.disambiguation_ids.model_dump().values()),
+            "excluded_homonym_count": len(selection.excluded_homonyms),
+            "api_budget": config.api_budget.model_dump(mode="json"),
+            "year_range": list(config.year_range),
+            "works": [work.model_dump(mode="json") for work in selection.representative_works],
+        },
+        "conservation_checks": {
+            "all_funnels_conserved": conservation_ok,
+            "all_quotes_grounded_in_corpus": quotes_grounded,
+            "audit_passed_zero_errors": audit_zero_errors,
+        },
+        "funnel_and_categories": {
+            "per_work": funnel_rows,
+            "total": totals,
+            "fulltext_tiers": tiers,
+            "positive_independence": {
+                "independent_third_party": sum(not overlap.get(r.citing_work_id) and r.citing_work_id in candidates_with_authors for r in positive),
+                "coauthor_continuation": sum(bool(overlap.get(r.citing_work_id)) for r in positive),
+                "pending_verification": sum(r.citing_work_id not in candidates_with_authors for r in positive),
+            },
+            "citation_categories": categories,
+            "trigger_counts": trigger_counts,
+        },
+        "defense_cases": defense_cases,
+        "optional_extensions": optional,
+    }
+
+
 def render_dashboard(
     config,
     body_html,
@@ -635,6 +860,8 @@ def render_dashboard(
                 "positive_count": b.positive_impact_count,
             })
 
+    defense_cases = select_defense_cases(records, traces, config, pool)
+
     ecosystem_view = None
     if ecosystem and ecosystem.artifacts:
         eco_items = []
@@ -692,6 +919,7 @@ def render_dashboard(
         "tier_labels": TIER_LABELS,
         "trigger_labels": TRIGGER_LABELS,
         "audit": audit_report.model_dump(mode="json") if audit_report else None,
+        "defense_cases": defense_cases,
     }
     serialized = (
         json.dumps(state, ensure_ascii=False)
@@ -729,4 +957,5 @@ def render_dashboard(
         human_audit=human_audit_view,
         ablation=ablation,
         audit=audit_report,
+        defense_cases=defense_cases,
     )

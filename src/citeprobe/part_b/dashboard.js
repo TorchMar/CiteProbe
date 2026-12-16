@@ -942,6 +942,22 @@
 
   // Global event delegation for all evidence triggers ([W1-E01] chips, sidebar rows, static index chips)
   document.addEventListener("click", (event) => {
+    const caseTab = event.target.closest(".defense-case-tab");
+    if (caseTab) {
+      const activeIndex = caseTab.dataset.caseIndex;
+      $$(".defense-case-tab").forEach((button) => {
+        const active = button === caseTab;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-selected", String(active));
+      });
+      $$("[data-case-card]").forEach((card) => {
+        card.hidden = card.dataset.caseCard !== activeIndex;
+      });
+      const evidenceId = state.defense_cases?.[Number(activeIndex)]?.evidence_id;
+      const drawerButton = $("#defense-case .spotlight-actions [data-eid]");
+      if (drawerButton && evidenceId) drawerButton.dataset.eid = evidenceId;
+      return;
+    }
     const eidBtn = event.target.closest("[data-eid]");
     if (eidBtn) {
       openRecord(eidBtn.dataset.eid, eidBtn);
@@ -1000,6 +1016,31 @@
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(drawRelations, 140);
+  });
+
+  let printDetailsState = null;
+  let printRelationScope = null;
+  window.addEventListener("beforeprint", () => {
+    printDetailsState = $$("details").map((details) => details.open);
+    $$("details").forEach((details) => { details.open = true; });
+    printRelationScope = relationScope;
+    if (relationScope === "all") {
+      relationScope = "focus";
+      drawRelations();
+    }
+  });
+  window.addEventListener("afterprint", () => {
+    if (printDetailsState) {
+      $$("details").forEach((details, index) => {
+        details.open = printDetailsState[index] ?? details.open;
+      });
+    }
+    if (printRelationScope !== null) {
+      relationScope = printRelationScope;
+      drawRelations();
+    }
+    printDetailsState = null;
+    printRelationScope = null;
   });
 
   renderWorkBanner();

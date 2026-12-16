@@ -182,6 +182,8 @@ _BOUNDARY_GUIDANCE = (
     "实现 SG-Net 或 MAPS 后在 SQuAD 2.0、WMT22 等常规公开基准实验仍属核心方法采用。"
     "只有未实现核心方法、且使用的是目标代表作提供的数据集、测试集、评测协议或代码资源，"
     "才归为 Resource_Reuse_Only。仅使用公开通用基准不构成对目标作的资源复用。"
+    "当目标代表作本身发布了数据集、语料库或评测基准时，若施引论文仅在该数据集或基准上训练或评测自身模型，"
+    "而未采用或扩展目标代表作提出的模型架构或算法流程，必须归为 Resource_Reuse_Only。"
 )
 _EXPANDED_GUIDANCE = (
     "扩读时先查找目标引文所在的实现句，再跨章节核对采用该步骤的同一任务的实验。"
@@ -351,13 +353,35 @@ def _matches_any(text: str, anchors: list[str]) -> bool:
 
 
 def _target_surnames(work, slices, scholar_name: str) -> list[str]:
-    names = [_LEAD_SURNAMES.get(work.doi.lower(), "")] if work else []
-    names.extend(scholar_name.split()[-1:])
+    names: list[str] = []
+    first_author_surname = getattr(work, "first_author_surname", "") if work else ""
+    if first_author_surname.strip():
+        names.append(first_author_surname.strip())
+    doi = (getattr(work, "doi", "") or "").lower() if work else ""
+    if doi and _LEAD_SURNAMES.get(doi):
+        names.append(_LEAD_SURNAMES[doi])
+    has_author_year_anchor = any(
+        re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", getattr(citation_slice, "anchor_text", ""), re.I)
+        for citation_slice in slices
+    )
+    for citation_slice in slices:
+        entry = (getattr(citation_slice, "bib_entry_matched", "") or "").strip()
+        if entry and not has_author_year_anchor and re.search(r",|\band\b|&", entry, re.IGNORECASE):
+            first_author = re.split(r",|\band\b", entry, maxsplit=1, flags=re.IGNORECASE)[0]
+            words = re.findall(r"[A-Za-z][A-Za-z'-]*", first_author)
+            words = [word for word in words if not word.isdecimal() and not re.fullmatch(r"(?:19|20)\d{2}", word)]
+            if 1 <= len(words) <= 3:
+                names.append(words[0] if len(words) == 1 else words[-1])
+    scholar_tokens = [token for token in (scholar_name or "").split() if not token.isdecimal()]
+    if scholar_tokens:
+        names.append(scholar_tokens[-1])
     for s in slices:
-        match = re.match(r"\s*([\w-]+)\s+et\s+al\b", _strip_outer_brackets(s.anchor_text), re.I)
-        if match:
-            names.append(match.group(1))
-    return names
+        anchor = _strip_outer_brackets(getattr(s, "anchor_text", "") or "")
+        names.extend(match.group(1) for match in re.finditer(r"\b([\w-]+)\s+et\s+al\b", anchor, re.I))
+        pair = re.search(r"\b([\w-]+)\s+(?:and|&)\s+([\w-]+)", anchor, re.I)
+        if pair:
+            names.extend(pair.groups())
+    return list(dict.fromkeys(name for name in names if name.strip()))
 
 
 def _real_sentence_for(

@@ -15,6 +15,7 @@
   <nav class="section-nav" aria-label="页面章节导航">
     <a href="#overview">覆盖总览</a>
     <a href="#relations">学者团队图谱</a>
+    <a href="#defense-case">答辩四问案例</a>
     <a href="#report">核查正文</a>
     <a href="#evidence">证据检索台</a>
     {% if ecosystem and ecosystem.artifacts %}<a href="#ecosystem">开源生态</a>{% endif %}
@@ -176,6 +177,34 @@
       </div>
     </div>
   </section>
+
+  {% if defense_cases %}
+  <section class="panel defense-spotlight" id="defense-case" aria-labelledby="defense-heading">
+    <div class="panel-head defense-head">
+      <div><span class="eyebrow">答辩走查</span><h2 id="defense-heading">答辩四问案例</h2></div>
+      <div class="spotlight-actions">
+        <div class="defense-case-tabs" role="tablist" aria-label="选择答辩案例">
+          {% for case in defense_cases %}<button type="button" class="defense-case-tab{% if loop.first %} active{% endif %}" data-case-index="{{ loop.index0 }}" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ case.slot }} · {{ case.evidence_id }}</button>{% endfor %}
+        </div>
+        <button type="button" class="ghost-btn" data-eid="{{ defense_cases[0].evidence_id }}">在右侧抽屉打开完整原文与轨迹</button>
+      </div>
+    </div>
+    <ol class="defense-chain" aria-label="证据核查链路">
+      <li>学者消歧</li><li>代表作锚点</li><li>高声望施引发现</li><li>原文精准定位</li><li>证据触发决策</li>
+    </ol>
+    {% for case in defense_cases %}
+    <div class="defense-case-card" data-case-card="{{ loop.index0 }}"{% if not loop.first %} hidden{% endif %}>
+      <div class="defense-case-summary"><strong>{{ case.evidence_id }} · {{ case.title }}</strong><span>{{ case.year }} · {{ case.venue }} · {{ case.category_label }}</span></div>
+      <div class="defense-q-grid">
+        <article class="defense-q-card"><h3>判断依据所在</h3><p><b>所读版本</b> {{ case.version_label }}（{{ case.version_tier }}）{% if case.version_url %} · <a href="{{ case.version_url }}" rel="noopener">打开来源</a>{% endif %}</p><p><b>来源独立性</b> {{ case.independence }}</p>{% for author in case.authors %}<p><b>{{ author.display_name }}</b>，{{ author.role }}，{{ author.title }}，{{ author.source }}{% if author.url %} · <a href="{{ author.url }}" rel="noopener">核验来源</a>{% endif %}</p>{% endfor %}</article>
+        <article class="defense-q-card"><h3>原文支撑理由</h3><p>{{ case.section_title }} · {{ case.location_label }}</p><blockquote>{{ case.quote }}</blockquote><p>{{ case.rationale }}</p></article>
+        <article class="defense-q-card"><h3>下一步动作的决策依据</h3>{% if case.trace %}<p><b>{{ case.trace.trigger_label }} · {{ case.trace.trace_id }}</b></p><p><b>观测缺口</b> {{ case.trace.observed_gap }}</p><p><b>执行动作</b> {{ case.trace.action_taken }}</p><p><b>动作结果</b> {{ case.trace.action_result }}</p>{% else %}<p>无需追加动作，依据当前全文与证据完成判定。</p>{% endif %}</article>
+        <article class="defense-q-card defense-counterfactual"><h3>缺少该材料时结论如何调整</h3><p>{{ case.conclusion_delta }}</p><small>{{ case.boundary }}</small></article>
+      </div>
+    </div>
+    {% endfor %}
+  </section>
+  {% endif %}
 
   <section class="report-layout">
     <article class="report-copy panel" id="report">

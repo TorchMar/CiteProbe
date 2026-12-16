@@ -1949,21 +1949,57 @@ mark {
   }
 }
 
+ .defense-spotlight { margin: 0 0 24px; }
+.defense-head { align-items: flex-start; }
+.spotlight-actions { display: grid; justify-items: end; gap: 10px; }
+.defense-case-tabs { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+.defense-case-tab { border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink-secondary); padding: 7px 11px; cursor: pointer; font: inherit; }
+.defense-case-tab.active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 700; }
+.defense-chain { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; padding: 0; margin: 18px 0; list-style: none; counter-reset: defense-step; }
+.defense-chain li { position: relative; padding: 10px 8px; border-block: 1px solid var(--line); background: #f7faf9; text-align: center; font-size: 13px; }
+.defense-chain li + li { border-left: 1px solid var(--line); }
+.defense-chain li::before { counter-increment: defense-step; content: counter(defense-step) " · "; color: var(--brand); font-weight: 700; }
+.defense-case-summary { display: flex; justify-content: space-between; gap: 14px; padding: 12px 14px; border-left: 4px solid var(--brand); background: var(--brand-soft); }
+.defense-case-summary span { color: var(--muted); text-align: right; }
+.defense-q-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.defense-q-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: #fff; }
+.defense-q-card h3 { margin: 0 0 8px; font-size: 15px; }
+.defense-q-card p { margin: 6px 0; overflow-wrap: anywhere; }
+.defense-q-card blockquote { margin: 10px 0; padding: 10px 12px; border-left: 3px solid var(--brand); background: #f6f8f7; font-family: var(--serif); line-height: 1.65; overflow-wrap: anywhere; }
+.defense-counterfactual { border-color: var(--brand-border); background: var(--brand-soft); }
+
+@media (max-width: 640px) {
+  .defense-chain { grid-template-columns: 1fr; }
+  .defense-q-grid { grid-template-columns: 1fr; }
+  .defense-case-summary { flex-direction: column; }
+  .defense-case-summary span { text-align: left; }
+  .spotlight-actions { justify-items: start; }
+  .defense-case-tabs { justify-content: flex-start; }
+}
+
+@page { size: A4 portrait; margin: 12mm 11mm 14mm; }
 @media print {
-  .masthead, .work-tabs, .chart-grid, .relation-panel, .evidence-sidebar, .drawer-scrim, .ev-drawer {
-    display: none !important;
-  }
-  body {
-    background: #ffffff;
-  }
-  .report-layout {
-    display: block;
-  }
-  .panel, .isolation-zone {
-    border: 0;
-    box-shadow: none;
-    padding: 0;
-  }
+  * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { background: #ffffff !important; color: #182d42 !important; }
+  .masthead, .work-tabs, #active-work-banner button, #clear-category-btn, .scope-switch,
+  #defense-case .spotlight-actions, .evidence-sidebar, .drawer-scrim, .ev-drawer { display: none !important; }
+  .chart-grid, .relation-panel, #defense-case, .hero-top, .kpi-grid, .coverage-table-panel,
+  .report-copy, .isolation-zone, .static-index { display: block; visibility: visible !important; }
+  .report-layout { display: block; }
+  .panel, .isolation-zone { box-shadow: none !important; }
+  details.coverage-table-panel > :not(summary), details.static-index > :not(summary) { display: block !important; }
+  details.coverage-table-panel::details-content, details.static-index::details-content { display: block !important; content-visibility: visible !important; }
+  details > summary { list-style: none; }
+  details > summary::-webkit-details-marker { display: none; }
+  .relation-scroll, .table-scroll { max-height: none !important; overflow: visible !important; }
+  .relation-canvas { min-width: 0 !important; width: 100% !important; }
+  #relation-chart { width: 100% !important; height: auto !important; }
+  table { width: 100% !important; table-layout: fixed; font-size: 10px !important; }
+  th, td { overflow-wrap: anywhere !important; }
+  thead { display: table-header-group; }
+  tr, .kpi, .chart-panel, .defense-spotlight, .defense-q-card, .audit-stat { break-inside: avoid; page-break-inside: avoid; }
+  h2, h3, h4 { break-after: avoid; page-break-after: avoid; }
+  .defense-case-card[hidden] { display: block !important; }
 }
 
 @media (prefers-reduced-motion: reduce) {
