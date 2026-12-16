@@ -1,7 +1,7 @@
 "use strict";
 const $ = (s,root=document)=>root.querySelector(s);
 const $$ = (s,root=document)=>Array.from(root.querySelectorAll(s));
-const {records:R,works:W,breakdowns:B,scholar:S,traces:T,categories:C,generated_at,audit,review,eco,bench}=JSON.parse($("#citeprobe-state").textContent);
+const {records:R,works:W,breakdowns:B,scholar:S,traces:T,categories:C,generated_at,audit,review,eco,bench,defense_cases}=JSON.parse($("#citeprobe-state").textContent);
 const report=$("#report-text").content;
 const main=$("#content");
 const esc=x=>String(x??"").replace(/[<>&"']/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&#39;"}[c]));
@@ -17,19 +17,13 @@ const pid=r=>r.evidence_id;
 // Evidence numbers are local to each run. Rank examples by the supporting traces.
 const hasTrace=(r,code)=>r.traces.some(t=>t.trigger_code.startsWith(code+"_"));
 const ranked=(rows,score)=>rows.slice().sort((a,b)=>score(b)-score(a)||pid(a).localeCompare(pid(b)));
-const exemplars=ranked(R.filter(positive),r=>
-  35*independent(r)+30*r.has_t2_expansion+25*hasTrace(r,"T3")+20*!!r.notable_authors.length+
-  15*r.notable_authors.some(a=>a.verification_source_type!=="openalex_metric_only")+
-  15*(r.mentions.length>1||r.mentions.some(m=>m.was_expanded))
-).slice(0,2);
-const resource=ranked(R.filter(r=>r.citation_category==="Resource_Reuse_Only"),r=>
-  8*r.has_t5_downgrade+4*exemplars.some(x=>x.target_work_id===r.target_work_id)+2*independent(r)+!disputed(r)
-)[0];
-const disagreement=ranked(R.filter(r=>disputed(r)&&positive(r)&&!exemplars.includes(r)),
+const picks=defense_cases.map(c=>rec.get(c.evidence_id));
+const resource=picks.find(r=>r.citation_category==="Resource_Reuse_Only");
+// A human-audit disagreement supplements the three defense examples.
+const disagreement=ranked(R.filter(r=>disputed(r)&&positive(r)&&!picks.includes(r)),
   r=>2*(checked.get(pid(r)).error_cause==="Baseline_Comparison_Overreach")+Number(!!r.overlap.length)
 )[0];
-const picks=[...exemplars,resource,disagreement].filter(Boolean);
-if(!picks.length&&R.length)picks.push(R.find(r=>hasTrace(r,"T6"))||R[0]);
+if(disagreement)picks.push(disagreement);
 // Use the original editorial headings only for the corresponding paper and decision.
 const headlines={
   "2404.18746":["Method_Extension","从新闻摘要到图像检索"],
@@ -912,7 +906,7 @@ function presentation(id,printing=false){
   const otherActions=r.traces.filter(t=>t!==action&&t.citing_work_id===r.citing_work_id);
   const decision=action?`<strong class="code">${esc(action.trigger_label)} · ${esc(action.trace_id)}</strong>
     <p>${clean(action.observed_gap)}</p><p>${clean(action.action_taken)}</p><p>${clean(action.action_result)}</p>
-    ${otherActions.map(t=>`<details><summary>${esc(t.trigger_label)}</summary>${trace(t)}</details>`).join("")}`:"本条记录未附加决策轨迹。";
+    ${otherActions.map(t=>`<details ${printing?"open":""}><summary>${esc(t.trigger_label)}</summary>${trace(t)}</details>`).join("")}`:"本条记录未附加决策轨迹。";
   const q=(n,h,body)=>`<article class="qa" style="--slot:${n}"><h2><span>0${n}</span>${h}</h2>${body}</article>`;
   return `<section class="stage" id="${printing?"print-"+esc(eid):"defense-case"}">
   <div class="stagebar" style="--from:${(before+1)/cases.length};--progress:${(caseIdx+1)/cases.length}"><a href="${esc(previous)}" class="quiet">${icon("back")} 返回工作台</a><span class="eyeline">CITEPROBE　 /　 CASE STUDY</span>
@@ -1160,7 +1154,7 @@ function menu(value){
   $("#menubtn").setAttribute("aria-expanded",String(value));
   $("#rail").inert=!value&&matchMedia("(max-width: 940px)").matches;
 }
-const renderers={overview:()=>overview(),works,evidence,graph:(mode,q)=>mode==="list"||mode==="list-focus"?graph(mode==="list"?"all":"focus",q):graphWorkspace(mode,q),decisions,evaluation,eco:ecosystem,report:reportView,"defense-case":presentation};
+const renderers={overview:()=>overview(),works,evidence,graph:(mode,q)=>mode==="list"||mode==="list-focus"?graph(mode==="list"?"all":"focus",q):graphWorkspace(mode,q),decisions,evaluation,eco:ecosystem,report:reportView,"defense-case":id=>presentation(id)};
 function render(){
   const [path,query]=location.hash.slice(1).split("?");
   const [target,id]=path.split("/");

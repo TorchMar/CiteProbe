@@ -76,10 +76,10 @@
     <p>{{ independence }}</p>
     <div class="scroller">
       <table>
-        <thead><tr><th>代表作</th><th>原始记录</th><th>去重后</th><th>抽样核查</th><th>取得全文</th><th>正向影响</th><th>仅资源复用</th></tr></thead>
+        <thead><tr><th>代表作</th><th>原始记录</th><th>去重后</th><th>抽样核查</th><th>取得全文</th><th>核查完成</th><th>预算止损</th><th>无全文</th><th>正向影响</th><th>仅资源复用</th></tr></thead>
         <tbody>
         {% for row in breakdowns %}
-          <tr data-work="{{ 'all' if row.target_work_id == '合计' else row.target_work_id }}"><td>{{ row.target_work_id }}</td><td>{{ row.raw_citation_records }}</td><td>{{ row.deduplicated_total }}</td><td>{{ row.selected_for_fulltext }}</td><td>{{ row.fulltext_count }}</td><td>{{ row.positive_impact_count }}</td><td>{{ row.resource_reuse_only_count }}</td></tr>
+          <tr data-work="{{ 'all' if row.target_work_id == '合计' else row.target_work_id }}"><td>{{ row.target_work_id }}</td><td>{{ row.raw_citation_records }}</td><td>{{ row.deduplicated_total }}</td><td>{{ row.selected_for_fulltext }}</td><td>{{ row.fulltext_count }}</td><td>{{ row.verification_completed }}</td><td>{{ row.budget_stopped }}</td><td>{{ row.no_fulltext }}</td><td>{{ row.positive_impact_count }}</td><td>{{ row.resource_reuse_only_count }}</td></tr>
         {% endfor %}
         </tbody>
       </table>

@@ -183,6 +183,10 @@ _BOUNDARY_GUIDANCE = (
     "只有未实现核心方法、且使用的是目标代表作提供的数据集、测试集、评测协议或代码资源，"
     "才归为 Resource_Reuse_Only。仅使用公开通用基准不构成对目标作的资源复用。"
 )
+_DATASET_RESOURCE_GUIDANCE = (
+    "资源锚点仅用于检索和比对，不证明目标论文发布或拥有该资源。只有目标论文正文或可靠发布来源明确确认资源归属时，"
+    "才可将其认定为目标作资源；若施引论文仅在该资源上训练或评测自身模型，且未采用或扩展目标作方法，才归为 Resource_Reuse_Only。"
+)
 _EXPANDED_GUIDANCE = (
     "扩读时先查找目标引文所在的实现句，再跨章节核对采用该步骤的同一任务的实验。"
     "例如，正文若有“We utilize the CoT steps in code summarization”并把目标作列为该步骤的来源，"
@@ -351,13 +355,33 @@ def _matches_any(text: str, anchors: list[str]) -> bool:
 
 
 def _target_surnames(work, slices, scholar_name: str) -> list[str]:
-    names = [_LEAD_SURNAMES.get(work.doi.lower(), "")] if work else []
-    names.extend(scholar_name.split()[-1:])
+    names: list[str] = []
+    first_author_surname = getattr(work, "first_author_surname", "") if work else ""
+    if first_author_surname.strip():
+        names.append(first_author_surname.strip())
+    doi = (getattr(work, "doi", "") or "").lower() if work else ""
+    if doi and _LEAD_SURNAMES.get(doi):
+        names.append(_LEAD_SURNAMES[doi])
+    for citation_slice in slices:
+        entry = (getattr(citation_slice, "bib_entry_matched", "") or "").strip()
+        anchor = _strip_outer_brackets(getattr(citation_slice, "anchor_text", "") or "")
+        has_author_year_anchor = bool(re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", anchor, re.I))
+        if entry and not has_author_year_anchor and re.search(r",|\band\b|&", entry, re.IGNORECASE):
+            first_author = re.split(r",|\band\b", entry, maxsplit=1, flags=re.IGNORECASE)[0]
+            words = re.findall(r"[A-Za-z][A-Za-z'-]*", first_author)
+            words = [word for word in words if not word.isdecimal() and not re.fullmatch(r"(?:19|20)\d{2}", word)]
+            if 1 <= len(words) <= 3:
+                names.append(words[0] if len(words) == 1 else words[-1])
+    scholar_tokens = [token for token in (scholar_name or "").split() if not token.isdecimal()]
+    if scholar_tokens:
+        names.append(scholar_tokens[-1])
     for s in slices:
-        match = re.match(r"\s*([\w-]+)\s+et\s+al\b", _strip_outer_brackets(s.anchor_text), re.I)
-        if match:
-            names.append(match.group(1))
-    return names
+        anchor = _strip_outer_brackets(getattr(s, "anchor_text", "") or "")
+        names.extend(match.group(1) for match in re.finditer(r"\b([\w-]+)\s+et\s+al\b", anchor, re.I))
+        pair = re.search(r"\b([\w-]+)\s+(?:and|&)\s+([\w-]+)", anchor, re.I)
+        if pair:
+            names.extend(pair.groups())
+    return list(dict.fromkeys(name for name in names if name.strip()))
 
 
 def _real_sentence_for(
@@ -447,8 +471,14 @@ def _parse_category(raw: str | None) -> CitationCategory:
 # ---------------------------------------------------------------------------
 
 
+def uses_frozen_prompt(work: RepresentativeWork) -> bool:
+    """Choose the same request schema when populating and replaying the cache."""
+    return (work.doi or "").lower() in _LEAD_SURNAMES
+
+
 def _build_classify_messages(
-    work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False
+    work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False,
+    legacy_frozen_prompt: bool = False,
 ) -> list[dict[str, str]]:
     system = (
         "你是学术引文核查智能体的证据分类器。给定目标代表作的核心方法锚点与配套资源锚点，"
@@ -460,6 +490,8 @@ def _build_classify_messages(
         "解释结果表的简称与目标方法的关系。单句背景枚举无须标记为模糊。"
         + _BOUNDARY_GUIDANCE
     )
+    if not legacy_frozen_prompt and (work.resource_anchors or work.core_method_anchors):
+        system += _DATASET_RESOURCE_GUIDANCE
     if expanded:
         system += _EXPANDED_GUIDANCE
     user_payload = {
@@ -495,7 +527,10 @@ def _call_classifier(
     context_text: str,
     tier: str,
 ) -> dict:
-    messages = _build_classify_messages(work, candidate, context_text, expanded=tier == "reason")
+    messages = _build_classify_messages(
+        work, candidate, context_text, expanded=tier == "reason",
+        legacy_frozen_prompt=uses_frozen_prompt(work),
+    )
     try:
         result = llm.chat_json(messages, tier=tier)
         if not isinstance(result, dict):
@@ -1066,7 +1101,7 @@ def run_part_b_m4(
         work = works.get(candidate.target_work_id)
         if work is None:
             continue
-        if budget_exhausted:
+        if budget_exhausted and corpus_store.get_doc(candidate.citing_work_id).has_fulltext:
             doc = corpus_store.get_doc(candidate.citing_work_id)
             t6 = _make_t6_trace(candidate, work, "LLM 调用预算耗尽，停止继续核查。")
             all_traces.append(t6)
