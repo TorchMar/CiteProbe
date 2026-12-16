@@ -1,7 +1,8 @@
-"""Self-contained, read-only evidence dashboard for stage three."""
+"""Self-contained, read-only evidence dashboard for CiteProbe."""
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import re
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
+
 from citeprobe.contracts import CitationCategory, TriggerCode
 
 ASSETS = Path(__file__).parent
@@ -22,7 +24,7 @@ CATEGORY_LABELS = {
     "Resource_Reuse_Only": "仅资源复用",
     "Background_Mention": "背景提及",
     "Negative_Or_Limitation": "负面或局限",
-    "Unknown_No_FullText": "全文缺失",
+    "Unknown_No_FullText": "未完成核查",
 }
 
 VERIFICATION_LABELS = {
@@ -270,11 +272,6 @@ def _highlight_spans(text: str, quotes: list[str]) -> tuple[Markup, set[int]]:
     if cursor < len(text):
         chunks.append(html.escape(text[cursor:]))
     return Markup("".join(chunks)), matched_indices
-
-
-def highlighted(text: str, quote: str) -> Markup:
-    markup, _ = _highlight_spans(text, [quote] if quote else [])
-    return markup
 
 
 def _format_version_item(version_dict: dict) -> dict:
@@ -555,6 +552,8 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         if slot == "T6 止损回退":
             relevant = [trace for trace in relevant if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"]
         relevant = sorted(relevant, key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99))
+        if slot == "资源边界对照":
+            relevant.sort(key=lambda t: t.trigger_code.value != "T5_Resource_Downgrade")
         representative = relevant[0] if relevant else None
         main_mention = next((mention for mention in record.mentions if mention.was_expanded), None)
         if slot == "正向标杆" and any(t.trigger_code.value == "T2_Context_Expansion" for t in relevant):
@@ -638,10 +637,12 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
 
     positive = [record for record in records if record.included_in_positive_impact]
 
+    known_authors = {key for key, candidate in candidates.items() if candidate.authors}
+
     def score(record) -> int:
         related = traces_by_work.get(record.citing_work_id, [])
         value = 100
-        if not overlap.get(record.citing_work_id):
+        if record.citing_work_id in known_authors and not overlap.get(record.citing_work_id):
             value += 35
         if any(t.trigger_code.value == "T2_Context_Expansion" for t in related):
             value += 30
@@ -665,11 +666,13 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         def resource_score(record) -> tuple[int, int, int, int, str]:
             related = traces_by_work.get(record.citing_work_id, [])
             has_t5 = any(t.trigger_code.value == "T5_Resource_Downgrade" for t in related)
-            independent = not overlap.get(record.citing_work_id)
+            independent = record.citing_work_id in known_authors and not overlap.get(record.citing_work_id)
             same_work = any(case["slot"] == "正向标杆" and case["evidence_id"].split("-E", 1)[0] == record.target_work_id for case in cases)
-            return (int(same_work), int(independent), int(has_t5), len(record.mentions), record.evidence_id)
+            # Multiple quotes from one paragraph count as one supporting passage.
+            paragraphs = {m.para_idx for m in record.mentions if m.para_idx is not None}
+            return (-int(has_t5), -int(same_work), -int(independent), -len(paragraphs), record.evidence_id)
 
-        boundary = max(resource_cases, key=resource_score)
+        boundary = min(resource_cases, key=resource_score)
         cases.append(make_case(boundary, "资源边界对照"))
     elif not cases:
         t6_records = [
@@ -679,6 +682,18 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         if t6_records:
             cases.append(make_case(min(t6_records, key=lambda record: record.evidence_id), "T6 止损回退"))
     return cases[:3]
+
+
+def fulltext_status(records, traces):
+    stopped = {t.citing_work_id for t in traces if t.trigger_code == TriggerCode.T6_Stop_Unknown_Or_Budget}
+    obtained = [r for r in records if r.version_read.source_tier != "L4_none"]
+    return {
+        "obtained": len(obtained),
+        "verification_completed": sum(r.verification_status.value == "Verified_FullText" for r in records),
+        "budget_stopped": sum(r.citing_work_id in stopped and r.citation_category == CitationCategory.Unknown_No_FullText
+                              for r in obtained),
+        "no_fulltext": len(records) - len(obtained),
+    }
 
 
 def build_report_reconciliation_pack(
@@ -770,17 +785,7 @@ def build_report_reconciliation_pack(
     fulltext_by_work = {}
     for work in selection.representative_works:
         work_records = [record for record in records if record.target_work_id == work.work_id]
-        fulltext_by_work[work.work_id] = {
-            "obtained": sum(record.version_read.source_tier != "L4_none" for record in work_records),
-            "verification_completed": sum(record.verification_status.value == "Verified_FullText" for record in work_records),
-            "budget_stopped": sum(
-                record.citation_category.value == "Unknown_No_FullText"
-                and record.version_read.source_tier != "L4_none"
-                and any(trace.trigger_code == TriggerCode.T6_Stop_Unknown_Or_Budget and trace.citing_work_id == record.citing_work_id for trace in traces)
-                for record in work_records
-            ),
-            "no_fulltext": sum(record.version_read.source_tier == "L4_none" for record in work_records),
-        }
+        fulltext_by_work[work.work_id] = fulltext_status(work_records, traces)
     total_fulltext = {key: sum(row[key] for row in fulltext_by_work.values()) for key in ("obtained", "verification_completed", "budget_stopped", "no_fulltext")}
     audit_zero_errors = bool(audit_report and audit_report.passed and not any(v.severity == "error" for v in audit_report.violations))
     optional: dict = {}
@@ -948,22 +953,6 @@ def render_dashboard(
                 "positive_count": b.positive_impact_count,
             })
 
-    defense_cases = select_defense_cases(records, traces, config, pool)
-    t6_work_counts: dict[str, int] = {}
-    for trace in traces:
-        if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget":
-            t6_work_counts[trace.target_work_id] = t6_work_counts.get(trace.target_work_id, 0) + 1
-    breakdown_views = []
-    for breakdown in stats.per_work:
-        work_records = [record for record in records if record.target_work_id == breakdown.target_work_id]
-        breakdown_views.append({
-            **breakdown.model_dump(mode="json"),
-            "fulltext_obtained_count": sum(record.version_read.source_tier != "L4_none" for record in work_records),
-            "verification_completed_count": sum(record.verification_status.value == "Verified_FullText" for record in work_records),
-            "budget_stopped_count": t6_work_counts.get(breakdown.target_work_id, 0),
-            "no_fulltext_count": sum(record.version_read.source_tier == "L4_none" for record in work_records),
-        })
-
     ecosystem_view = None
     if ecosystem and ecosystem.artifacts:
         eco_items = []
@@ -985,26 +974,17 @@ def render_dashboard(
             "total_count": len(ecosystem.artifacts),
         }
 
-    human_audit_view = None
-    if human_audit:
-        human_audit_view = {
-            "sampled_count": human_audit.sampled_count,
-            "exact_category_matches": human_audit.exact_category_matches,
-            "exact_accuracy": human_audit.exact_accuracy,
-            "self_or_coauthor_count": human_audit.self_or_coauthor_count,
-            "spotlight_cases": human_audit.spotlight_cases,
-            "breakdown_rows": [
-                {
-                    "code": key,
-                    "label": ERROR_CAUSE_LABELS.get(key, sanitize_external_text(key)),
-                    "count": count,
-                    "is_match": key == "None_Match",
-                }
-                for key, count in human_audit.error_breakdown.items()
-            ],
-        }
+    breakdowns = []
+    for row in stats.per_work:
+        status = fulltext_status([r for r in records if r.target_work_id == row.target_work_id], traces)
+        status["fulltext_count"] = status.pop("obtained")
+        breakdowns.append({**row.model_dump(mode="json"), **status})
 
     state = {
+        "generated_at": stats.generated_at,
+        "review": human_audit.model_dump(mode="json") if human_audit else None,
+        "eco": ecosystem_view,
+        "bench": ablation.model_dump(mode="json") if ablation else None,
         "scholar": {
             "name_zh": config.scholar_name_zh,
             "name_en": config.scholar_name_en,
@@ -1012,7 +992,8 @@ def render_dashboard(
         },
         "records": views,
         "traces": cleaned_all_traces,
-        "breakdowns": breakdown_views,
+        "breakdowns": breakdowns,
+        "defense_cases": select_defense_cases(records, traces, config, pool),
         "works": works_view,
         "categories": CATEGORY_LABELS,
         "verification_labels": VERIFICATION_LABELS,
@@ -1021,7 +1002,6 @@ def render_dashboard(
         "tier_labels": TIER_LABELS,
         "trigger_labels": TRIGGER_LABELS,
         "audit": audit_report.model_dump(mode="json") if audit_report else None,
-        "defense_cases": defense_cases,
     }
     serialized = (
         json.dumps(state, ensure_ascii=False)
@@ -1030,7 +1010,7 @@ def render_dashboard(
         .replace("&", "\\u0026")
     )
 
-    display_breakdowns = [dict(row) for row in breakdown_views]
+    display_breakdowns = list(breakdowns)
     if len(display_breakdowns) > 1:
         total = {"target_work_id": "合计"}
         for key in display_breakdowns[0]:
@@ -1039,25 +1019,16 @@ def render_dashboard(
         display_breakdowns.append(total)
 
     env = Environment(loader=FileSystemLoader(ASSETS), autoescape=select_autoescape(["html"]))
-    env.filters["safe_url"] = safe_url
-    env.filters["highlighted"] = highlighted
+    image = base64.b64encode((ASSETS / "ginkgo.png").read_bytes()).decode("ascii")
+    style = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
     return env.get_template("dashboard.html").render(
         config=config,
-        selection=selection,
-        works=works_view,
         stats=stats,
         records=views,
-        traces=cleaned_all_traces,
-        categories=CATEGORY_LABELS,
         breakdowns=display_breakdowns,
         body_html=Markup(body_html),
         state=Markup(serialized),
-        style=Markup((ASSETS / "dashboard.css").read_text(encoding="utf-8")),
+        style=Markup(style.replace("url(ginkgo.png)", f"url(data:image/png;base64,{image})")),
         script=Markup((ASSETS / "dashboard.js").read_text(encoding="utf-8")),
         independence=independence_statement(records, overlap, pool),
-        ecosystem=ecosystem_view,
-        human_audit=human_audit_view,
-        ablation=ablation,
-        audit=audit_report,
-        defense_cases=defense_cases,
     )

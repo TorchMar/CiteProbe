@@ -85,6 +85,25 @@ class StageThreeDashboardTests(unittest.TestCase):
             audit = read_json_model(out_dir / "audit_report.json", AuditReport)
             self.assertTrue(audit.passed, audit.violations)
 
+    def test_archive_uses_current_scholar_and_embeds_its_artwork(self) -> None:
+        config, selection, pool, corpus, _ = _load_context()
+        records, traces = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
+        stats = _compute_coverage_stats(selection, pool, records)
+        config = config.model_copy(update={"scholar_name_zh": "示例学者", "scholar_name_en": "Sample Author"})
+        page = _render_html(config, "", stats, records, traces, selection, pool, corpus)
+        self.assertIn("<title>CiteProbe · 示例学者学术影响核查档案</title>", page)
+        self.assertIn("SAMPLE AUTHOR", page)
+        self.assertIn("url(data:image/png;base64,", page)
+        self.assertNotIn("url(ginkgo.png)", page)
+        state = json.loads(page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(len(state["records"]), len(records))
+        self.assertEqual(state["works"][0]["title"], selection.representative_works[0].title)
+        self.assertEqual(state["breakdowns"][0]["fulltext_count"], sum(
+            corpus.get_doc(r.citing_work_id).has_fulltext for r in records
+        ))
+        for optional in ("review", "eco", "bench", "audit"):
+            self.assertIsNone(state[optional])
+
     def test_work_switcher_tabs_render_with_and_without_selection(self) -> None:
         config, selection, _, _, _ = _load_context()
         w1 = selection.representative_works[0]
