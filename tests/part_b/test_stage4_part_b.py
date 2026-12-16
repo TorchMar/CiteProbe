@@ -10,6 +10,8 @@ from pathlib import Path
 
 from citeprobe.contracts import (
     AuditReport,
+    EvidenceRecord,
+    load_scholar_config,
     CandidatePoolResult,
     CitationAnchorSlice,
     CitationCategory,
@@ -20,6 +22,7 @@ from citeprobe.contracts import (
     TriggerCode,
     VersionReadInfo,
     WorkSelectionResult,
+    WorkFunnelInit,
 )
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.infra.cache import SQLiteCache
@@ -27,6 +30,7 @@ from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.part_b import run_part_b
 from citeprobe.part_b.auditor_and_reporter import (
     RestraintAuditor,
+    _actor_phrase,
     _compute_coverage_stats,
     _deterministic_section,
     _llm_report_section,
@@ -35,7 +39,6 @@ from citeprobe.part_b.dashboard import (
     build_report_reconciliation_pack,
     select_defense_cases,
 )
-from citeprobe.part_b.auditor_and_reporter import _compute_coverage_stats
 from citeprobe.part_b.pipeline import write_evidence_csv
 from citeprobe.part_b.verification_agent import (
     _build_classify_messages,
@@ -90,7 +93,14 @@ class StageFourPartBTests(unittest.TestCase):
         _call_classifier(replay_llm, work, candidate, "[Para 1] citation context", "fast")
         legacy_system = replay_llm.last_messages[0]["content"]
         self.assertNotIn("资源锚点仅用于检索", legacy_system)
-        self.assertEqual(_llm_boundary_check(replay_llm, work, candidate, "context", CitationCategory.Method_Adoption), {})
+        initial = replay_llm.last_messages
+        online = ReplayLLM()
+        online.cache = SimpleNamespace(replay_only=False)
+        _call_classifier(online, work, candidate, "[Para 1] citation context", "fast")
+        self.assertEqual(online.last_messages, initial)
+        verdict = _llm_boundary_check(replay_llm, work, candidate, "context", CitationCategory.Method_Adoption)
+        self.assertIn("tentative_category", verdict)
+        self.assertIn("implements_core_method", replay_llm.last_messages[1]["content"])
         records, _ = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
         breakdown = _compute_coverage_stats(selection, pool, records).per_work[0]
         _llm_report_section(replay_llm, work, breakdown, records, config, pool)
@@ -106,6 +116,9 @@ class StageFourPartBTests(unittest.TestCase):
 
         current_llm = CapturingLLM()
         _llm_report_section(current_llm, work, breakdown, records, config, pool)
+        self.assertEqual(current_llm.last_messages, replay_llm.last_report_messages)
+        other = work.model_copy(update={"doi": "10.1234/test"})
+        _llm_report_section(current_llm, other, breakdown, records, config, pool)
         current_payload = json.loads(current_llm.last_messages[1]["content"])
         self.assertIn("资源锚点仅用于检索", current_llm.last_messages[0]["content"])
         self.assertIn("待核查资源锚点（仅检索线索）", current_payload)
@@ -237,6 +250,36 @@ class StageFourPartBTests(unittest.TestCase):
         violations = auditor.audit(duplicated, records, config=config, pool=pool)
         self.assertIn("AUD-INDEPENDENCE", [item.rule_id for item in violations])
 
+    def test_frozen_defense_and_coauthor_attribution(self) -> None:
+        root = Path(__file__).parents[2]
+        config = load_scholar_config(root / "configs/wang_rui_full.yaml")
+        samples = json.loads((root / "data/final_raw_audit_sample_40.json").read_bytes())["samples"]
+        records = [EvidenceRecord.model_validate(x["evidence_record"]) for x in samples]
+        traces = [DecisionTraceEvent.model_validate(t) for x in samples for t in x["linked_traces"]]
+        funnels = []
+        for work_id in sorted({r.target_work_id for r in records}):
+            n = sum(r.target_work_id == work_id for r in records)
+            funnels.append(WorkFunnelInit(target_work_id=work_id, raw_citation_records=n,
+                                          deduplicated_total=n, selected_for_fulltext=n, skipped_by_budget=0))
+        pool = CandidatePoolResult(funnels=funnels, candidates=[x["citing_candidate"] for x in samples])
+        cases = select_defense_cases(records, traces, config, pool)
+        self.assertEqual([c["evidence_id"] for c in cases], ["W3-E11", "W3-E18", "W3-E13"])
+        self.assertEqual(cases[1]["location_label"], "Para 58")
+        self.assertEqual(cases[2]["trace"]["trigger_code"], "T5_Resource_Downgrade")
+        self.assertTrue({24, 31} <= {q["para_idx"] for q in cases[2]["evidence_quotes"]})
+
+        record = next(r for r in records if r.evidence_id == "W4-E18")
+        candidate = next(c for c in pool.candidates if c.citing_work_id == record.citing_work_id)
+        _, _, _, corpus, _ = _load_context()
+        auditor = RestraintAuditor(corpus)
+        phrase = _actor_phrase(record, config, pool)
+        self.assertIn("王瑞参与署名", phrase)
+        self.assertFalse(auditor._audit_coauthor(phrase + "采用方法 [W4-E18]。", [record]))
+        candidate.authors[:] = [a for a in candidate.authors if a.name != config.scholar_name_en]
+        self.assertIn("核心合作者参与", _actor_phrase(record, config, pool))
+        bad = "#### 正向实质学术影响核查结论\n" + phrase + "采用方法 [W4-E18]。"
+        self.assertTrue(auditor._audit_independence(bad, [record], config, pool))
+
     def test_csv_twenty_columns_and_legacy_call(self) -> None:
         config, _, pool, corpus, _ = _load_context()
         records, _ = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
@@ -278,7 +321,7 @@ class StageFourPartBTests(unittest.TestCase):
             page = paths["survey_report_html"].read_text(encoding="utf-8")
             report_md = paths["survey_report_md"].read_text(encoding="utf-8")
             pack = json.loads(paths["defense_and_report_pack"].read_text(encoding="utf-8"))
-            self.assertIn('id="defense-case"', page)
+            self.assertIn('href="#defense-case"', page)
             self.assertIn("取得全文 | 核查完成 | 预算止损 | 无全文", report_md)
             for question in ("判断依据所在", "原文支撑理由", "下一步动作的决策依据", "缺少该材料时结论如何调整"):
                 self.assertIn(question, page)
@@ -358,10 +401,17 @@ class StageFourPartBTests(unittest.TestCase):
                 BudgetExhaustedLLM(),
             )
             t6_page = t6_paths["survey_report_html"].read_text(encoding="utf-8")
-            self.assertIn('id="defense-case"', t6_page)
+            self.assertIn('href="#defense-case"', t6_page)
             self.assertIn("T6 止损回退", t6_page)
             t6_pack = json.loads(t6_paths["defense_and_report_pack"].read_text(encoding="utf-8"))
             self.assertEqual(t6_pack["defense_cases"][0]["slot"], "T6 止损回退")
+            state = json.loads(t6_page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0])
+            self.assertEqual(state["defense_cases"], t6_pack["defense_cases"])
+            status = t6_pack["funnel_and_categories"]["fulltext_status_total"]
+            self.assertGreater(status["no_fulltext"], 0)
+            self.assertEqual(state["breakdowns"][0]["budget_stopped"], status["obtained"])
+            report = t6_paths["survey_report_md"].read_text(encoding="utf-8")
+            self.assertIn(f"其中无全文 {status['no_fulltext']} 篇", report)
             stats = _compute_coverage_stats(selection, pool, t6_records)
             dummy_audit = AuditReport(passed=True)
             fallback_pack = build_report_reconciliation_pack(
@@ -374,11 +424,10 @@ class StageFourPartBTests(unittest.TestCase):
     def test_print_rules_and_report_text_audits(self) -> None:
         css = (Path(__file__).parents[2] / "src" / "citeprobe" / "part_b" / "dashboard.css").read_text(encoding="utf-8")
         print_css = css.split("@media print", 1)[1]
-        self.assertIn("print-color-adjust: exact", print_css)
-        self.assertIn("::details-content", print_css)
-        self.assertRegex(print_css, r"\.chart-grid, \.relation-panel, #defense-case[^}]*display: block")
-        self.assertIn(".kpi-grid { display: grid", print_css)
-        self.assertIn("white-space: normal !important", print_css)
+        self.assertIn("print-color-adjust:exact", print_css)
+        self.assertIn("#paper{display:block", print_css)
+        self.assertIn("table-layout:fixed", print_css)
+        self.assertIn("white-space:normal!important", print_css)
         script = (Path(__file__).parents[2] / "src" / "citeprobe" / "part_b" / "dashboard.js").read_text(encoding="utf-8")
         self.assertIn('window.addEventListener("beforeprint"', script)
         self.assertIn('window.addEventListener("afterprint"', script)

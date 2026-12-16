@@ -39,11 +39,13 @@ from citeprobe.part_b.dashboard import (
     build_report_reconciliation_pack,
     detect_coauthor_overlap,
     ecosystem_markdown,
+    fulltext_status,
     independence_statement,
     render_dashboard,
     _name_keys,
 )
 from citeprobe.part_b.prestige_verifier import _name_pattern
+from citeprobe.part_b.verification_agent import uses_frozen_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +238,7 @@ class RestraintAuditor:
                     target_is_author
                     or not any(term in sentence for term in (
                         "本人参与署名", "目标学者参与署名", f"{config.scholar_name_zh}本人", "目标学者本人",
+                        f"{config.scholar_name_zh}参与署名", f"{config.scholar_name_en}参与署名",
                     ))
                 )
                 for sentence in tagged_sentences
@@ -521,11 +524,11 @@ def _actor_phrase(
             ),
             None,
         )
+        role = "参与署名" if target_is_author else "核心合作者参与"
+        actor = f"{config.scholar_name_zh}{role}的合作团队"
         if external_notable is not None:
-            return f"{config.scholar_name_zh}参与署名的合作团队与{external_notable.name}所在团队"
-        if target_is_author:
-            return f"{config.scholar_name_zh}本人参与署名的合作团队"
-        return f"{config.scholar_name_zh}核心合作者参与的合作团队"
+            actor += f"与{external_notable.name}所在团队"
+        return actor
     for na in record.notable_authors:
         if na.team_phrasing_required:
             return f"{na.name} 所在团队"
@@ -556,7 +559,8 @@ def _deterministic_section(
     lines.append("#### 代表作遴选依据与核心贡献拆解")
     lines.append(f"本工作作为目标学者代表作纳入核查，遴选依据：{work.selection_rationale}")
     lines.append("其核心方法贡献包括：" + "、".join(work.core_method_anchors) + "；")
-    lines.append("资源核查检索线索包括：" + "、".join(work.resource_anchors) + "。锚点仅用于检索与比对，不证明资源由目标论文发布或拥有。")
+    if work.resource_anchors:
+        lines.append("资源核查检索线索包括：" + "、".join(work.resource_anchors) + "。锚点仅用于检索与比对，不证明资源由目标论文发布或拥有。")
     lines.append("")
 
     lines.append("#### 正向实质学术影响核查结论")
@@ -596,7 +600,9 @@ def _deterministic_section(
         f"仅资源复用 {breakdown.resource_reuse_only_count} 篇，"
         f"背景提及过滤 {breakdown.background_filtered_count} 篇，"
         f"负面局限过滤 {breakdown.negative_filtered_count} 篇，"
-        f"全文缺失用途未知 {breakdown.unknown_no_fulltext_count} 篇。"
+        f"未完成核查 {breakdown.unknown_no_fulltext_count} 篇，"
+        f"其中无全文 {sum(r.version_read.source_tier == 'L4_none' for r in work_records)} 篇，"
+        f"已取得全文但预算止损 {sum(r.version_read.source_tier != 'L4_none' and r.citation_category == CitationCategory.Unknown_No_FullText for r in work_records)} 篇。"
     )
     lines.append("本次结论严格限定于实际核查材料。")
     lines.append("")
@@ -611,11 +617,7 @@ def _llm_report_section(
     config: ScholarConfig | None = None,
     pool: CandidatePoolResult | None = None,
 ) -> str:
-    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
-    legacy_frozen_prompt = replay_only and (work.doi or "").lower() in {
-        "10.18653/v1/d17-1155", "10.1109/tpami.2020.3046683",
-        "10.18653/v1/2023.acl-long.482", "10.1162/tacl_a_00642",
-    }
+    legacy_frozen_prompt = uses_frozen_prompt(work)
     overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
     candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
     internal_keys: set[str] = set()
@@ -791,46 +793,22 @@ def _render_markdown(
     ]
     for b in stats.per_work:
         work_records = [record for record in evidence_records if record.target_work_id == b.target_work_id]
-        work_t6_ids = {
-            trace.citing_work_id for trace in (all_traces or [])
-            if trace.target_work_id == b.target_work_id and trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
-        }
-        obtained = sum(record.version_read.source_tier != "L4_none" for record in work_records)
-        completed = sum(record.verification_status.value == "Verified_FullText" for record in work_records)
-        budget_stopped = sum(
-            record.citing_work_id in work_t6_ids
-            and record.version_read.source_tier != "L4_none"
-            and record.citation_category == CitationCategory.Unknown_No_FullText
-            for record in work_records
-        )
-        no_fulltext = sum(record.version_read.source_tier == "L4_none" for record in work_records)
+        status = fulltext_status(work_records, all_traces or [])
         coverage_lines.append(
             f"| {b.target_work_id} | {b.raw_citation_records} | {b.deduplicated_total} | "
-            f"{b.selected_for_fulltext} | {b.skipped_by_budget} | {obtained} | {completed} | {budget_stopped} | {no_fulltext} | {b.positive_impact_count} | "
+            f"{b.selected_for_fulltext} | {b.skipped_by_budget} | {status['obtained']} | {status['verification_completed']} | "
+            f"{status['budget_stopped']} | {status['no_fulltext']} | {b.positive_impact_count} | "
             f"{b.method_adoption_count} | {b.method_extension_count} | {b.positive_eval_only_count} | "
             f"{b.resource_reuse_only_count} | {b.background_filtered_count} | "
             f"{b.negative_filtered_count} | {b.unknown_no_fulltext_count} |"
         )
     if len(stats.per_work) > 1:
         totals = _coverage_total(stats)
-        status_totals = {
-            "obtained": sum(record.version_read.source_tier != "L4_none" for record in evidence_records),
-            "completed": sum(record.verification_status.value == "Verified_FullText" for record in evidence_records),
-            "budget_stopped": sum(
-                record.citing_work_id in {
-                    trace.citing_work_id for trace in (all_traces or [])
-                    if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
-                }
-                and record.version_read.source_tier != "L4_none"
-                and record.citation_category == CitationCategory.Unknown_No_FullText
-                for record in evidence_records
-            ),
-            "no_fulltext": sum(record.version_read.source_tier == "L4_none" for record in evidence_records),
-        }
+        status_totals = fulltext_status(evidence_records, all_traces or [])
         coverage_lines.append(
             f"| 合计 | {totals['raw_citation_records']} | {totals['deduplicated_total']} | "
             f"{totals['selected_for_fulltext']} | {totals['skipped_by_budget']} | {status_totals['obtained']} | "
-            f"{status_totals['completed']} | {status_totals['budget_stopped']} | {status_totals['no_fulltext']} | "
+            f"{status_totals['verification_completed']} | {status_totals['budget_stopped']} | {status_totals['no_fulltext']} | "
             + " | ".join(str(totals[key]) for key in (
                 "positive_impact_count", "method_adoption_count", "method_extension_count",
                 "positive_eval_only_count", "resource_reuse_only_count", "background_filtered_count",
@@ -998,15 +976,12 @@ def run_part_b_m5(
     # Only LLM report_body violations should trigger LLM _revise_report rounds.
     body_violations = auditor.audit(report_body, evidence_records, ecosystem, config=config, pool=pool)
     revision_rounds = 0
-    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
-    frozen_wang_replay = replay_only and all(
-        (work.doi or "").lower() in {
-            "10.18653/v1/d17-1155", "10.1109/tpami.2020.3046683",
-            "10.18653/v1/2023.acl-long.482", "10.1162/tacl_a_00642",
-        }
-        for work in selection.representative_works
+    # The frozen cache has no revision responses for the new disclosure rules.
+    # Rebuild failing sections deterministically in both modes.
+    frozen = all(uses_frozen_prompt(w) for w in selection.representative_works) and any(
+        v.rule_id == "AUD-INDEPENDENCE" for v in body_violations
     )
-    while body_violations and revision_rounds < 2 and not frozen_wang_replay:
+    while body_violations and revision_rounds < 2 and not frozen:
         revised = _revise_report(llm, report_body, body_violations)
         if not revised:
             break

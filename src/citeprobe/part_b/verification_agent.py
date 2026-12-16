@@ -187,7 +187,6 @@ _DATASET_RESOURCE_GUIDANCE = (
     "资源锚点仅用于检索和比对，不证明目标论文发布或拥有该资源。只有目标论文正文或可靠发布来源明确确认资源归属时，"
     "才可将其认定为目标作资源；若施引论文仅在该资源上训练或评测自身模型，且未采用或扩展目标作方法，才归为 Resource_Reuse_Only。"
 )
-_FROZEN_WANG_DOIS = frozenset(_LEAD_SURNAMES)
 _EXPANDED_GUIDANCE = (
     "扩读时先查找目标引文所在的实现句，再跨章节核对采用该步骤的同一任务的实验。"
     "例如，正文若有“We utilize the CoT steps in code summarization”并把目标作列为该步骤的来源，"
@@ -472,6 +471,11 @@ def _parse_category(raw: str | None) -> CitationCategory:
 # ---------------------------------------------------------------------------
 
 
+def uses_frozen_prompt(work: RepresentativeWork) -> bool:
+    """Choose the same request schema when populating and replaying the cache."""
+    return (work.doi or "").lower() in _LEAD_SURNAMES
+
+
 def _build_classify_messages(
     work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False,
     legacy_frozen_prompt: bool = False,
@@ -523,11 +527,9 @@ def _call_classifier(
     context_text: str,
     tier: str,
 ) -> dict:
-    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
-    legacy_frozen_prompt = replay_only and (work.doi or "").lower() in _FROZEN_WANG_DOIS
     messages = _build_classify_messages(
         work, candidate, context_text, expanded=tier == "reason",
-        legacy_frozen_prompt=legacy_frozen_prompt,
+        legacy_frozen_prompt=uses_frozen_prompt(work),
     )
     try:
         result = llm.chat_json(messages, tier=tier)
@@ -557,11 +559,6 @@ def _llm_boundary_check(
     current_category: CitationCategory,
 ) -> dict:
     """Reason-tier re-check of the method-vs-resource boundary (T5)."""
-    if (
-        bool(getattr(getattr(llm, "cache", None), "replay_only", False))
-        and (work.doi or "").lower() in _FROZEN_WANG_DOIS
-    ):
-        return {}
     system = (
         "你是引文边界复核器。判断施引论文究竟是「采用了目标代表作的核心方法」，"
         "还是「仅复用了其配套数据集或评测基准」。必须依据核心方法锚点与配套资源锚点"
@@ -1104,7 +1101,7 @@ def run_part_b_m4(
         work = works.get(candidate.target_work_id)
         if work is None:
             continue
-        if budget_exhausted:
+        if budget_exhausted and corpus_store.get_doc(candidate.citing_work_id).has_fulltext:
             doc = corpus_store.get_doc(candidate.citing_work_id)
             t6 = _make_t6_trace(candidate, work, "LLM 调用预算耗尽，停止继续核查。")
             all_traces.append(t6)
