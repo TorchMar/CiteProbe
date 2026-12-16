@@ -102,10 +102,10 @@
       <div class="table-scroll">
         <table class="coverage-data-table">
           <thead>
-            <tr><th>代表作</th><th>去重前</th><th>去重后</th><th>精查</th><th>全文成功</th><th>正向影响</th><th>资源复用</th></tr>
+            <tr><th>代表作</th><th>去重前</th><th>去重后</th><th>精查</th><th>取得全文</th><th>核查完成</th><th>预算止损</th><th>无全文</th><th>正向影响</th><th>资源复用</th></tr>
           </thead>
           <tbody>
-            {% for b in breakdowns %}<tr><td>{{ b.target_work_id }}</td><td>{{ b.raw_citation_records }}</td><td>{{ b.deduplicated_total }}</td><td>{{ b.selected_for_fulltext }}</td><td>{{ b.selected_for_fulltext - b.unknown_no_fulltext_count }}</td><td>{{ b.positive_impact_count }}</td><td>{{ b.resource_reuse_only_count }}</td></tr>{% endfor %}
+            {% for b in breakdowns %}<tr><td>{{ b.target_work_id }}</td><td>{{ b.raw_citation_records }}</td><td>{{ b.deduplicated_total }}</td><td>{{ b.selected_for_fulltext }}</td><td>{{ b.fulltext_obtained_count }}</td><td>{{ b.verification_completed_count }}</td><td>{{ b.budget_stopped_count }}</td><td>{{ b.no_fulltext_count }}</td><td>{{ b.positive_impact_count }}</td><td>{{ b.resource_reuse_only_count }}</td></tr>{% endfor %}
           </tbody>
         </table>
       </div>
@@ -196,9 +196,9 @@
     <div class="defense-case-card" data-case-card="{{ loop.index0 }}"{% if not loop.first %} hidden{% endif %}>
       <div class="defense-case-summary"><strong>{{ case.evidence_id }} · {{ case.title }}</strong><span>{{ case.year }} · {{ case.venue }} · {{ case.category_label }}</span></div>
       <div class="defense-q-grid">
-        <article class="defense-q-card"><h3>判断依据所在</h3><p><b>所读版本</b> {{ case.version_label }}（{{ case.version_tier }}）{% if case.version_url %} · <a href="{{ case.version_url }}" rel="noopener">打开来源</a>{% endif %}</p><p><b>来源独立性</b> {{ case.independence }}</p>{% for author in case.authors %}<p><b>{{ author.display_name }}</b>，{{ author.role }}，{{ author.title }}，{{ author.source }}{% if author.url %} · <a href="{{ author.url }}" rel="noopener">核验来源</a>{% endif %}</p>{% endfor %}</article>
-        <article class="defense-q-card"><h3>原文支撑理由</h3><p>{{ case.section_title }} · {{ case.location_label }}</p><blockquote>{{ case.quote }}</blockquote><p>{{ case.rationale }}</p></article>
-        <article class="defense-q-card"><h3>下一步动作的决策依据</h3>{% if case.trace %}<p><b>{{ case.trace.trigger_label }} · {{ case.trace.trace_id }}</b></p><p><b>观测缺口</b> {{ case.trace.observed_gap }}</p><p><b>执行动作</b> {{ case.trace.action_taken }}</p><p><b>动作结果</b> {{ case.trace.action_result }}</p>{% else %}<p>无需追加动作，依据当前全文与证据完成判定。</p>{% endif %}</article>
+        <article class="defense-q-card"><h3>判断依据所在</h3><p><b>所读版本</b> {{ case.version_label }} · {{ case.version_tier }}{% if case.version_url %} · <a href="{{ case.version_url }}" rel="noopener">打开来源</a>{% endif %}</p><p><b>来源独立性</b> {{ case.independence }}</p>{% for author in case.authors %}<p><b>{{ author.display_name }}</b>，{{ author.role }}，{{ author.title }}，{{ author.source }}{% if author.url %} · <a href="{{ author.url }}" rel="noopener">核验来源</a>{% endif %}</p>{% endfor %}</article>
+        <article class="defense-q-card"><h3>原文支撑理由</h3>{% for quote in case.evidence_quotes %}<p>{{ quote.section_title }} · {{ quote.location_label }}{% if quote.was_expanded %} · 扩读证据{% endif %}</p><blockquote><mark>{{ quote.quote }}</mark></blockquote>{% endfor %}<p>{{ case.rationale }}</p></article>
+        <article class="defense-q-card"><h3>下一步动作的决策依据</h3>{% if case.trace_chain %}{% for trace in case.trace_chain %}<p><b>{{ trace.trigger_label }} · {{ trace.trace_id }}</b></p><p><b>观测缺口</b> {{ trace.observed_gap }}</p><p><b>执行动作</b> {{ trace.action_taken }}</p><p><b>动作结果</b> {{ trace.action_result }}</p>{% endfor %}{% else %}<p>无需追加动作，依据当前全文与证据完成判定。</p>{% endif %}</article>
         <article class="defense-q-card defense-counterfactual"><h3>缺少该材料时结论如何调整</h3><p>{{ case.conclusion_delta }}</p><small>{{ case.boundary }}</small></article>
       </div>
     </div>

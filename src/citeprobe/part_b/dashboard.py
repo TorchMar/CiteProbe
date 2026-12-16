@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
+from citeprobe.contracts import CitationCategory, TriggerCode
 
 ASSETS = Path(__file__).parent
 
@@ -546,20 +547,28 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         traces_by_work.setdefault(trace.citing_work_id, []).append(trace)
 
     def make_case(record, slot: str) -> dict:
-        relevant = traces_by_work.get(record.citing_work_id, [])
-        representative = min(
-            relevant,
-            key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99),
-            default=None,
-        )
-        mention = record.mentions[0] if record.mentions else None
+        relevant = [
+            trace for trace in traces
+            if trace.citing_work_id == record.citing_work_id
+            or (trace.target_work_id == record.target_work_id and trace.trigger_code.value == "T1_Disambiguation")
+        ]
+        if slot == "T6 止损回退":
+            relevant = [trace for trace in relevant if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"]
+        relevant = sorted(relevant, key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99))
+        representative = relevant[0] if relevant else None
+        main_mention = next((mention for mention in record.mentions if mention.was_expanded), None)
+        if slot == "正向标杆" and any(t.trigger_code.value == "T2_Context_Expansion" for t in relevant):
+            main_mention = main_mention or next(iter(record.mentions), None)
+        mention = main_mention or (record.mentions[0] if record.mentions else None)
         citation_candidate = candidates.get(record.citing_work_id)
         independence = (
             "含目标学者或合作团队" if overlap.get(record.citing_work_id)
             else "独立第三方" if citation_candidate and citation_candidate.authors
             else "待核验"
         )
-        if record.included_in_positive_impact:
+        if slot == "T6 止损回退":
+            counterfactual = representative.conclusion_delta if representative else "预算耗尽时停止核查，将未完成项保留为未知，不计入正向影响。"
+        elif record.included_in_positive_impact:
             counterfactual = (
                 representative.conclusion_delta if representative
                 else "缺少正文与作者核验材料时，正向影响结论应降为待核验。"
@@ -605,8 +614,20 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
             "section_title": sanitize_external_text(mention.section_title, 160) if mention else "未提供段落定位",
             "location_label": sanitize_external_text(mention.location_label, 120) if mention else "未提供段落定位",
             "quote": mention.verbatim_quote if mention else "未提供可回查短引。",
+            "quote_expanded": bool(mention and mention.was_expanded),
+            "evidence_quotes": [
+                {
+                    "section_title": sanitize_external_text(item.section_title, 160),
+                    "location_label": sanitize_external_text(item.location_label, 120),
+                    "para_idx": item.para_idx,
+                    "quote": item.verbatim_quote,
+                    "was_expanded": item.was_expanded,
+                }
+                for item in record.mentions
+            ],
             "rationale": sanitize_external_text(record.decision_rationale, 500),
             "trace": trace_view,
+            "trace_chain": [_clean_trace_dict(trace) for trace in relevant],
             "conclusion_delta": sanitize_external_text(counterfactual, 500),
             "boundary": "正向结论必须同时说明执行主体、方法步骤和可回查原句。"
             if record.included_in_positive_impact
@@ -639,12 +660,16 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
     resource_cases = [
         record for record in records
         if record.citation_category.value == "Resource_Reuse_Only"
-        and any(t.trigger_code.value == "T5_Resource_Downgrade" for t in traces_by_work.get(record.citing_work_id, []))
     ]
-    if not resource_cases:
-        resource_cases = [record for record in records if record.citation_category.value == "Resource_Reuse_Only"]
     if resource_cases:
-        boundary = min(resource_cases, key=lambda record: record.evidence_id)
+        def resource_score(record) -> tuple[int, int, int, int, str]:
+            related = traces_by_work.get(record.citing_work_id, [])
+            has_t5 = any(t.trigger_code.value == "T5_Resource_Downgrade" for t in related)
+            independent = not overlap.get(record.citing_work_id)
+            same_work = any(case["slot"] == "正向标杆" and case["evidence_id"].split("-E", 1)[0] == record.target_work_id for case in cases)
+            return (int(same_work), int(independent), int(has_t5), len(record.mentions), record.evidence_id)
+
+        boundary = max(resource_cases, key=resource_score)
         cases.append(make_case(boundary, "资源边界对照"))
     elif not cases:
         t6_records = [
@@ -663,35 +688,78 @@ def build_report_reconciliation_pack(
     """Build the deterministic cross-deliverable ledger for the course report."""
     overlap = detect_coauthor_overlap(config, pool)
     candidates_with_authors = {c.citing_work_id for c in pool.candidates if c.authors}
-    conservation_ok = True
+    candidate_counts = {work.work_id: sum(c.target_work_id == work.work_id for c in pool.candidates) for work in selection.representative_works}
+    record_counts = {work.work_id: sum(r.target_work_id == work.work_id for r in records) for work in selection.representative_works}
+    source_funnels = {funnel.target_work_id: funnel for funnel in pool.funnels}
+    funnel_checks = {}
+    selected_work_ids = {work.work_id for work in selection.representative_works}
+    stats_work_ids = {breakdown.target_work_id for breakdown in stats.per_work}
+    conservation_ok = selected_work_ids == stats_work_ids
     for breakdown in stats.per_work:
+        work_id = breakdown.target_work_id
+        source_funnel = source_funnels.get(work_id)
         try:
             breakdown.validate_conservation()
         except ValueError:
             conservation_ok = False
-            break
-    quotes_grounded = True
+        work_records = [record for record in records if record.target_work_id == work_id]
+        category_counts = {category.value: 0 for category in CitationCategory}
+        for record in work_records:
+            category_counts[record.citation_category.value] += 1
+        category_match = (
+            category_counts["Method_Adoption"] == breakdown.method_adoption_count
+            and category_counts["Method_Extension"] == breakdown.method_extension_count
+            and category_counts["Positive_Evaluation"] == breakdown.positive_eval_only_count
+            and category_counts["Resource_Reuse_Only"] == breakdown.resource_reuse_only_count
+            and category_counts["Background_Mention"] == breakdown.background_filtered_count
+            and category_counts["Negative_Or_Limitation"] == breakdown.negative_filtered_count
+            and category_counts["Unknown_No_FullText"] == breakdown.unknown_no_fulltext_count
+        )
+        source_matches = bool(source_funnel) and all(
+            getattr(source_funnel, key) == getattr(breakdown, key)
+            for key in ("raw_citation_records", "deduplicated_total", "selected_for_fulltext", "skipped_by_budget")
+        )
+        consistent = (
+            candidate_counts.get(work_id, 0) == breakdown.selected_for_fulltext
+            and record_counts.get(work_id, 0) == breakdown.selected_for_fulltext
+            and category_match
+            and source_matches
+        )
+        funnel_checks[work_id] = {
+            "candidate_count_matches_selected": candidate_counts.get(work_id, 0) == breakdown.selected_for_fulltext,
+            "evidence_count_matches_selected": record_counts.get(work_id, 0) == breakdown.selected_for_fulltext,
+            "category_counts_match_evidence": category_match,
+            "stats_match_source_funnel": source_matches,
+            "conserved": consistent,
+        }
+        conservation_ok = conservation_ok and consistent
+    selected_candidate_ids = {candidate.citing_work_id for candidate in pool.candidates}
+    evidence_ids_by_work = {record.citing_work_id for record in records}
+    conservation_ok = conservation_ok and selected_candidate_ids == evidence_ids_by_work
+
+    quotes_grounded = corpus_store is not None
     if corpus_store is not None:
         for record in records:
             try:
-                paragraphs = {p.para_idx: " ".join(p.text.split()).casefold() for p in corpus_store.get_doc(record.citing_work_id).paragraphs}
+                paragraphs = {p.para_idx: " ".join(p.text.split()) for p in corpus_store.get_doc(record.citing_work_id).paragraphs}
             except KeyError:
                 paragraphs = {}
             for mention in record.mentions:
-                quote = " ".join(mention.verbatim_quote.split()).casefold()
-                if not quote or quote not in paragraphs.get(mention.para_idx, ""):
+                quote = " ".join(mention.verbatim_quote.split())
+                locations = [paragraphs.get(mention.para_idx, "")] if mention.para_idx is not None else list(paragraphs.values())
+                if not quote or not any(quote in paragraph for paragraph in locations):
                     quotes_grounded = False
                     break
             if not quotes_grounded:
                 break
-    trigger_counts: dict[str, int] = {}
+    trigger_counts: dict[str, int] = {trigger.value: 0 for trigger in TriggerCode}
     for trace in traces:
         trigger_counts[trace.trigger_code.value] = trigger_counts.get(trace.trigger_code.value, 0) + 1
-    categories: dict[str, int] = {}
+    categories: dict[str, int] = {category.value: 0 for category in CitationCategory}
     for record in records:
         key = record.citation_category.value
         categories[key] = categories.get(key, 0) + 1
-    tiers: dict[str, int] = {}
+    tiers: dict[str, int] = {tier: 0 for tier in ("L1_arxiv_html", "L2_acl_pdf", "L3_preprint_fallback", "L4_none")}
     for record in records:
         key = record.version_read.source_tier
         tiers[key] = tiers.get(key, 0) + 1
@@ -699,6 +767,21 @@ def build_report_reconciliation_pack(
     funnel_rows = [row.model_dump(mode="json") for row in stats.per_work]
     totals = {key: sum(row[key] for row in funnel_rows) for key in funnel_rows[0] if key != "target_work_id"}
     totals["target_work_id"] = "合计"
+    fulltext_by_work = {}
+    for work in selection.representative_works:
+        work_records = [record for record in records if record.target_work_id == work.work_id]
+        fulltext_by_work[work.work_id] = {
+            "obtained": sum(record.version_read.source_tier != "L4_none" for record in work_records),
+            "verification_completed": sum(record.verification_status.value == "Verified_FullText" for record in work_records),
+            "budget_stopped": sum(
+                record.citation_category.value == "Unknown_No_FullText"
+                and record.version_read.source_tier != "L4_none"
+                and any(trace.trigger_code == TriggerCode.T6_Stop_Unknown_Or_Budget and trace.citing_work_id == record.citing_work_id for trace in traces)
+                for record in work_records
+            ),
+            "no_fulltext": sum(record.version_read.source_tier == "L4_none" for record in work_records),
+        }
+    total_fulltext = {key: sum(row[key] for row in fulltext_by_work.values()) for key in ("obtained", "verification_completed", "budget_stopped", "no_fulltext")}
     audit_zero_errors = bool(audit_report and audit_report.passed and not any(v.severity == "error" for v in audit_report.violations))
     optional: dict = {}
     if ecosystem:
@@ -727,6 +810,8 @@ def build_report_reconciliation_pack(
             "disambiguation_anchor_count": sum(bool(value) for value in config.disambiguation_ids.model_dump().values()),
             "excluded_homonym_count": len(selection.excluded_homonyms),
             "api_budget": config.api_budget.model_dump(mode="json"),
+            "representative_work_limit": config.max_representative_works,
+            "citing_sample_quota_per_work": config.max_citing_per_work,
             "year_range": list(config.year_range),
             "works": [work.model_dump(mode="json") for work in selection.representative_works],
         },
@@ -734,10 +819,13 @@ def build_report_reconciliation_pack(
             "all_funnels_conserved": conservation_ok,
             "all_quotes_grounded_in_corpus": quotes_grounded,
             "audit_passed_zero_errors": audit_zero_errors,
+            "per_work_funnel_checks": funnel_checks,
         },
         "funnel_and_categories": {
             "per_work": funnel_rows,
             "total": totals,
+            "fulltext_status_by_work": fulltext_by_work,
+            "fulltext_status_total": total_fulltext,
             "fulltext_tiers": tiers,
             "positive_independence": {
                 "independent_third_party": sum(not overlap.get(r.citing_work_id) and r.citing_work_id in candidates_with_authors for r in positive),
@@ -861,6 +949,20 @@ def render_dashboard(
             })
 
     defense_cases = select_defense_cases(records, traces, config, pool)
+    t6_work_counts: dict[str, int] = {}
+    for trace in traces:
+        if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget":
+            t6_work_counts[trace.target_work_id] = t6_work_counts.get(trace.target_work_id, 0) + 1
+    breakdown_views = []
+    for breakdown in stats.per_work:
+        work_records = [record for record in records if record.target_work_id == breakdown.target_work_id]
+        breakdown_views.append({
+            **breakdown.model_dump(mode="json"),
+            "fulltext_obtained_count": sum(record.version_read.source_tier != "L4_none" for record in work_records),
+            "verification_completed_count": sum(record.verification_status.value == "Verified_FullText" for record in work_records),
+            "budget_stopped_count": t6_work_counts.get(breakdown.target_work_id, 0),
+            "no_fulltext_count": sum(record.version_read.source_tier == "L4_none" for record in work_records),
+        })
 
     ecosystem_view = None
     if ecosystem and ecosystem.artifacts:
@@ -910,7 +1012,7 @@ def render_dashboard(
         },
         "records": views,
         "traces": cleaned_all_traces,
-        "breakdowns": [b.model_dump(mode="json") for b in stats.per_work],
+        "breakdowns": breakdown_views,
         "works": works_view,
         "categories": CATEGORY_LABELS,
         "verification_labels": VERIFICATION_LABELS,
@@ -928,7 +1030,7 @@ def render_dashboard(
         .replace("&", "\\u0026")
     )
 
-    display_breakdowns = [b.model_dump(mode="json") for b in stats.per_work]
+    display_breakdowns = [dict(row) for row in breakdown_views]
     if len(display_breakdowns) > 1:
         total = {"target_work_id": "合计"}
         for key in display_breakdowns[0]:

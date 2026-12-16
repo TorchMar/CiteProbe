@@ -1983,8 +1983,10 @@ mark {
   body { background: #ffffff !important; color: #182d42 !important; }
   .masthead, .work-tabs, #active-work-banner button, #clear-category-btn, .scope-switch,
   #defense-case .spotlight-actions, .evidence-sidebar, .drawer-scrim, .ev-drawer { display: none !important; }
-  .chart-grid, .relation-panel, #defense-case, .hero-top, .kpi-grid, .coverage-table-panel,
-  .report-copy, .isolation-zone, .static-index { display: block; visibility: visible !important; }
+  .chart-grid, .relation-panel, #defense-case, .hero-top, .coverage-table-panel,
+  .report-copy, .static-index { display: block; visibility: visible !important; }
+  .kpi-grid { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  .isolation-zone { display: grid !important; }
   .report-layout { display: block; }
   .panel, .isolation-zone { box-shadow: none !important; }
   details.coverage-table-panel > :not(summary), details.static-index > :not(summary) { display: block !important; }
@@ -1995,7 +1997,7 @@ mark {
   .relation-canvas { min-width: 0 !important; width: 100% !important; }
   #relation-chart { width: 100% !important; height: auto !important; }
   table { width: 100% !important; table-layout: fixed; font-size: 10px !important; }
-  th, td { overflow-wrap: anywhere !important; }
+  th, td { overflow-wrap: anywhere !important; white-space: normal !important; }
   thead { display: table-header-group; }
   tr, .kpi, .chart-panel, .defense-spotlight, .defense-q-card, .audit-stat { break-inside: avoid; page-break-inside: avoid; }
   h2, h3, h4 { break-after: avoid; page-break-after: avoid; }

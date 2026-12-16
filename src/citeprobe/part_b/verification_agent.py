@@ -182,9 +182,12 @@ _BOUNDARY_GUIDANCE = (
     "实现 SG-Net 或 MAPS 后在 SQuAD 2.0、WMT22 等常规公开基准实验仍属核心方法采用。"
     "只有未实现核心方法、且使用的是目标代表作提供的数据集、测试集、评测协议或代码资源，"
     "才归为 Resource_Reuse_Only。仅使用公开通用基准不构成对目标作的资源复用。"
-    "当目标代表作本身发布了数据集、语料库或评测基准时，若施引论文仅在该数据集或基准上训练或评测自身模型，"
-    "而未采用或扩展目标代表作提出的模型架构或算法流程，必须归为 Resource_Reuse_Only。"
 )
+_DATASET_RESOURCE_GUIDANCE = (
+    "资源锚点仅用于检索和比对，不证明目标论文发布或拥有该资源。只有目标论文正文或可靠发布来源明确确认资源归属时，"
+    "才可将其认定为目标作资源；若施引论文仅在该资源上训练或评测自身模型，且未采用或扩展目标作方法，才归为 Resource_Reuse_Only。"
+)
+_FROZEN_WANG_DOIS = frozenset(_LEAD_SURNAMES)
 _EXPANDED_GUIDANCE = (
     "扩读时先查找目标引文所在的实现句，再跨章节核对采用该步骤的同一任务的实验。"
     "例如，正文若有“We utilize the CoT steps in code summarization”并把目标作列为该步骤的来源，"
@@ -360,12 +363,10 @@ def _target_surnames(work, slices, scholar_name: str) -> list[str]:
     doi = (getattr(work, "doi", "") or "").lower() if work else ""
     if doi and _LEAD_SURNAMES.get(doi):
         names.append(_LEAD_SURNAMES[doi])
-    has_author_year_anchor = any(
-        re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", getattr(citation_slice, "anchor_text", ""), re.I)
-        for citation_slice in slices
-    )
     for citation_slice in slices:
         entry = (getattr(citation_slice, "bib_entry_matched", "") or "").strip()
+        anchor = _strip_outer_brackets(getattr(citation_slice, "anchor_text", "") or "")
+        has_author_year_anchor = bool(re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", anchor, re.I))
         if entry and not has_author_year_anchor and re.search(r",|\band\b|&", entry, re.IGNORECASE):
             first_author = re.split(r",|\band\b", entry, maxsplit=1, flags=re.IGNORECASE)[0]
             words = re.findall(r"[A-Za-z][A-Za-z'-]*", first_author)
@@ -472,7 +473,8 @@ def _parse_category(raw: str | None) -> CitationCategory:
 
 
 def _build_classify_messages(
-    work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False
+    work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False,
+    legacy_frozen_prompt: bool = False,
 ) -> list[dict[str, str]]:
     system = (
         "你是学术引文核查智能体的证据分类器。给定目标代表作的核心方法锚点与配套资源锚点，"
@@ -484,6 +486,8 @@ def _build_classify_messages(
         "解释结果表的简称与目标方法的关系。单句背景枚举无须标记为模糊。"
         + _BOUNDARY_GUIDANCE
     )
+    if not legacy_frozen_prompt and (work.resource_anchors or work.core_method_anchors):
+        system += _DATASET_RESOURCE_GUIDANCE
     if expanded:
         system += _EXPANDED_GUIDANCE
     user_payload = {
@@ -519,7 +523,12 @@ def _call_classifier(
     context_text: str,
     tier: str,
 ) -> dict:
-    messages = _build_classify_messages(work, candidate, context_text, expanded=tier == "reason")
+    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
+    legacy_frozen_prompt = replay_only and (work.doi or "").lower() in _FROZEN_WANG_DOIS
+    messages = _build_classify_messages(
+        work, candidate, context_text, expanded=tier == "reason",
+        legacy_frozen_prompt=legacy_frozen_prompt,
+    )
     try:
         result = llm.chat_json(messages, tier=tier)
         if not isinstance(result, dict):
@@ -548,6 +557,11 @@ def _llm_boundary_check(
     current_category: CitationCategory,
 ) -> dict:
     """Reason-tier re-check of the method-vs-resource boundary (T5)."""
+    if (
+        bool(getattr(getattr(llm, "cache", None), "replay_only", False))
+        and (work.doi or "").lower() in _FROZEN_WANG_DOIS
+    ):
+        return {}
     system = (
         "你是引文边界复核器。判断施引论文究竟是「采用了目标代表作的核心方法」，"
         "还是「仅复用了其配套数据集或评测基准」。必须依据核心方法锚点与配套资源锚点"

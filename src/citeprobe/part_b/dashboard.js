@@ -89,7 +89,7 @@
       .map((a) => `<span class="anchor-tag">核心方法：${esc(a)}</span>`)
       .join("");
     const resTags = (work.resource_anchors || [])
-      .map((a) => `<span class="anchor-tag res">配套资源：${esc(a)}</span>`)
+      .map((a) => `<span class="anchor-tag res">资源检索线索：${esc(a)}</span>`)
       .join("");
     banner.innerHTML =
       `<div><strong lang="en">${esc(work.work_id)} · ${esc(work.title)}</strong>` +
@@ -112,6 +112,10 @@
     const selected = sum(rows, "selected_for_fulltext");
     const fetched = visible.filter((r) => r.has_fulltext).length;
     const verified = visible.filter((r) => r.verification_status === "Verified_FullText").length;
+    const budgetStopped = visible.filter((r) =>
+      (r.traces || []).some((trace) => trace.trigger_code === "T6_Stop_Unknown_Or_Budget") && r.has_fulltext
+    ).length;
+    const noFulltext = visible.filter((r) => !r.has_fulltext).length;
     const positive = visible.filter((r) => r.included_in_positive_impact);
     const independent = positive.filter((r) => r.independence === "独立第三方").length;
     const related = positive.filter((r) => r.independence === "含目标学者或合作团队").length;
@@ -133,12 +137,9 @@
 
     if (selected === 0) {
       $("#kpi-fulltext").textContent = "暂无抽样精查样本";
-    } else if (fetched === verified) {
-      $("#kpi-fulltext").textContent =
-        `公开全文获取 ${fetched} / ${selected} (${Math.round((fetched / selected) * 100)}%)`;
     } else {
       $("#kpi-fulltext").textContent =
-        `全文获取 ${fetched}/${selected} · 核查完成 ${verified}/${selected}`;
+        `全文取得 ${fetched}/${selected} · 核查完成 ${verified} · 预算止损 ${budgetStopped} · 无全文 ${noFulltext}`;
     }
 
     $("#kpi-positive").textContent = String(positive.length);

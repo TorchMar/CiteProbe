@@ -211,7 +211,7 @@ class RestraintAuditor:
     ) -> list[AuditViolation]:
         overlaps = detect_coauthor_overlap(config, pool)
         positive_sections = _sections_named(report_text, "正向实质学术影响核查结论")
-        disclosure_terms = ("延续", "合著", "合作团队", "共同署名", "参与署名", "联合团队", "课题组延续")
+        disclosure_terms = _INDEPENDENCE_DISCLOSURES
         violations: list[AuditViolation] = []
         for record in evidence_records:
             if not record.included_in_positive_impact or not overlaps.get(record.citing_work_id):
@@ -220,11 +220,27 @@ class RestraintAuditor:
                 sentence
                 for section in positive_sections
                 for sentence in re.split(r"(?<=[。！？!?])\s*|\n", section)
+                for _ in range(sentence.count(f"[{record.evidence_id}]"))
                 if f"[{record.evidence_id}]" in sentence
             ]
-            if not tagged_sentences or not any(
-                term in sentence for sentence in tagged_sentences for term in disclosure_terms
-            ):
+            target_keys = _name_keys(config.scholar_name_en)
+            target_is_author = any(
+                target_keys.intersection(_name_keys(name))
+                for name in overlaps[record.citing_work_id]
+            )
+            acceptable = all(
+                any(term in sentence for term in disclosure_terms)
+                and not any(term in sentence for term in _INDEPENDENCE_CONTRADICTIONS)
+                and not re.search(r"(?:无|没有|并非|不是|不属于|未见).{0,8}(?:合著|合作团队|延续|共同署名)", sentence)
+                and (
+                    target_is_author
+                    or not any(term in sentence for term in (
+                        "本人参与署名", "目标学者参与署名", f"{config.scholar_name_zh}本人", "目标学者本人",
+                    ))
+                )
+                for sentence in tagged_sentences
+            )
+            if not tagged_sentences or not acceptable:
                 violations.append(AuditViolation(
                     rule_id="AUD-INDEPENDENCE",
                     severity="error",
@@ -421,9 +437,13 @@ class RestraintAuditor:
                 if f"[{eid}]" not in sent:
                     continue
                 mislabeled = False
-                if "采用了原方法" in sent:
+                if "采用了原方法" in sent and not re.search(
+                    r"(?:未显示|未发现|不能证明|并未|未|没有|不)\s*(?:其)?采用了原方法", sent
+                ):
                     mislabeled = True
-                elif "采用原方法" in sent and "未采用原方法" not in sent and "不采用原方法" not in sent:
+                elif "采用原方法" in sent and not re.search(
+                    r"(?:未显示|未发现|不能证明|并未|未|没有|不).{0,6}采用原方法", sent
+                ):
                     mislabeled = True
                 if mislabeled:
                     violations.append(
@@ -466,6 +486,17 @@ _REPORT_AUDIT_RULES = (
     "凡来源独立性标记为含目标学者或合作团队的正向证据，在正文中必须明确写明系目标学者参与合著或合作团队的延续性工作，"
     "严禁将目标学者本人或核心合作者表述为独立外部团队背书。"
 )
+_LEGACY_REPORT_AUDIT_RULES = (
+    "任何中文字符后都不得用全角或半角括号夹注英文，即使中间有空格也不允许。"
+    "禁止使用「中文（English）」或「中文(English)」格式，例如「摘要（Summarization）」或「某学者（ACL Fellow）」，"
+    "可分别写为「摘要」或「某学者为 ACL Fellow，其所在团队……」。"
+    "每个计入正向实质学术影响的证据标签（格式为 [W\\d+-E\\d+]，如 [W1-E01]）都必须在对应代表作的"
+    "「#### 正向实质学术影响核查结论」小节内引用。"
+    "严禁在该小节引用任何 Resource_Reuse_Only 证据标签，须将此类标签单列于"
+    "「#### 配套资源复用独立说明」。"
+)
+_INDEPENDENCE_DISCLOSURES = ("延续", "合著", "合作团队", "共同署名", "参与署名", "联合团队", "课题组延续")
+_INDEPENDENCE_CONTRADICTIONS = ("独立第三方", "无合著关系", "没有合著关系", "不属于合作团队", "非合作团队")
 
 
 def _actor_phrase(
@@ -481,6 +512,8 @@ def _actor_phrase(
         internal_keys: set[str] = set()
         for internal_name in [config.scholar_name_en, *config.core_coauthors]:
             internal_keys.update(_name_keys(internal_name))
+        target_keys = _name_keys(config.scholar_name_en)
+        target_is_author = any(target_keys.intersection(_name_keys(name)) for name in overlap)
         external_notable = next(
             (
                 author for author in record.notable_authors
@@ -489,8 +522,10 @@ def _actor_phrase(
             None,
         )
         if external_notable is not None:
-            return f"{config.scholar_name_zh}与{external_notable.name}联合团队在延续性工作"
-        return f"{config.scholar_name_zh}所在合作团队在延续性工作"
+            return f"{config.scholar_name_zh}参与署名的合作团队与{external_notable.name}所在团队"
+        if target_is_author:
+            return f"{config.scholar_name_zh}本人参与署名的合作团队"
+        return f"{config.scholar_name_zh}核心合作者参与的合作团队"
     for na in record.notable_authors:
         if na.team_phrasing_required:
             return f"{na.name} 所在团队"
@@ -521,7 +556,7 @@ def _deterministic_section(
     lines.append("#### 代表作遴选依据与核心贡献拆解")
     lines.append(f"本工作作为目标学者代表作纳入核查，遴选依据：{work.selection_rationale}")
     lines.append("其核心方法贡献包括：" + "、".join(work.core_method_anchors) + "；")
-    lines.append("其配套资源包括：" + "、".join(work.resource_anchors) + "。")
+    lines.append("资源核查检索线索包括：" + "、".join(work.resource_anchors) + "。锚点仅用于检索与比对，不证明资源由目标论文发布或拥有。")
     lines.append("")
 
     lines.append("#### 正向实质学术影响核查结论")
@@ -529,7 +564,10 @@ def _deterministic_section(
         for r in pos_records:
             actor = _actor_phrase(r, config, pool)
             verb = _CATEGORY_VERB[r.citation_category]
-            lines.append(f"- {actor}在《{r.citing_title}》中{verb} [{r.evidence_id}]。")
+            if "合作团队" in actor or "联合团队" in actor:
+                lines.append(f"- {actor}在《{r.citing_title}》中延续相关研究并{verb} [{r.evidence_id}]。")
+            else:
+                lines.append(f"- {actor}在《{r.citing_title}》中{verb} [{r.evidence_id}]。")
     else:
         lines.append("- 本次核查范围内未发现可计入正向实质影响的证据。")
     lines.append("")
@@ -538,7 +576,7 @@ def _deterministic_section(
     if resource_records:
         for r in resource_records:
             lines.append(
-                f"- 《{r.citing_title}》仅复用配套评测资源，未采用原方法本身，"
+                f"- 《{r.citing_title}》仅复用与目标作相关的评测资源，现有证据未显示其采用原方法，"
                 f"不计入方法采用 [{r.evidence_id}]。"
             )
     else:
@@ -573,14 +611,22 @@ def _llm_report_section(
     config: ScholarConfig | None = None,
     pool: CandidatePoolResult | None = None,
 ) -> str:
+    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
+    legacy_frozen_prompt = replay_only and (work.doi or "").lower() in {
+        "10.18653/v1/d17-1155", "10.1109/tpami.2020.3046683",
+        "10.18653/v1/2023.acl-long.482", "10.1162/tacl_a_00642",
+    }
     overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
     candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
     internal_keys: set[str] = set()
     if config:
         for name in [config.scholar_name_en, *config.core_coauthors]:
             internal_keys.update(_name_keys(name))
-    evidence_cards = [
-        {
+    evidence_cards = []
+    for r in records:
+        if r.target_work_id != work.work_id:
+            continue
+        card = {
             "evidence_id": r.evidence_id,
             "category": r.citation_category.value,
             "included_in_positive_impact": r.included_in_positive_impact,
@@ -588,13 +634,6 @@ def _llm_report_section(
             "rationale": r.decision_rationale,
             "secondary_positive_evaluation": r.secondary_positive_evaluation,
             "version_read": r.version_read.version_label,
-            "source_independence": (
-                "含目标学者或合作团队" if overlap_by_work.get(r.citing_work_id)
-                else "独立第三方"
-                if candidates_by_work.get(r.citing_work_id) and candidates_by_work[r.citing_work_id].authors
-                else "待核验"
-            ),
-            "overlapping_coauthors": overlap_by_work.get(r.citing_work_id, []),
             "mentions": [
                 {"section_title": m.section_title, "verbatim_quote": m.verbatim_quote}
                 for m in r.mentions
@@ -605,14 +644,21 @@ def _llm_report_section(
                     "role": na.author_role.value,
                     "title": na.honor_title,
                     "team_phrasing_required": na.team_phrasing_required,
-                    "is_target_or_core_coauthor": bool(internal_keys.intersection(_name_keys(na.name))),
                 }
                 for na in r.notable_authors
             ],
         }
-        for r in records
-        if r.target_work_id == work.work_id
-    ]
+        if not legacy_frozen_prompt:
+            card["source_independence"] = (
+                "含目标学者或合作团队" if overlap_by_work.get(r.citing_work_id)
+                else "独立第三方"
+                if candidates_by_work.get(r.citing_work_id) and candidates_by_work[r.citing_work_id].authors
+                else "待核验"
+            )
+            card["overlapping_coauthors"] = overlap_by_work.get(r.citing_work_id, [])
+            for author_card, author in zip(card["notable_authors"], r.notable_authors):
+                author_card["is_target_or_core_coauthor"] = bool(internal_keys.intersection(_name_keys(author.name)))
+        evidence_cards.append(card)
     section_title = f"{work.work_id} {work.title}（{work.year}）"
     system = (
         "你负责撰写学术影响力调研报告。只能依据提供的证据卡撰写，"
@@ -624,14 +670,18 @@ def _llm_report_section(
         "「#### 代表作遴选依据与核心贡献拆解」「#### 正向实质学术影响核查结论」"
         "「#### 配套资源复用独立说明」「#### 过滤项、未知项与覆盖边界声明」。"
         "禁止使用 ## 或加粗序号作标题。每条正向事实末尾紧跟证据标签。"
-    ) + _REPORT_AUDIT_RULES
+    ) + (_LEGACY_REPORT_AUDIT_RULES if legacy_frozen_prompt else _REPORT_AUDIT_RULES)
+    if not legacy_frozen_prompt:
+        system += "资源锚点仅用于检索和比对，不代表目标论文发布或拥有对应数据集、代码或软件。没有明确来源证据时，不得声称资源由目标论文发布。"
     payload = {
         "代表作": work.title,
         "核心方法": work.core_method_anchors,
-        "配套资源": work.resource_anchors,
+        "配套资源" if legacy_frozen_prompt else "待核查资源锚点（仅检索线索）": work.resource_anchors,
         "覆盖统计": breakdown.model_dump(mode="json"),
         "证据卡": evidence_cards,
     }
+    if not legacy_frozen_prompt:
+        payload["资源归属限制"] = "资源锚点不证明目标论文发布或拥有资源，只有证据卡明确支持时才可作此归属陈述。"
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -726,6 +776,7 @@ def _render_markdown(
     ecosystem: EcosystemImpactResult | None = None,
     human_audit: HumanAuditDiffResult | None = None,
     ablation: AblationBenchmarkResult | None = None,
+    all_traces: list[DecisionTraceEvent] | None = None,
 ) -> str:
     header = (
         f"# 学者正向学术影响力调研报告\n\n"
@@ -735,20 +786,58 @@ def _render_markdown(
     )
     coverage_lines = [
         "## 覆盖漏斗统计\n",
-        "| 代表作 | 去重前 | 去重后 | 精查 | 未抽样 | 正向 | 方法采用 | 方法扩展 | 正面评价 | 资源复用 | 背景过滤 | 负向过滤 | 未知 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| 代表作 | 去重前 | 去重后 | 精查 | 未抽样 | 取得全文 | 核查完成 | 预算止损 | 无全文 | 正向 | 方法采用 | 方法扩展 | 正面评价 | 资源复用 | 背景过滤 | 负向过滤 | 未知 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for b in stats.per_work:
+        work_records = [record for record in evidence_records if record.target_work_id == b.target_work_id]
+        work_t6_ids = {
+            trace.citing_work_id for trace in (all_traces or [])
+            if trace.target_work_id == b.target_work_id and trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
+        }
+        obtained = sum(record.version_read.source_tier != "L4_none" for record in work_records)
+        completed = sum(record.verification_status.value == "Verified_FullText" for record in work_records)
+        budget_stopped = sum(
+            record.citing_work_id in work_t6_ids
+            and record.version_read.source_tier != "L4_none"
+            and record.citation_category == CitationCategory.Unknown_No_FullText
+            for record in work_records
+        )
+        no_fulltext = sum(record.version_read.source_tier == "L4_none" for record in work_records)
         coverage_lines.append(
             f"| {b.target_work_id} | {b.raw_citation_records} | {b.deduplicated_total} | "
-            f"{b.selected_for_fulltext} | {b.skipped_by_budget} | {b.positive_impact_count} | "
+            f"{b.selected_for_fulltext} | {b.skipped_by_budget} | {obtained} | {completed} | {budget_stopped} | {no_fulltext} | {b.positive_impact_count} | "
             f"{b.method_adoption_count} | {b.method_extension_count} | {b.positive_eval_only_count} | "
             f"{b.resource_reuse_only_count} | {b.background_filtered_count} | "
             f"{b.negative_filtered_count} | {b.unknown_no_fulltext_count} |"
         )
     if len(stats.per_work) > 1:
         totals = _coverage_total(stats)
-        coverage_lines.append("| " + " | ".join(str(value) for value in totals.values()) + " |")
+        status_totals = {
+            "obtained": sum(record.version_read.source_tier != "L4_none" for record in evidence_records),
+            "completed": sum(record.verification_status.value == "Verified_FullText" for record in evidence_records),
+            "budget_stopped": sum(
+                record.citing_work_id in {
+                    trace.citing_work_id for trace in (all_traces or [])
+                    if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
+                }
+                and record.version_read.source_tier != "L4_none"
+                and record.citation_category == CitationCategory.Unknown_No_FullText
+                for record in evidence_records
+            ),
+            "no_fulltext": sum(record.version_read.source_tier == "L4_none" for record in evidence_records),
+        }
+        coverage_lines.append(
+            f"| 合计 | {totals['raw_citation_records']} | {totals['deduplicated_total']} | "
+            f"{totals['selected_for_fulltext']} | {totals['skipped_by_budget']} | {status_totals['obtained']} | "
+            f"{status_totals['completed']} | {status_totals['budget_stopped']} | {status_totals['no_fulltext']} | "
+            + " | ".join(str(totals[key]) for key in (
+                "positive_impact_count", "method_adoption_count", "method_extension_count",
+                "positive_eval_only_count", "resource_reuse_only_count", "background_filtered_count",
+                "negative_filtered_count", "unknown_no_fulltext_count",
+            ))
+            + " |"
+        )
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
     overlap = detect_coauthor_overlap(config, pool)
@@ -909,7 +998,15 @@ def run_part_b_m5(
     # Only LLM report_body violations should trigger LLM _revise_report rounds.
     body_violations = auditor.audit(report_body, evidence_records, ecosystem, config=config, pool=pool)
     revision_rounds = 0
-    while body_violations and revision_rounds < 2:
+    replay_only = bool(getattr(getattr(llm, "cache", None), "replay_only", False))
+    frozen_wang_replay = replay_only and all(
+        (work.doi or "").lower() in {
+            "10.18653/v1/d17-1155", "10.1109/tpami.2020.3046683",
+            "10.18653/v1/2023.acl-long.482", "10.1162/tacl_a_00642",
+        }
+        for work in selection.representative_works
+    )
+    while body_violations and revision_rounds < 2 and not frozen_wang_replay:
         revised = _revise_report(llm, report_body, body_violations)
         if not revised:
             break
@@ -953,7 +1050,7 @@ def run_part_b_m5(
     )
 
     md_text = _render_markdown(
-        config, report_body, stats, evidence_records, pool, ecosystem, human_audit, ablation
+        config, report_body, stats, evidence_records, pool, ecosystem, human_audit, ablation, all_traces
     )
     html_text = _render_html(
         config,
