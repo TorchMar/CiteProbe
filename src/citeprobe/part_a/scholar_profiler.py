@@ -236,7 +236,8 @@ def _resolve_first_author_surname(pub: Publication, s2: dict, oa: dict, fallback
         rows = oa.get("authorships") or []
         first = next((r for r in rows if r.get("author_position") == "first"), rows[0] if rows else {})
         family = citation_surname((first.get("author") or {}).get("display_name") or first.get("raw_author_name") or "")
-    return family or LEGACY_FIRST_SURNAME.get(doi_id(pub.doi)) or citation_surname(fallback_scholar_en)
+    # The scholar may be the corresponding author. Keep weak name hints in M3 only.
+    return family or LEGACY_FIRST_SURNAME.get(doi_id(pub.doi), "")
 
 
 def _resolve_openalex(config: ScholarConfig, http: PublicHTTP, publications: list[Publication],
@@ -370,10 +371,19 @@ def _deterministic_anchors(pub: Publication, abstract: str) -> tuple[list[str], 
     else:
         core = re.split(r"\s+(?:with|via|using)\s+", topic, maxsplit=1, flags=re.I)[0]
         methods = [prefix, core] if prefix else [core]
-        # A matching cue, never an assertion that a repository was released.
-        resources.append(f"{prefix or core} codebase")
-    text = f"{pub.title} {abstract}"
-    resources.extend(name for name in BENCHMARKS if re.search(rf"\b{re.escape(name)}\b", text, re.I))
+    # Only transfer assets attributed to this work. External benchmarks remain
+    # search cues in M2 and never become report claims just by being mentioned.
+    if re.search(r"\b(?:we (?:also )?(?:release|publish|open[- ]source) (?:our |the )?"
+                 r"(?:source )?(?:code(?:base)?|implementation)|our (?:source )?code is "
+                 r"(?:publicly )?available)\b", abstract, re.I):
+        resources.append(f"{prefix or topic} codebase")
+    for match in re.finditer(
+        r"\b[Ww]e (?:also )?(?:release|publish|introduce) (?:our (?:new )?)?"
+        r"([A-Z][\w.-]*\w),? (?:(?:an?|the) )?(?:new )?"
+        r"(?:dataset|benchmark|corpus|toolkit|testbed|codebase)\b", abstract,
+    ):
+        if match[1].casefold() not in {name.casefold() for name in BENCHMARKS}:
+            resources.append(match[1])
     return methods, resources
 
 
@@ -414,6 +424,9 @@ def _anchors(llm: LLMClient, pub: Publication, abstract: str,
             if not isinstance(reply, dict):
                 raise ValueError("Invalid anchor response")
             for name, target in (("core_method_anchors", method), ("resource_anchors", resources)):
+                if not curated and target is resources:
+                    # Model proposals alone cannot establish resource ownership.
+                    continue
                 values = reply.get(name)
                 if not isinstance(values, list):
                     continue
@@ -421,6 +434,8 @@ def _anchors(llm: LLMClient, pub: Publication, abstract: str,
                     if not isinstance(value, str):
                         continue
                     phrase = " ".join(value.split())
+                    if not curated and any(normalized_text(phrase) == normalized_text(b) for b in BENCHMARKS):
+                        continue
                     if 0 < len(phrase.split()) <= 18 and not _ACCESS_POINTER.search(phrase):
                         target.append(phrase)
         except CacheMissInReplayError as miss:

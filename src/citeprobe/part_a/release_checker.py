@@ -1,8 +1,17 @@
-"""Validate release inputs without modifying the corpus, source tree or cache."""
+"""Read-only release validation.
+
+Run python -B -m citeprobe.part_a.release_checker --out-dir <report-dir>
+for the frozen baseline. Add --final --verify-replay --smoke-run-dir <run>
+for the integrated stage-four deliverables. Pass --smoke-cache-db if the
+scholars have separate snapshots. No environment file is loaded here.
+"""
 
 from __future__ import annotations
 
+import argparse
+import csv
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -20,7 +29,7 @@ from pydantic import TypeAdapter
 from citeprobe.contracts import (
     AblationBenchmarkResult, AuditReport, AuthorRole, CandidatePoolResult, CitationCategory as C,
     CoverageStats, DecisionTraceEvent, EcosystemImpactResult, EvidenceRecord, HumanAuditDiffResult,
-    ParsedCorpusResult, ReleaseCheckItem, ReleaseCheckResult, ScholarConfig, VerificationStatus,
+    ParsedCorpusResult, ReleaseCheckItem, ReleaseCheckResult, ScholarConfig, TriggerCode, VerificationStatus,
     WorkSelectionResult, load_scholar_config, read_json_model, read_jsonl_models, write_json_model,
 )
 from citeprobe.infra import CacheMissInReplayError, LLMClient, SQLiteCache
@@ -214,17 +223,31 @@ def _quotes(run: Path, evidence) -> str:
     rows = evidence(run)
     _require(len(docs) == len(corpus.documents) == len(rows) and set(docs) == {r.citing_work_id for r in rows},
              "解析文档与证据编号不一致")
-    count = 0
+    count = stopped = 0
+    budget_traces = None
     for row in rows:
         doc = docs[row.citing_work_id]
         verified = row.verification_status == VerificationStatus.Verified_FullText
-        _require(doc.target_work_id == row.target_work_id and doc.has_fulltext == verified
-                 and doc.version_read == row.version_read
-                 and verified == (doc.version_read.source_tier != "L4_none")
-                 and verified == (doc.version_read.parser_engine != "none"), "全文状态或所读版本不一致")
+        _require(doc.target_work_id == row.target_work_id and doc.version_read == row.version_read
+                 and doc.has_fulltext == (doc.version_read.source_tier != "L4_none")
+                 and doc.has_fulltext == (doc.version_read.parser_engine != "none")
+                 and (doc.has_fulltext or not verified), "全文状态或所读版本不一致")
         if not verified:
-            _require(not row.mentions and not row.included_in_positive_impact
-                     and row.citation_category == C.Unknown_No_FullText, "无全文记录存在越界判断")
+            _require(not row.mentions and not row.included_in_positive_impact and not row.secondary_positive_evaluation
+                     and row.citation_category == C.Unknown_No_FullText, "未核查记录存在越界判断")
+            if doc.has_fulltext:
+                # Both missing text and a spent budget use T6. The gap is shared,
+                # only the action result identifies the reason for stopping.
+                if budget_traces is None:
+                    budget_traces = {
+                        (t.trace_id, t.target_work_id, t.citing_work_id)
+                        for t in read_jsonl_models(_file(run, "decision_trace.jsonl"), DecisionTraceEvent)
+                        if t.trigger_code == TriggerCode.T6_Stop_Unknown_Or_Budget
+                        and t.action_result.strip() == "LLM 调用预算耗尽，停止继续核查。"
+                    }
+                _require(any((link, row.target_work_id, row.citing_work_id) in budget_traces
+                             for link in row.linked_trace_ids), "已取得全文却未核查，缺少对应的预算止损轨迹")
+                stopped += 1
         elif row.citation_category != C.Background_Mention:
             _require(row.mentions, "缺少实质判断的原文短引")
         paragraphs = {p.para_idx: " ".join(p.text.split()) for p in doc.paragraphs}
@@ -239,7 +262,8 @@ def _quotes(run: Path, evidence) -> str:
             _require(url.scheme in {"http", "https"} and url.hostname and not re.search(r"\s", url.netloc)
                      and (author.author_role == AuthorRole.sole or author.team_phrasing_required),
                      "作者来源或合著归因不合规")
-    return f"逐段回查短引 {count} 条，均可定位"
+    return (f"逐段回查短引 {count} 条，均可定位，取得全文 {sum(d.has_fulltext for d in docs.values())} 篇，"
+            f"其中预算止损 {stopped} 篇")
 
 
 def _audit(run: Path, config: ScholarConfig | None) -> str:
@@ -288,6 +312,130 @@ def _dashboard(run: Path, root: Path) -> str:
     return "看板自包含，学者配置和会士快照可读"
 
 
+_CSV_HEADER = (
+    "evidence_id target_work_id citing_work_id citing_title citing_year citing_venue verification_status "
+    "citation_category secondary_positive_evaluation included_in_positive_impact version_read_label "
+    "version_read_url notable_authors verbatim_quotes decision_rationale linked_trace_ids version_read_tier "
+    "source_independence overlapping_coauthors notable_author_verifications"
+).split()
+
+
+def _scope(root, config, smoke_config, smoke_run_dir, verify_replay):
+    _require(verify_replay, "最终交付要求启用离线重放")
+    _require(smoke_run_dir is not None and smoke_run_dir.is_dir() and smoke_config is not None,
+             "缺少陈露端到端运行或配置")
+    for cfg, file in ((config, "wang_rui_full"), (smoke_config, "chen_lu_smoke")):
+        expected = load_scholar_config(_file(root, f"configs/{file}.yaml"))
+        _require(cfg == expected, "最终交付必须使用王瑞全量和陈露冒烟配置")
+    return "已指定王瑞全量与陈露冒烟两套运行及离线重放"
+
+
+def _read_extension(run, name, model):
+    items = []
+    for prefix in ("", "part_a/"):
+        path = run / (prefix + name)
+        if path.exists() or _link(path):
+            items.append(read_json_model(_file(run, prefix + name), model))
+    _require(len(items) < 2 or items[0] == items[1], "同名扩展文件内容不一致")
+    return items[0] if items else None
+
+
+def _report_inputs(run):
+    from citeprobe.infra.corpus_store import CorpusStore
+
+    md = _file(run, "survey_report.md").read_text(encoding="utf-8-sig")
+    # Audit the narrative only. The tables and appendices must not count as disclosures.
+    parts = md.split("\n\n", 2)
+    _require(len(parts) == 3, "报告缺少正文")
+    body, marker, _ = parts[2].partition("\n\n## 覆盖漏斗统计\n")
+    _require(marker and body.strip(), "报告缺少正文或覆盖漏斗")
+    pool = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
+    corpus = CorpusStore.from_json(_file(run, "part_a/parsed_citations.json"))
+    extensions = tuple(_read_extension(run, n, model) for n, model in _EXTENSIONS.items())
+    return md, body, pool, corpus, extensions
+
+
+def _current_audit(run, cfg, evidence, inputs):
+    from citeprobe.part_b.auditor_and_reporter import RestraintAuditor
+
+    _require(cfg is not None, "缺少待审计的学者配置")
+    _require(hasattr(RestraintAuditor, "_audit_independence"), "尚未接入阶段四合著披露审计")
+    _, body, pool, corpus, extensions = inputs(run)
+    violations = RestraintAuditor(corpus).audit(body, evidence(run), *extensions, config=cfg, pool=pool)
+    missing = sorted({v.location for v in violations if v.rule_id == "AUD-INDEPENDENCE"
+                      and re.fullmatch(r"W\d+-E\d+", v.location)})
+    _require(not missing, "缺少合著披露 " + "、".join(missing))
+    _require(not violations, f"现行规则复审发现 {len(violations)} 项违规")
+    _require(not read_json_model(_file(run, "audit_report.json"), AuditReport).violations,
+             "存档审计与现行零违规结果不一致")
+    return "已按现行规则独立重审报告正文与合著披露，零违规"
+
+
+def _csv_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.reader(stream, strict=True))
+
+
+def _dashboard_structure(html, cases):
+    page = BeautifulSoup(html, "html.parser")
+    cards = page.select("#defense-case .defense-case-card")
+    _require(cases and len(cards) == len(cases), "答辩案例数量不符或缺少案例")
+    for case, card in zip(cases, cards):
+        _require(case["evidence_id"] in card.get_text()
+                 and len(card.select(".defense-q-card h3")) == 4
+                 and card.select_one(".defense-counterfactual"), "答辩四问结构不完整")
+    style = "\n".join(tag.get_text() for tag in page.find_all("style"))
+    script = "\n".join(tag.get_text() for tag in page.find_all("script") if not tag.get("type"))
+    _require(re.search(r"@page\s*\{[^}]*size\s*:\s*A4\b", style, re.I)
+             and re.search(r"@media\s+print\b", style)
+             and all(re.search(rf"addEventListener\(['\"]{event}['\"]", script)
+                     for event in ("beforeprint", "afterprint")), "缺少打印样式或打印状态恢复")
+
+
+def _delivery(run, cfg, evidence, inputs):
+    rows = _csv_rows(_file(run, "evidence_table.csv"))
+    _require(rows and rows[0] == _CSV_HEADER, "证据表缺少阶段四规定的二十列表头")
+    ledger = json.loads(_file(run, "defense_and_report_pack.json").read_bytes())
+    _require(cfg is not None, "缺少交付配置")
+    try:
+        from citeprobe.part_b.auditor_and_reporter import _render_html, _render_markdown
+        from citeprobe.part_b.dashboard import build_report_reconciliation_pack, select_defense_cases
+        from citeprobe.part_b.pipeline import write_evidence_csv
+    except ImportError:
+        raise _Failure("尚未接入阶段四报告与对账接口") from None
+
+    md, body, pool, corpus, extensions = inputs(run)
+    records = evidence(run)
+    selection = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
+    stats = read_json_model(_file(run, "coverage_stats.json"), CoverageStats)
+    audit = read_json_model(_file(run, "audit_report.json"), AuditReport)
+    traces = read_jsonl_models(_file(run, "decision_trace.jsonl"), DecisionTraceEvent)
+    indexed = {event.trace_id: event for event in traces}
+    prior = read_jsonl_models(_file(run, "part_a/part_a_traces.jsonl"), DecisionTraceEvent)
+    _require(all(indexed.get(t.trace_id) == t for t in prior), "检索轨迹未原样纳入总轨迹")
+    for record in records:
+        for link in record.linked_trace_ids:
+            event = indexed.get(link)
+            _require(event and event.target_work_id == record.target_work_id
+                     and event.citing_work_id == record.citing_work_id, "证据引用了无关或缺失的决策轨迹")
+    cases = select_defense_cases(records, traces, cfg, pool)
+    expected = build_report_reconciliation_pack(
+        cfg, selection, pool, stats, records, traces, audit, cases, corpus, *extensions)
+    _require(all(v is True for v in expected["conservation_checks"].values())
+             and json.dumps(ledger, sort_keys=True) == json.dumps(expected, sort_keys=True),
+             "对账包与学者、证据、漏斗、轨迹或答辩案例不符")
+    # Reuse the integrated serializers. Only write the comparison CSV to scratch.
+    with tempfile.TemporaryDirectory() as scratch:
+        path = write_evidence_csv(Path(scratch) / "expected.csv", records, config=cfg, pool=pool)
+        _require(rows == _csv_rows(path), "证据表与核查记录或合著关系不符")
+    _require(md == _render_markdown(cfg, body, stats, records, pool, *extensions), "报告统计或证据表不符")
+    html = _file(run, "survey_report.html").read_text(encoding="utf-8-sig")
+    _dashboard_structure(html, cases)
+    rendered = _render_html(cfg, body, stats, records, traces, selection, pool, corpus, *extensions, audit)
+    _require(html == rendered, "看板正文、答辩四问或内嵌证据与当前报告不符")
+    return "二十列证据表、对账包、答辩四问、报告与打印结构核对一致"
+
+
 def _open_cache(db: Path) -> sqlite3.Connection:
     _require(not db.name.lower().startswith(".env") and _regular(db) and db.stat().st_size, "缓存不存在或为空")
     for suffix in ("-wal", "-journal"):
@@ -307,16 +455,29 @@ def _health(root: Path, db: Path) -> str:
     return f"只读核验缓存 {count} 条，项目声明与环境模板可读"
 
 
+class _ReplayLLM(LLMClient):
+    """Use the shared chat cache key and decoder without invoking the dotenv-loading constructor."""
+
+    def __init__(self, cache: SQLiteCache):
+        if not cache.replay_only:
+            raise ValueError("仅支持只读重放")
+        self.cache = cache
+        self.base_url = os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1").rstrip("/")
+        self.fast_model = os.getenv("LLM_FAST_MODEL", "deepseek-chat")
+        self.reason_model = os.getenv("LLM_REASON_MODEL", "deepseek-reasoner")
+        self.max_calls = self.calls_used = 0
+        self.api_key = ""
+
+
 def _replay(run: Path, config: ScholarConfig, db: Path) -> str:
     # SQLiteCache initializes its schema even for replay. Never construct it on the source.
-    _require(not Path(".env").exists(), "请从没有环境文件的目录启动重放")
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
         copy = tmp / "snapshot.sqlite3"
         with closing(_open_cache(db)) as src, closing(sqlite3.connect(copy)) as dst:
             src.backup(dst)
         cache = SQLiteCache(copy, replay_only=True)
-        llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+        llm = _ReplayLLM(cache)
         paths = run_part_a(config=config, out_dir=tmp / "part_a", cache=cache, llm=llm)
         expected = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
         observed = read_json_model(paths["representative_works"], WorkSelectionResult)
@@ -380,13 +541,17 @@ def run_release_check(
     config: ScholarConfig,
     run_dir: Path,
     out_dir: Path,
-    cache: SQLiteCache,
+    cache: SQLiteCache | Path,
     smoke_config: ScholarConfig | None = None,
     smoke_run_dir: Path | None = None,
     verify_replay: bool = False,
+    *,
+    final_delivery: bool = False,
+    smoke_cache_db: Path | None = None,
 ) -> dict[str, Path]:
     root, output = repo_root.resolve(), out_dir.resolve()
-    db = Path(cache.db_path)
+    db = Path(cache.db_path if isinstance(cache, SQLiteCache) else cache)
+    smoke_db = Path(smoke_cache_db) if smoke_cache_db is not None else db
     runs = [(run_dir, config)]
     if smoke_run_dir is not None:
         runs.append((smoke_run_dir, smoke_config))
@@ -398,13 +563,17 @@ def run_release_check(
     if output == root or _link(out_dir) or any(output.is_relative_to(p) for p in protected):
         raise ValueError("自检输出目录不得覆盖输入或受保护目录")
     for path in paths.values():
-        if _link(path) or path.resolve() == db.resolve() or (path.exists() and not _regular(path)):
+        if _link(path) or path.resolve() in {db.resolve(), smoke_db.resolve()} or (path.exists() and not _regular(path)):
             raise ValueError("自检报告路径与受保护文件冲突")
 
     targets = [_label(run.resolve(), root) for run, _ in runs]
     checks = _security(root, [r for r, _ in runs])
     checks.append(_check("REP-01", "reproducibility", "", _health, root, db))
+    if final_delivery:
+        checks.append(_check("DEL-04", "deliverable", "", _scope, root, config, smoke_config,
+                             smoke_run_dir, verify_replay))
     evidence = lru_cache(maxsize=1)(_evidence)  # Share only within this check, never across runs.
+    inputs = lru_cache(maxsize=1)(_report_inputs)
     for index, (run, cfg) in enumerate(runs):
         name = targets[index]
         suffix = "-SMOKE" if index else ""
@@ -415,17 +584,64 @@ def run_release_check(
             _check("DEL-01" + suffix, "deliverable", name, _deliverables, run),
             _check("DEL-02" + suffix, "deliverable", name, _dashboard, run, root),
         ])
+        if final_delivery:
+            checks.extend([
+                _check("CON-04" + suffix, "conservation", name, _current_audit, run, cfg, evidence, inputs),
+                _check("DEL-03" + suffix, "deliverable", name, _delivery, run, cfg, evidence, inputs),
+            ])
         if verify_replay and cfg:
-            checks.append(_check("REP-02" + suffix, "reproducibility", name, _replay, run, cfg, db))
+            checks.append(_check("REP-02" + suffix, "reproducibility", name, _replay, run, cfg,
+                                 smoke_db if index else db))
         else:
             reason = "未启用离线重放" if not verify_replay else "未提供冒烟配置"
             checks.append(ReleaseCheckItem(check_id="REP-02" + suffix, category="reproducibility",
                                            passed=True, detail="跳过，" + reason, checked_paths=[name]))
     failures = [f"{c.check_id}: {c.detail}" for c in checks if not c.passed]
-    summary = (f"封版自检未通过，共有 {len(failures)} 项阻断问题。" if failures
-               else "封版自检已通过所有启用的检查。")
+    scope = "阶段四最终交付检查" if final_delivery else "冻结基线基础检查"
+    result = f"未通过，共有 {len(failures)} 项阻断问题" if failures else "通过"
+    replay = "已启用检索与切片重放" if verify_replay else "未启用离线重放"
+    smoke = ("包含跨学者检查" if smoke_config and smoke_run_dir and smoke_run_dir.is_dir()
+             else "未包含完整的跨学者检查")
+    summary = f"{scope}{result}。{replay}，{smoke}。本次不认证模型生成环节的离线重放。"
+    if any((run / "part_a").is_dir() and not (run / "evidence_table.json").is_file() for run, _ in runs):
+        summary += "存在仅提供检索产物的运行，未完成端到端验收。"
     report = ReleaseCheckResult(passed=not failures, target_runs=targets, checks=checks,
                                 blocking_failures=failures, summary=summary)
     write_json_model(paths["release_check_report"], report)
     paths["release_check_summary"].write_text(_markdown(report), encoding="utf-8")
     return paths
+
+
+def main(argv=None) -> int:
+    """Safe direct entry until the shared CLI can pass an unopened database path."""
+    parser = argparse.ArgumentParser(description="基础检查或阶段四最终交付核对")
+    root = Path(__file__).resolve().parents[3]
+    parser.add_argument("--config", type=Path, default=root / "configs/wang_rui_full.yaml")
+    parser.add_argument("--run-dir", type=Path, default=root / "runs/final_raw")
+    parser.add_argument("--smoke-config", type=Path, default=root / "configs/chen_lu_smoke.yaml")
+    parser.add_argument("--smoke-run-dir", type=Path)
+    parser.add_argument("--cache-db", type=Path, default=root / ".cache/citeprobe_cache.sqlite3")
+    parser.add_argument("--smoke-cache-db", type=Path)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--verify-replay", action="store_true")
+    parser.add_argument("--final", action="store_true")
+    args = parser.parse_args(argv)
+
+    def config(path):
+        if path.name.lower().startswith(".env") or not _regular(path):
+            parser.error("请提供普通学者配置文件")
+        return load_scholar_config(path)
+
+    paths = run_release_check(
+        root, config(args.config), args.run_dir, args.out_dir, args.cache_db,
+        smoke_config=config(args.smoke_config) if args.smoke_run_dir else None,
+        smoke_run_dir=args.smoke_run_dir, verify_replay=args.verify_replay,
+        final_delivery=args.final, smoke_cache_db=args.smoke_cache_db,
+    )
+    report = read_json_model(paths["release_check_report"], ReleaseCheckResult)
+    print(report.summary)
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

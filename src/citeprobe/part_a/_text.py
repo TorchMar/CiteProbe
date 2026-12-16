@@ -90,7 +90,7 @@ def _matches_reference(text: str, work: RepresentativeWork) -> bool:
 
 
 def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str):
-    family = default_surname or citation_surname(work.first_author_surname)
+    family = citation_surname(work.first_author_surname)
     labels = {str(year) for year in _citation_years(work)}
     if bibliography:
         entry = _NUMERIC_ENTRY.sub("", bibliography)
@@ -102,10 +102,11 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
         if re.match(r"^[^.\d]+(?:\s+[^\d]+){0,3}$", lead.strip()) and len(lead.split()) <= 5:
             family = family or citation_surname(lead)
         elif initial := re.match(r"^(?:[A-Z]\.(?:-[A-Z]\.)?\s*)+([^\W\d_]+(?:-[^\W\d_]+)?)", entry):
-            family = initial.group(1)
+            family = family or initial.group(1)
         printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.I)
         if printed:
             labels = {printed[0]}
+    family = family or default_surname
     if not family:
         return None
     year = "|".join(sorted(map(re.escape, labels)))
