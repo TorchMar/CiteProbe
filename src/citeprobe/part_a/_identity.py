@@ -4,6 +4,17 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
+# Compatibility only for historical selections without first-author metadata.
+LEGACY_FIRST_SURNAME = {
+    "10.18653/v1/d17-1155": "wang",
+    "10.1109/tpami.2020.3046683": "zhang",
+    "10.18653/v1/2023.acl-long.482": "wang",
+    "10.1162/tacl_a_00642": "he",
+}
+
+BENCHMARKS = ("Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "GLUE", "SuperGLUE",
+               "MultiWOZ", "MMLU", "GSM8K", "HumanEval")
+
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
 _ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"
 
@@ -11,6 +22,23 @@ _ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"
 def normalized_text(value: str) -> str:
     words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value).casefold())
     return " ".join(words)
+
+
+def name_key(name: str) -> str:
+    return " ".join(sorted(word for word in normalized_text(name).split() if not word.isdecimal()))
+
+
+def citation_surname(name: str) -> str:
+    # Keep compound names intact without changing historical title/author deduplication.
+    parts = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", unicodedata.normalize("NFKC", name.split(",")[0]))
+    return parts[-1].casefold() if parts else ""
+
+
+def specific_resource(value: str) -> bool:
+    return len(value.strip()) >= 4 and (len(value.split()) >= 2 or bool(re.search(r"[A-Z0-9]", value))) and (
+        normalized_text(value) not in {"dataset", "datasets", "benchmark", "codebase", "corpus", "test set",
+                                       "training data", "test data", "evaluation data", "source code"}
+    )
 
 
 def surname(name: str) -> str:

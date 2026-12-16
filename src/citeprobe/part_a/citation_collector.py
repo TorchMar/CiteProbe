@@ -23,7 +23,8 @@ from citeprobe.contracts import (
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
-    arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa, surname, token_overlap,
+    BENCHMARKS, arxiv_id, doi_id, is_preprint_location, name_key, normalized_text, short_oa,
+    specific_resource, surname, token_overlap,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -500,7 +501,16 @@ def _prestige(row: _Citation) -> tuple[int, int]:
             max((a.cited_by_count or 0 for a in authors), default=0))
 
 
-def _sample(rows: list[_Citation], budget: int) -> list[tuple[_Citation, str]]:
+def _resource_pattern_for_work(work: RepresentativeWork, scholar_name_en: str) -> re.Pattern[str]:
+    if name_key(scholar_name_en) == "rui wang":
+        return _RESOURCES
+    terms = ["corpora", "corpus", "leaderboard", "codebase", *BENCHMARKS]
+    terms.extend(a.strip() for a in work.resource_anchors if specific_resource(a))
+    extra = "|".join(map(re.escape, dict.fromkeys(terms)))
+    return re.compile(rf"{_RESOURCES.pattern}|(?<!\w)(?:{extra})(?!\w)", re.I)
+
+
+def _sample(rows: list[_Citation], budget: int, resource_pattern: re.Pattern[str] = _RESOURCES) -> list[tuple[_Citation, str]]:
     result, taken = [], set()
 
     def take(options, limit: int, reason: str) -> None:
@@ -520,7 +530,7 @@ def _sample(rows: list[_Citation], budget: int) -> list[tuple[_Citation, str]]:
          "第二层：Semantic Scholar 标记影响力或提供方法、结果施引线索")
     diversity = max(0, budget - sum(quotas))
     contrast = [
-        ([i for i, row in enumerate(rows) if any(_RESOURCES.search(c) for c in row.contexts)],
+        ([i for i, row in enumerate(rows) if any(resource_pattern.search(c) for c in row.contexts)],
          "第三层：含数据集或评测线索"),
         ([i for i, row in enumerate(rows) if not _known_open(row)],
          "第三层：未发现开放全文线索"),
@@ -575,11 +585,12 @@ def run_part_a_m2(
                   for group in _groups(merged, identifiers_only=True)]
         merged.sort(key=_priority)
         shortlist = merged[:max(_SHORTLIST_SIZE, sample_cap)]
+        pattern = _resource_pattern_for_work(work, config.scholar_name_en)
         shortlisted = {id(row) for row in shortlist}
-        shortlist.extend(row for row, _ in _sample(merged, sample_cap) if id(row) not in shortlisted)
+        shortlist.extend(row for row, _ in _sample(merged, sample_cap, pattern) if id(row) not in shortlisted)
         _enrich(http, shortlist)
         shortlist.sort(key=_priority)
-        sampled = _sample(shortlist, sample_cap)
+        sampled = _sample(shortlist, sample_cap, pattern)
         candidates.extend(CitingCandidate(
             citing_work_id=f"{work.work_id}-C{number:02d}", target_work_id=work.work_id,
             target_work_year=work.year, canonical_title=row.title, year=row.year, venue=row.venue,

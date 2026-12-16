@@ -472,7 +472,8 @@ Let me inspect the citation carefully. It only uses the test split.
             self.assertEqual(captured["smoke_run_dir"], REPO_ROOT / "runs" / "chen_lu_smoke_raw")
             self.assertTrue(captured["verify_replay"])
             self.assertEqual(captured["smoke_config"].scholar_name_en, "Lu Chen")
-            self.assertTrue(captured["cache"].replay_only)
+            self.assertEqual(captured["cache"], cache_db)
+            self.assertFalse(cache_db.exists())
 
 
 class TestLLMClient(unittest.TestCase):
