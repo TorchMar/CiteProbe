@@ -1,7 +1,8 @@
-"""Self-contained, read-only evidence dashboard for stage three."""
+"""Self-contained, read-only evidence dashboard for CiteProbe."""
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import re
@@ -21,7 +22,7 @@ CATEGORY_LABELS = {
     "Resource_Reuse_Only": "仅资源复用",
     "Background_Mention": "背景提及",
     "Negative_Or_Limitation": "负面或局限",
-    "Unknown_No_FullText": "全文缺失",
+    "Unknown_No_FullText": "未完成核查",
 }
 
 VERIFICATION_LABELS = {
@@ -269,11 +270,6 @@ def _highlight_spans(text: str, quotes: list[str]) -> tuple[Markup, set[int]]:
     if cursor < len(text):
         chunks.append(html.escape(text[cursor:]))
     return Markup("".join(chunks)), matched_indices
-
-
-def highlighted(text: str, quote: str) -> Markup:
-    markup, _ = _highlight_spans(text, [quote] if quote else [])
-    return markup
 
 
 def _format_version_item(version_dict: dict) -> dict:
@@ -656,26 +652,16 @@ def render_dashboard(
             "total_count": len(ecosystem.artifacts),
         }
 
-    human_audit_view = None
-    if human_audit:
-        human_audit_view = {
-            "sampled_count": human_audit.sampled_count,
-            "exact_category_matches": human_audit.exact_category_matches,
-            "exact_accuracy": human_audit.exact_accuracy,
-            "self_or_coauthor_count": human_audit.self_or_coauthor_count,
-            "spotlight_cases": human_audit.spotlight_cases,
-            "breakdown_rows": [
-                {
-                    "code": key,
-                    "label": ERROR_CAUSE_LABELS.get(key, sanitize_external_text(key)),
-                    "count": count,
-                    "is_match": key == "None_Match",
-                }
-                for key, count in human_audit.error_breakdown.items()
-            ],
-        }
+    breakdowns = []
+    for row in stats.per_work:
+        fulltext = sum(v["has_fulltext"] for v in views if v["target_work_id"] == row.target_work_id)
+        breakdowns.append({**row.model_dump(mode="json"), "fulltext_count": fulltext})
 
     state = {
+        "generated_at": stats.generated_at,
+        "review": human_audit.model_dump(mode="json") if human_audit else None,
+        "eco": ecosystem_view,
+        "bench": ablation.model_dump(mode="json") if ablation else None,
         "scholar": {
             "name_zh": config.scholar_name_zh,
             "name_en": config.scholar_name_en,
@@ -683,7 +669,7 @@ def render_dashboard(
         },
         "records": views,
         "traces": cleaned_all_traces,
-        "breakdowns": [b.model_dump(mode="json") for b in stats.per_work],
+        "breakdowns": breakdowns,
         "works": works_view,
         "categories": CATEGORY_LABELS,
         "verification_labels": VERIFICATION_LABELS,
@@ -700,7 +686,7 @@ def render_dashboard(
         .replace("&", "\\u0026")
     )
 
-    display_breakdowns = [b.model_dump(mode="json") for b in stats.per_work]
+    display_breakdowns = list(breakdowns)
     if len(display_breakdowns) > 1:
         total = {"target_work_id": "合计"}
         for key in display_breakdowns[0]:
@@ -709,24 +695,16 @@ def render_dashboard(
         display_breakdowns.append(total)
 
     env = Environment(loader=FileSystemLoader(ASSETS), autoescape=select_autoescape(["html"]))
-    env.filters["safe_url"] = safe_url
-    env.filters["highlighted"] = highlighted
+    image = base64.b64encode((ASSETS / "ginkgo.png").read_bytes()).decode("ascii")
+    style = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
     return env.get_template("dashboard.html").render(
         config=config,
-        selection=selection,
-        works=works_view,
         stats=stats,
         records=views,
-        traces=cleaned_all_traces,
-        categories=CATEGORY_LABELS,
         breakdowns=display_breakdowns,
         body_html=Markup(body_html),
         state=Markup(serialized),
-        style=Markup((ASSETS / "dashboard.css").read_text(encoding="utf-8")),
+        style=Markup(style.replace("url(ginkgo.png)", f"url(data:image/png;base64,{image})")),
         script=Markup((ASSETS / "dashboard.js").read_text(encoding="utf-8")),
         independence=independence_statement(records, overlap, pool),
-        ecosystem=ecosystem_view,
-        human_audit=human_audit_view,
-        ablation=ablation,
-        audit=audit_report,
     )
