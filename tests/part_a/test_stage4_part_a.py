@@ -469,6 +469,18 @@ class ReleaseTests(unittest.TestCase):
         result = read_json_model(self.out / "release_check_report.json", ReleaseCheckResult)
         self.assertTrue(any(s.startswith("REP-01") for s in result.blocking_failures))
 
+    def test_shared_cli_does_not_initialize_cache_or_read_environment(self):
+        from citeprobe.cli import main as cli_main
+
+        missing = self.root / "absent" / "db"
+        with redirect_stdout(StringIO()), patch("citeprobe.cli.load_dotenv_if_exists") as loader:
+            status = cli_main(["check-release", "--cache-db", str(missing), "--run-dir", str(self.run_dir),
+                               "--out-dir", str(self.out), "--verify-replay", "--final",
+                               "--smoke-cache-db", str(missing)])
+            self.assertEqual(status, 1)
+            loader.assert_not_called()
+        self.assertFalse(missing.parent.exists())
+
     def test_own_branch_and_integrated_report_formats(self):
         from citeprobe.infra.llm import BudgetExceededError
         from citeprobe.part_b.pipeline import run_part_b
@@ -487,7 +499,7 @@ class ReleaseTests(unittest.TestCase):
         self.check("DEL-04", final_delivery=True)
         for name, old, new in (
             ("survey_report.html", "afterprint", "invalid"),
-            ("survey_report.html", 'class="defense-q-card"', 'class="omitted"'),
+            ("survey_report.html", '原文支撑理由', '缺失问题'),
             ("survey_report.md", "## 证据表", "## 已改动"),
             ("defense_and_report_pack.json", '"all_funnels_conserved": true', '"all_funnels_conserved": false'),
             ("evidence_table.csv", "W1-E01", "W1-E99"),
@@ -511,15 +523,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("陈露", " ".join(final.blocking_failures))
 
     def test_missing_question_or_print_restore_is_blocking(self):
-        page = ('<style>@page {size:A4 portrait} @media print {}</style>'
-                '<div id="defense-case"><div class="defense-case-card">W4-E18'
-                + '<div class="defense-q-card"><h3>正文</h3></div>' * 3
-                + '<div class="defense-q-card defense-counterfactual"><h3>调整</h3></div></div></div>'
-                '<script>window.addEventListener("beforeprint",start);'
-                'window.addEventListener("afterprint",finish)</script>')
         cases = [{"evidence_id": "W4-E18"}]
+        page = ('<style>@page {size:A4 portrait} @media print {}</style>'
+                '<div id="paper"></div><a href="#defense-case"></a>'
+                '<script id="citeprobe-state" type="application/json">'
+                + json.dumps({"defense_cases": cases}) + '</script>'
+                '<script>判断依据所在 原文支撑理由 下一步动作的决策依据 缺少该材料时结论如何调整 '
+                'window.addEventListener("beforeprint",start);'
+                'window.addEventListener("afterprint",finish)</script>')
         _dashboard_structure(page, cases)
-        for field in ("W4-E18", "defense-counterfactual", "defense-q-card", "@media print", "afterprint"):
+        for field in ("W4-E18", "原文支撑理由", "paper", "@media print", "afterprint"):
             with self.subTest(field=field), self.assertRaises(_Failure):
                 _dashboard_structure(page.replace(field, "", 1), cases)
 

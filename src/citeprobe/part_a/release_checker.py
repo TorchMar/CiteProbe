@@ -378,14 +378,15 @@ def _csv_rows(path):
 
 def _dashboard_structure(html, cases):
     page = BeautifulSoup(html, "html.parser")
-    cards = page.select("#defense-case .defense-case-card")
-    _require(cases and len(cards) == len(cases), "答辩案例数量不符或缺少案例")
-    for case, card in zip(cases, cards):
-        _require(case["evidence_id"] in card.get_text()
-                 and len(card.select(".defense-q-card h3")) == 4
-                 and card.select_one(".defense-counterfactual"), "答辩四问结构不完整")
+    state = page.select_one("script#citeprobe-state")
+    _require(state and cases and json.loads(state.get_text()).get("defense_cases") == cases,
+             "看板内嵌答辩案例与对账包不符")
+    _require(page.select_one('#paper') and page.select_one('a[href="#defense-case"]'),
+             "缺少答辩入口或打印容器")
     style = "\n".join(tag.get_text() for tag in page.find_all("style"))
     script = "\n".join(tag.get_text() for tag in page.find_all("script") if not tag.get("type"))
+    questions = ("判断依据所在", "原文支撑理由", "下一步动作的决策依据", "缺少该材料时结论如何调整")
+    _require(all(question in script for question in questions), "答辩四问结构不完整")
     _require(re.search(r"@page\s*\{[^}]*size\s*:\s*A4\b", style, re.I)
              and re.search(r"@media\s+print\b", style)
              and all(re.search(rf"addEventListener\(['\"]{event}['\"]", script)
@@ -421,14 +422,20 @@ def _delivery(run, cfg, evidence, inputs):
     cases = select_defense_cases(records, traces, cfg, pool)
     expected = build_report_reconciliation_pack(
         cfg, selection, pool, stats, records, traces, audit, cases, corpus, *extensions)
-    _require(all(v is True for v in expected["conservation_checks"].values())
+    checks = expected["conservation_checks"]
+    per_work = checks["per_work_funnel_checks"]
+    _require(all(checks[key] is True for key in (
+                 "all_funnels_conserved", "all_quotes_grounded_in_corpus", "audit_passed_zero_errors"))
+             and set(per_work) == {work.work_id for work in selection.representative_works}
+             and all(row.get("conserved") is True and all(v is True for v in row.values())
+                     for row in per_work.values())
              and json.dumps(ledger, sort_keys=True) == json.dumps(expected, sort_keys=True),
              "对账包与学者、证据、漏斗、轨迹或答辩案例不符")
     # Reuse the integrated serializers. Only write the comparison CSV to scratch.
     with tempfile.TemporaryDirectory() as scratch:
         path = write_evidence_csv(Path(scratch) / "expected.csv", records, config=cfg, pool=pool)
         _require(rows == _csv_rows(path), "证据表与核查记录或合著关系不符")
-    _require(md == _render_markdown(cfg, body, stats, records, pool, *extensions), "报告统计或证据表不符")
+    _require(md == _render_markdown(cfg, body, stats, records, pool, *extensions, all_traces=traces), "报告统计或证据表不符")
     html = _file(run, "survey_report.html").read_text(encoding="utf-8-sig")
     _dashboard_structure(html, cases)
     rendered = _render_html(cfg, body, stats, records, traces, selection, pool, corpus, *extensions, audit)
@@ -613,7 +620,7 @@ def run_release_check(
 
 
 def main(argv=None) -> int:
-    """Safe direct entry until the shared CLI can pass an unopened database path."""
+    """Direct entry for release checks with an unopened database path."""
     parser = argparse.ArgumentParser(description="基础检查或阶段四最终交付核对")
     root = Path(__file__).resolve().parents[3]
     parser.add_argument("--config", type=Path, default=root / "configs/wang_rui_full.yaml")

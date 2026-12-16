@@ -239,24 +239,25 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     cfg = load_scholar_config(args.config)
     smoke_cfg = load_scholar_config(args.smoke_config) if args.smoke_config else None
     smoke_run_dir = Path(args.smoke_run_dir) if args.smoke_run_dir else None
-    load_dotenv_if_exists()
-    cache = SQLiteCache(db_path=args.cache_db, replay_only=True)
     paths = run_release_check(
         repo_root=root,
         config=cfg,
         run_dir=Path(args.run_dir),
         out_dir=out_dir,
-        cache=cache,
+        cache=Path(args.cache_db),
+        final_delivery=args.final,
+        smoke_cache_db=args.smoke_cache_db,
         smoke_config=smoke_cfg,
         smoke_run_dir=smoke_run_dir,
         verify_replay=bool(args.verify_replay),
     )
-    print(f"[OK] Stage 4 release check completed -> {out_dir}")
+    print(f"Stage 4 release check -> {out_dir}")
     for name, p in paths.items():
         print(f"     - {name}: {p}")
     report_path = paths.get("release_check_report", out_dir / "release_check_report.json")
     if report_path and Path(report_path).is_file():
         report = read_json_model(report_path, ReleaseCheckResult)
+        print(report.summary)
         if not report.passed:
             return 1
     return 0
@@ -371,6 +372,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also verify zero-network offline replay consistency against SQLite cache.",
     )
+    p_release.add_argument("--final", action="store_true", help="Require both runs and offline replay for final delivery.")
+    p_release.add_argument("--smoke-cache-db", type=Path, help="Optional separate cache for the smoke run.")
     p_release.set_defaults(func=cmd_check_release)
     return parser
 
