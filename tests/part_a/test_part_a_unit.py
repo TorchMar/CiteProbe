@@ -32,6 +32,7 @@ from citeprobe.infra import CacheMissInReplayError, CorpusStore, LLMClient, Rate
 from citeprobe.part_a._http import Download, FetchError, PublicHTTP, safe_source_url
 from citeprobe.part_a._text import _pdf_structure, matches_numeric_citation, parse_arxiv_html, parse_grobid_tei, parse_pdf
 from citeprobe.part_a.citation_collector import (
+    _Citation, _discover, _position_authors,
     _add_openalex_work, _enrich, _oa_rows, _s2_record, normalize_work_key, run_part_a_m2,
 )
 from citeprobe.part_a.fulltext_slicer import _ReadCandidate, run_part_a_m3
@@ -95,6 +96,33 @@ class PartATest(unittest.TestCase):
         with patch("citeprobe.part_a._http.httpx.Client", side_effect=client), \
              patch("citeprobe.part_a._http._document_client", side_effect=client), resolver:
             yield
+
+    def test_discovery_searches_beyond_citation_count_and_reserves_prestige(self):
+        popular = [_Citation(f"Paper {i}", 2025, "", arxiv=f"2501.{10000+i}", cited_by=900-i)
+                   for i in range(50)]
+        popular[0].authors = _position_authors([("First Author", "A1", "")])
+        popular[0].authors[0].h_index = 40
+        use = _Citation("Transfer", 2025, "", arxiv="2502.12345",
+                        contexts=["Following Lee et al. (2023), we adapt the objective."])
+        named = _Citation("SumCoT for retrieval", 2025, "", arxiv="2502.12346")
+        comparison = _Citation("Reference", 2025, "", arxiv="2502.12347",
+                               contexts=["We use SumCoT as a baseline."])
+        rows = [*popular, comparison, named, use]
+        chosen = _discover(rows, 4, self.work)
+        self.assertEqual([row for row, _ in chosen], [popular[0], use, comparison, named])
+        self.assertIn("高声望", chosen[0][1])
+        self.assertIn("采用", chosen[1][1])
+        self.assertNotIn("采用", chosen[2][1])
+        self.assertEqual(_discover(rows[::-1], 4, self.work), chosen)
+
+    def test_discovery_uses_title_when_contexts_missing_and_fills_small_pool(self):
+        review = _Citation("SumCoT Survey", 2024, "", arxiv="2401.11111")
+        closed = _Citation("SumCoT Revisited", 2025, "")
+        available = _Citation("A SumCoT Study", 2024, "", doi="10.18653/v1/abc")
+        rows = [review, closed, available]
+        self.assertEqual(_discover(rows, 1, self.work)[0][0], available)
+        self.assertEqual(len(_discover(rows, 12, self.work)), 3)
+        self.assertEqual(_discover([], 12, self.work), [])
 
     def test_dblp_extracts_links_authors_and_entities(self):
         publications = parse_dblp(_DBLP.encode())
@@ -222,6 +250,33 @@ class PartATest(unittest.TestCase):
         self.assertEqual(len(paragraphs), 2)
         self.assertIn("Gao et al., 2023; Wang et al., 2023;", paragraphs[0].text)
         self.assertTrue(matches_numeric_citation(paragraphs[1].text, 16))
+
+    def test_similar_title_different_author_does_not_bind_other_citation(self):
+        work = self.work.model_copy(update={
+            "title": "Instance Weighting for Neural Machine Translation Domain Adaptation",
+            "year": 2017, "first_author_surname": "Wang",
+        })
+        html = f"""<article><h1>Methods</h1><p>Our objective generalizes
+        [<a href="#r1">19</a>, <a href="#r2">20</a>].</p>
+        <li class="ltx_bibitem" id="r1">B. Chen, 2017. Cost Weighting for Neural Machine Translation Domain Adaptation.</li>
+        <li class="ltx_bibitem" id="r2">R. Wang, 2017. {work.title}.</li></article>"""
+        _, slices = parse_arxiv_html(html.encode(), work, "C1")
+        self.assertEqual([s.anchor_text for s in slices], ["20"])
+        _, frozen = parse_arxiv_html(html.encode(), work, "C1", legacy_frozen=True)
+        self.assertEqual([s.anchor_text for s in frozen], ["19", "20"])
+
+    def test_arxiv_frontmatter_links_extension_without_contact_info(self):
+        html = f"""<article><h1>New paper</h1>
+        <span class="ltx_note_frontmatter"><span class="ltx_note_content">
+        Contact author@example.org for additional information about [3].
+        This paper extends our earlier work <cite>[<a href="#ref">3</a>]</cite> to other tasks.
+        </span></span><section><p>We describe SumCoT here.</p></section>
+        <li class="ltx_bibitem" id="ref">Wang et al. 2023. {_TITLE}.</li></article>"""
+        paragraphs, slices = parse_arxiv_html(html.encode(), self.work, "C1")
+        self.assertEqual([s.anchor_text for s in slices], ["[3]"])
+        self.assertEqual(paragraphs[0].text, "We describe SumCoT here.")
+        self.assertIn("extends our earlier work", slices[0].initial_text)
+        self.assertNotIn("@", slices[0].initial_text)
 
     def test_arxiv_dom_binds_bibref_and_preserves_paragraph_order(self):
         paragraphs, hits = parse_arxiv_html(_HTML.encode(), self.work, "W1-C01", "wang")

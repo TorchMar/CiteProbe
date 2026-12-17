@@ -48,7 +48,7 @@ $env:PYTHONPATH="src"; python -m unittest discover -s tests -v
 
 ### 3. 统一自主调研入口与双模式运行命令
 
-提供学者姓名、机构和可靠的身份线索后，可通过 `citeprobe survey` 发起调研。系统从 DBLP 或 OpenAlex 获取发表记录。若同名消歧证据不足，可能需要补充 ORCID、主页或档案标识。两组扩样实验的输入、核查结果和限制见[自主调研复核记录](docs/AUTONOMOUS_REVIEW.md)。
+提供学者姓名、机构和可靠的身份线索后，可通过 `citeprobe survey` 发起调研。系统从 DBLP 或 OpenAlex 获取发表记录。若同名消歧证据不足，可能需要补充 ORCID、主页或档案标识。自主模式在全候选池内检索方法采用线索，再核验作者指标与原文。详见[主动发现对照实验](docs/ACTIVE_DISCOVERY.md)和[此前的扩样基线](docs/AUTONOMOUS_REVIEW.md)。
 
 ```bash
 # 一键自主调研：仅提供学者线索与调查范围，自动消歧、自主选文、自动提取贡献并生成报告
@@ -57,11 +57,11 @@ $env:PYTHONPATH="src"; python -B -m citeprobe survey --name-zh "陈露" --name-e
 # 基于零预设论文配置的王瑞老师与陈露老师端到端自主调研
 $env:PYTHONPATH="src"
 $env:LLM_REASON_MODEL="deepseek-chat"
-python -B -m citeprobe run --config configs/wang_rui_auto.yaml --cache-db .cache/validation.sqlite3 --part all --run-id wang_rui_expanded
-python -B -m citeprobe run --config configs/chen_lu_auto.yaml --cache-db .cache/validation.sqlite3 --part all --run-id chen_lu_expanded
+python -B -m citeprobe run --config configs/wang_rui_auto.yaml --cache-db .cache/discovery.sqlite3 --part all --run-id wang_rui_discovery_final
+python -B -m citeprobe run --config configs/chen_lu_auto.yaml --cache-db .cache/discovery.sqlite3 --part all --run-id chen_lu_discovery_final
 
 # 双学者自主调研联合封版脱敏、数学守恒、交付物齐备与离线重放自检
-python -B -m citeprobe check-release --config configs/wang_rui_auto.yaml --run-dir runs/wang_rui_expanded_raw --smoke-config configs/chen_lu_auto.yaml --smoke-run-dir runs/chen_lu_expanded_raw --cache-db .cache/validation.sqlite3 --out-dir runs/expanded_release_check_raw --verify-replay --final
+python -B -m citeprobe check-release --config configs/wang_rui_auto.yaml --run-dir runs/wang_rui_discovery_final_raw --smoke-config configs/chen_lu_auto.yaml --smoke-run-dir runs/chen_lu_discovery_final_raw --cache-db .cache/discovery.sqlite3 --out-dir runs/discovery_final_release_check_raw --verify-replay --final
 ```
 
 以上命令使用 PowerShell。再次运行请换用新的运行编号和自检目录，以免覆盖已归档的结果。已具备完整本地缓存时，在两条 `run` 命令末尾加入 `--replay-from-cache` 可断网重放。缓存和运行目录均未入库。自检中的 `--verify-replay` 仅核对选文、检索、抽样和正文切片。分类与报告需单独重放核对。

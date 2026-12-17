@@ -58,7 +58,7 @@ def _citation_years(work: RepresentativeWork) -> set[int]:
     return years
 
 
-def _matches_reference(text: str, work: RepresentativeWork) -> bool:
+def _matches_reference(text: str, work: RepresentativeWork, *, legacy_frozen: bool = False) -> bool:
     lowered = text.casefold()
     if work.doi and re.search(re.escape(work.doi.casefold()) + r"(?![\w/-])", lowered):
         return True
@@ -72,6 +72,11 @@ def _matches_reference(text: str, work: RepresentativeWork) -> bool:
         return False
     if f" {expected} " in f" {found} ":
         return True
+    # Near-identical titles can differ only in the name of the proposed method.
+    # Require author corroboration before falling back to fuzzy title matching.
+    family = normalized_text(work.first_author_surname)
+    if not legacy_frozen and family and f" {family} " not in f" {found} ":
+        return False
     words = [word for word in expected.split() if word not in _STOP and len(word) >= 3]
     if len(set(words)) < 3:
         return False
@@ -170,7 +175,7 @@ class _TEITree(ElementTree.TreeBuilder):
 
 
 def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
-                     default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+                     default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     try:
         document = ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=_TEITree()))
     except (ElementTree.ParseError, LookupError, ValueError):
@@ -185,7 +190,7 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
         # Publication dates in GROBID are often attributes without text.
         text = _clean(" ".join((*reference.itertext(),
                                 *(date.get("when", "") for date in reference.iter(f"{_TEI}date")))))
-        if identifier and _matches_reference(text, work):
+        if identifier and _matches_reference(text, work, legacy_frozen=legacy_frozen):
             bibliography[identifier] = text
 
     paragraphs, slices, fallback_paragraphs = [], [], []
@@ -241,7 +246,7 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
 
 
 def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
-                     default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+                     default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     soup = BeautifulSoup(html, "html.parser")
     article = soup.find("article") or soup.find("main") or soup.body or soup
     headings = ("h1", "h2", "h3", "h4")
@@ -261,7 +266,7 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
     for entry in entries:
         entry_text = _clean(entry.get_text(" "))
         ids = [entry.get("id"), *(child.get("id") for child in entry.select("[id]"))]
-        if _matches_reference(entry_text, work):
+        if _matches_reference(entry_text, work, legacy_frozen=legacy_frozen):
             matched.update({key: entry_text for key in ids if key})
     fallback_bib = next(iter(matched.values()), "")
     author_year = _author_year_pattern(work, fallback_bib, default_surname)
@@ -306,6 +311,30 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
             text = _clean(node.get_text())
         if author_year and (match := author_year.search(text)):
             _append_slice(paragraph, match[0], fallback_bib, slices, document_id)
+    if not legacy_frozen and not slices and matched:
+        # Journal extensions sometimes cite the conference version only in a
+        # front-matter note. Keep the cited line, not the authors' contact block.
+        for note in article.select(".ltx_note_frontmatter .ltx_note_content"):
+            for link in note.select("cite a[href]"):
+                keys = _bib_keys(link) & matched.keys()
+                cite = link.find_parent("cite")
+                marker = _clean(cite.get_text())
+                if not keys or not marker:
+                    continue
+                # Locate this exact DOM reference even if its number occurs on other lines.
+                offset = 0
+                for part in note.strings:
+                    if part.find_parent("cite") is cite:
+                        break
+                    offset += len(part)
+                text = note.get_text()
+                line = text[text.rfind("\n", 0, offset) + 1:].split("\n", 1)[0]
+                if "@" in line or marker not in line or len(line.split()) < 6:
+                    continue
+                paragraph = DocParagraph(para_idx=len(paragraphs), section_title="Author note",
+                                         text=_clean(line))
+                paragraphs.append(paragraph)
+                _append_slice(paragraph, marker, matched[sorted(keys)[0]], slices, document_id)
     if not slices:
         for paragraph in fallback_paragraphs:
             _append_slice(paragraph, _fallback_anchor(paragraph.text, work), fallback_bib, slices, document_id)
@@ -418,14 +447,14 @@ def _numeric_references(blocks: list[str]) -> dict[int, str]:
 
 
 def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
-              default_surname: str = "") -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+              default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     paragraphs, references = _pdf_structure(_pdf_blocks(pdf))
     if not paragraphs:
         return [], []
     numeric = {number: ref for number, ref in _numeric_references(references).items()
-               if _matches_reference(ref, work)}
+               if _matches_reference(ref, work, legacy_frozen=legacy_frozen)}
     bibliography = next(iter(numeric.values()), "") or next(
-        (_clean(ref) for ref in references if _matches_reference(ref, work)), ""
+        (_clean(ref) for ref in references if _matches_reference(ref, work, legacy_frozen=legacy_frozen)), ""
     )
     slices: list[CitationAnchorSlice] = []
     if numeric:

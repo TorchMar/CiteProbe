@@ -43,6 +43,6 @@
 
 ## 复现与检查
 
-按 [README 的双学者命令](../README.md#3-统一自主调研入口与双模式运行命令)使用 `configs/wang_rui_auto.yaml` 和 `configs/chen_lu_auto.yaml`。在线采集与模型调用复用历史缓存，推理通道设为 `deepseek-chat`。两组均用独立的 `.cache/validation.sqlite3` 进行了全流程离线重放。最终本地产物为 `runs/wang_rui_expanded_raw/`、`runs/chen_lu_expanded_raw/` 和 `runs/expanded_release_check_raw/`。原始数据与缓存不随源码入库。
+本页记录提交 `1175d5e` 的旧抽样实验。复现旧结果请使用该版本的 README 命令。新策略的同预算对照见[主动发现实验](ACTIVE_DISCOVERY.md)。两次实验均使用 `configs/wang_rui_auto.yaml` 和 `configs/chen_lu_auto.yaml`。在线采集与模型调用复用历史缓存，推理通道设为 `deepseek-chat`。两组均用独立的 `.cache/validation.sqlite3` 进行了全流程离线重放。最终本地产物为 `runs/wang_rui_expanded_raw/`、`runs/chen_lu_expanded_raw/` 和 `runs/expanded_release_check_raw/`。原始数据与缓存不随源码入库。
 
 联合自检核对选文、候选、正文切片、统计、引句位置、报告及答辩材料的一致性。自主报告将施引论文标题、判断与编号绑定到同一证据记录。规则能发现跨代表作、题名和部分明确类别冲突，仍需阅读原文判断语义。固定基线的原始输出和既有 40 条人工标注保持不变。

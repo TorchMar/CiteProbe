@@ -10,6 +10,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from citeprobe.contracts import (
@@ -34,7 +35,7 @@ from citeprobe.infra.llm import BudgetExceededError
 from citeprobe.part_b import run_part_b
 from citeprobe.part_b.auditor_and_reporter import RestraintAuditor, run_part_b_m5
 from citeprobe.part_b.prestige_verifier import verify_notable_authors
-from citeprobe.part_b.verification_agent import run_part_b_m4
+from citeprobe.part_b.verification_agent import _explicit_resource_only, _method_followups, run_part_b_m4
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
@@ -233,6 +234,29 @@ class TestPrestigeVerifier(unittest.TestCase):
 
 
 class TestVerificationStateMachine(unittest.TestCase):
+    def test_only_using_an_unrelated_encoder_does_not_downgrade_method_use(self):
+        text = "We run the benchmark. For another model, we only use its encoder."
+        self.assertFalse(_explicit_resource_only(text))
+        self.assertTrue(_explicit_resource_only(text, legacy_frozen=True))
+        self.assertTrue(_explicit_resource_only("We only use their dataset for testing."))
+
+    def test_followup_requires_cited_name_and_distinct_method_context(self):
+        work = SimpleNamespace(core_method_anchors=["NOVA framework", "parser (XNET)", "grammar SQL decoder"])
+        citation = SimpleNamespace(para_idx=1, anchor_text="[7]", initial_text="NOVA [7] translates SQL.")
+        doc = SimpleNamespace(initial_slices=[citation], paragraphs=[
+            SimpleNamespace(para_idx=2, text="We use SQL to store and retrieve the results."),
+            SimpleNamespace(para_idx=3, text="We use XNET to verify each of our examples."),
+            SimpleNamespace(para_idx=4, text="We apply two modules to generate our training data."),
+            SimpleNamespace(para_idx=5, text="NOVA provides the first round of translations for training."),
+            SimpleNamespace(para_idx=9, text="We train the student on the outputs of NOVA."),
+        ])
+        self.assertEqual([p.para_idx for p in _method_followups(doc, work)], [4, 5, 9])
+        citation.anchor_text = "[8]"
+        self.assertEqual(_method_followups(doc, work), [])
+        citation.anchor_text = "[7]"
+        doc.paragraphs.pop()
+        self.assertEqual(_method_followups(doc, work), [])
+
     def test_state_machine_matches_golden_truth_table(self) -> None:
         store = CorpusStore(read_json_model(MOCK_DIR / "parsed_citations.json", ParsedCorpusResult))
         llm = FakeLLM(classify_map=_make_classify_map())

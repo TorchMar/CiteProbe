@@ -21,6 +21,7 @@ from citeprobe.contracts import (
     WorkSelectionResult,
 )
 from citeprobe._legacy_baseline import FROZEN_RESOURCE_PATTERN
+from citeprobe._method_names import method_names
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
@@ -560,6 +561,69 @@ def _sample(rows: list[_Citation], budget: int, resource_pattern: re.Pattern[str
     return result
 
 
+_USE_CUE = re.compile(
+    r"\b(?:we (?:also |further |directly |first |specifically )?"
+    r"(?:use[ds]?|adopt\w*|employ\w*|extend\w*|follow\w*|build|modif\w*|borrow\w*|apply|"
+    r"adapt\w*|incorporat\w*|integrat\w*|implement\w*|utiliz\w*|leverag\w*)|"
+    r"following(?=\s+(?:\w+ et al|\(|\[))|inspired by|our (?:model|approach|method) (?:builds|extends|uses)|"
+    r"(?:is|are) (?:controlled|encoded|computed|generated) by)\b", re.I,
+)
+_COMPARISON = re.compile(r"\b(?:baselines?|compar(?:e[ds]?|ison)|outperform\w*|survey|review)\b", re.I)
+
+
+def _discovery_signals(row: _Citation, work: RepresentativeWork) -> tuple[bool, bool]:
+    """Retrieval leads only. Neither a snippet nor author metrics establish use."""
+    anchors = {normalized_text(a) for a in work.core_method_anchors}
+    anchors.update(normalized_text(a) for a in method_names(work.core_method_anchors))
+    anchors.discard("")
+    direct = specific = False
+    for context in row.contexts:
+        text = f" {normalized_text(context)} "
+        named = any(f" {a} " in text for a in anchors)
+        specific |= named
+        if _USE_CUE.search(context) and not _COMPARISON.search(context):
+            direct = True
+    title = normalized_text(row.title)
+    topic = any(f" {a} " in f" {title} " for a in anchors)
+    return direct, topic or specific
+
+
+def _discovery_priority(row: _Citation, work: RepresentativeWork):
+    direct, named = _discovery_signals(row, work)
+    title = normalized_text(row.title)
+    overlap = token_overlap(row.title, work.title)
+    overview = bool(re.search(r"\b(?:survey|review|overview|bibliometric)\b", title))
+    # Prefer a retrievable version, especially where only title metadata is available.
+    accessible = bool(row.arxiv or row.doi.startswith("10.18653/"))
+    return (overview, not _known_open(row), not direct, not named,
+            not accessible, not _method(row), -len(row.contexts), -overlap,
+            -row.cited_by, -row.year, title, row.doi, row.arxiv)
+
+
+def _discover(rows: list[_Citation], budget: int, work: RepresentativeWork) -> list[tuple[_Citation, str]]:
+    # The full pool has already been ranked before the author lookups.
+    ranked = sorted(rows, key=lambda row: _discovery_priority(row, work))
+    chosen = []
+    reserved = max(0, budget // 4)
+    for row in ranked:
+        if len(chosen) == reserved:
+            break
+        h_index, cited = _prestige(row)
+        if _known_open(row) and (h_index >= 35 or cited >= 5000):
+            chosen.append((row, "高声望线索：一作或末作达到指标阈值，按方法线索与可读性排序"))
+    taken = {id(row) for row, _ in chosen}
+    for row in ranked:
+        if len(chosen) >= budget:
+            break
+        if id(row) in taken:
+            continue
+        direct, named = _discovery_signals(row, work)
+        reason = ("施引片段含采用或扩展线索" if direct else
+                  "题名或施引片段含方法锚点" if named else "按全文来源、施引信号与题名相关性补足")
+        chosen.append((row, "主动发现：" + reason))
+    return chosen
+
+
 def run_part_a_m2(
     config: ScholarConfig, selection: WorkSelectionResult, cache: SQLiteCache,
 ) -> CandidatePoolResult:
@@ -590,22 +654,28 @@ def run_part_a_m2(
                              + (f" ({'; '.join(errors)})" if errors else " (missing work identifiers)"))
 
         merged = [row for group in _groups(rows) if (row := _merge(group)).authors]
-        merged.sort(key=_priority)
+        discover = not config.legacy_frozen_replay and not config.pinned_works
+        priority = (lambda row: _discovery_priority(row, work)) if discover else _priority
+        merged.sort(key=priority)
         sample_cap = config.max_citing_per_work
         for row in merged[:_SHORTLIST_SIZE]:
             _add_openalex_work(http, row)
         merged = [group[0] if len(group) == 1 else _merge(group)
                   for group in _groups(merged, identifiers_only=True)]
-        merged.sort(key=_priority)
+        merged.sort(key=priority)
         shortlist = merged[:max(_SHORTLIST_SIZE, sample_cap)]
-        pattern = _resource_pattern_for_work(
-            work, config.scholar_name_en, legacy_frozen=config.legacy_frozen_replay
-        )
-        shortlisted = {id(row) for row in shortlist}
-        shortlist.extend(row for row, _ in _sample(merged, sample_cap, pattern) if id(row) not in shortlisted)
-        _enrich(http, shortlist)
-        shortlist.sort(key=_priority)
-        sampled = _sample(shortlist, sample_cap, pattern)
+        if discover:
+            _enrich(http, shortlist)
+            sampled = _discover(shortlist, sample_cap, work)
+        else:
+            pattern = _resource_pattern_for_work(
+                work, config.scholar_name_en, legacy_frozen=config.legacy_frozen_replay
+            )
+            shortlisted = {id(row) for row in shortlist}
+            shortlist.extend(row for row, _ in _sample(merged, sample_cap, pattern) if id(row) not in shortlisted)
+            _enrich(http, shortlist)
+            shortlist.sort(key=_priority)
+            sampled = _sample(shortlist, sample_cap, pattern)
         candidates.extend(CitingCandidate(
             citing_work_id=f"{work.work_id}-C{number:02d}", target_work_id=work.work_id,
             target_work_year=work.year, canonical_title=row.title, year=row.year, venue=row.venue,

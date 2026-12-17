@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 
 from citeprobe._legacy_baseline import FROZEN_FIRST_SURNAMES
+from citeprobe._method_names import method_names
 from citeprobe.contracts import (
     POSITIVE_IMPACT_CATEGORIES,
     CandidatePoolResult,
@@ -208,11 +209,13 @@ def _lower(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _explicit_resource_only(text: str) -> bool:
+def _explicit_resource_only(text: str, *, legacy_frozen: bool = False) -> bool:
     t = _lower(text)
-    has_resource = any(n in t for n in _RESOURCE_NOUNS)
-    has_negation = any(p in t for p in _NEGATION_PHRASES)
-    return has_resource and has_negation
+    # A restriction on an unrelated model ("only use its encoder") cannot
+    # qualify a benchmark mentioned elsewhere. Mixed cases go to T5 review.
+    sentences = [t] if legacy_frozen else _split_sentences(text)
+    return any(_has_resource_noun(s) and any(p in _lower(s) for p in _NEGATION_PHRASES)
+               for s in sentences)
 
 
 def _has_resource_noun(text: str) -> bool:
@@ -730,6 +733,31 @@ def _paras_text(paras) -> str:
     return "\n\n".join(f"[Para {p.para_idx}] ({p.section_title}) {p.text}" for p in paras)
 
 
+def _method_followups(doc, work) -> list:
+    """Find distant uses of a named method already linked to an actual citation."""
+    names = method_names(work.core_method_anchors)
+    if not names:
+        return []
+    linked = [s for s in doc.initial_slices
+              if (_CITATION_RE.search(s.anchor_text) or s.anchor_text.isdecimal())
+              and _matches_anchor(s.initial_text, s.anchor_text)]
+    names = {name for name in names if any(_matches_anchor(s.initial_text, name) for s in linked)}
+    if not names:
+        return []
+    # Case-sensitive outside the citation: e.g. an acronym can also be an English verb.
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(names))) + r")(?!\w)")
+    initial = {s.para_idx for s in doc.initial_slices}
+    matches = [p for p in doc.paragraphs if p.para_idx not in initial and pattern.search(p.text)
+               and len(p.text.split()) >= 8]
+    active = [p for p in matches if re.search(r"\b(?:we|our|using|used|adopt|extend|propose)\b", p.text, re.I)]
+    if not active:
+        return []
+    # A method definition in a list often depends on the preceding lead-in.
+    selected = {p.para_idx for p in active[:3] + matches[:1]}
+    selected.add(matches[0].para_idx - 1)
+    return [p for p in doc.paragraphs if p.para_idx in selected and p.para_idx not in initial]
+
+
 def _expand_context(
     corpus_store: CorpusStore, citing_work_id: str, slices, work=None, scholar_name: str = "",
     *, legacy_frozen: bool = False,
@@ -1039,18 +1067,26 @@ def _process_candidate(
     is_ambiguous = bool(classification.get("is_ambiguous", False)) or _detect_ambiguity(
         slices, "\n".join(s.initial_text for s in slices), classification.get("tentative_category"), work
     )
+    # A background-only first citation can hide an implementation elsewhere.
+    # Do not displace an explicit adoption or extension with weaker name matches.
+    followups = []
+    if not legacy_frozen and _parse_category(classification.get("tentative_category")) == CitationCategory.Background_Mention:
+        followups = _method_followups(doc, work)
 
     expanded_text = context_text
     expansion_used = False
     expanded_paras: list = []
     # State 3: context expansion (T2). The trace is emitted AFTER re-classification so
     # it can record the pre/post category change and the sections actually read.
-    if is_ambiguous:
+    if is_ambiguous or followups:
         expansion_used = True
         before_category = _parse_category(classification.get("tentative_category"))
         expanded_paras = _expand_context(
             corpus_store, candidate.citing_work_id, slices, work, scholar_name, legacy_frozen=legacy_frozen
         )
+        if followups:
+            by_index = {p.para_idx: p for p in followups + expanded_paras}
+            expanded_paras = list(by_index.values())
         if expanded_paras:
             method_paras = {s.para_idx for s in slices if _explicit_method_use(s.initial_text, s.anchor_text)}
             expanded_text = _paras_text(sorted(expanded_paras, key=lambda p: p.para_idx not in method_paras))
@@ -1063,7 +1099,8 @@ def _process_candidate(
         t2 = _make_t2_trace(
             candidate,
             work,
-            str(classification.get("ambiguity_reason", "")),
+            ("正文其他段落再次出现目标方法名和操作线索，需区分实际使用与对照"
+             if followups else str(classification.get("ambiguity_reason", ""))),
             before_category,
             expanded_sections,
             after_category,
@@ -1086,7 +1123,7 @@ def _process_candidate(
         before = category
         matched_resources = classification.get("matched_resource_anchors") or []
         evidence = ""
-        if _explicit_resource_only(local_text):
+        if _explicit_resource_only(local_text, legacy_frozen=legacy_frozen):
             # Clear-cut deterministic signal confined to the anchor-local window.
             category = CitationCategory.Resource_Reuse_Only
             evidence = "锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。"
@@ -1105,6 +1142,8 @@ def _process_candidate(
                 evidence = str(verdict.get("evidence", ""))
         if category == CitationCategory.Resource_Reuse_Only:
             traces.append(_make_t5_trace(candidate, work, before, evidence=evidence))
+            if not legacy_frozen and before != category:
+                classification["decision_rationale"] = evidence or "复核仅发现资源复用，未证实采用目标方法。"
             secondary_positive = False
 
     # State 5: prestige verification (T4) + substring fidelity.

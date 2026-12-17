@@ -141,7 +141,8 @@ def _grobid_endpoint(http: PublicHTTP) -> str:
 
 class _ReadCandidate:
     def __init__(self, candidate: CitingCandidate, work: RepresentativeWork, http: PublicHTTP,
-                 default_surname: str, grobid_endpoint: str = ""):
+                 default_surname: str, grobid_endpoint: str = "", *, legacy_frozen: bool = False):
+        self.legacy_frozen = legacy_frozen
         self.candidate = candidate
         self.work = work
         self.http = http
@@ -214,7 +215,8 @@ class _ReadCandidate:
                     continue
                 version = reported or arxiv_id(identity_url, versioned=True) or identifier
                 doc = self._document(
-                    parse_arxiv_html(response.body, self.work, self.candidate.citing_work_id, self.target_surname),
+                    parse_arxiv_html(response.body, self.work, self.candidate.citing_work_id,
+                                     self.target_surname, legacy_frozen=self.legacy_frozen),
                     response, tier, "arxiv_html", f"arXiv:{version} HTML",
                 )
                 if doc:
@@ -251,10 +253,11 @@ class _ReadCandidate:
                     xml = None
                 if xml and xml.ok:
                     parsed = parse_grobid_tei(xml.body, self.work, self.candidate.citing_work_id,
-                                              self.target_surname)
+                                              self.target_surname, legacy_frozen=self.legacy_frozen)
                     if doc := self._document(parsed, response, tier, "grobid", label):
                         return doc
-            parsed = parse_pdf(response.body, self.work, self.candidate.citing_work_id, self.target_surname)
+            parsed = parse_pdf(response.body, self.work, self.candidate.citing_work_id,
+                               self.target_surname, legacy_frozen=self.legacy_frozen)
             doc = self._document(parsed, response, tier, "pymupdf", label)
             if doc:
                 return doc
@@ -371,7 +374,8 @@ def run_part_a_m3(
             or legacy_surname
             or citation_surname(config.scholar_name_en)
         )
-        doc, trace = _ReadCandidate(candidate, work, http, first_surname, grobid).run()
+        doc, trace = _ReadCandidate(candidate, work, http, first_surname, grobid,
+                                    legacy_frozen=config.legacy_frozen_replay).run()
         documents.append(doc)
         if trace:
             traces.append(trace)
