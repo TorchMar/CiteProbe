@@ -114,7 +114,9 @@ class PartATest(unittest.TestCase):
             ],
         }
         with patch.object(client, "chat_json", return_value=response) as model:
-            method, resources = _anchors(client, publication, "Abstract with method and resources.", True)
+            method, resources = _anchors(
+                client, publication, "Abstract with method and resources.", True, legacy_frozen=True
+            )
         model.assert_called_once()
         self.assertIn("Summary Chain-of-Thought (SumCoT)", method)
         self.assertIn("SumCoT", method)
@@ -122,6 +124,12 @@ class PartATest(unittest.TestCase):
         self.assertIn("SumCoT code repository", resources)
         self.assertFalse(any("available" in anchor or "https://" in anchor for anchor in resources))
         self.assertFalse(set(method) & set(resources))
+
+        # Default (legacy_frozen=False) never injects pre-curated keywords by DOI.
+        with patch.object(client, "chat_json", return_value={"core_method_anchors": ["AutoMethod"]}):
+            auto_method, auto_res = _anchors(client, publication, "Abstract text.", True)
+        self.assertIn("AutoMethod", auto_method)
+        self.assertNotIn("XSum expert annotations", auto_res)
 
     def test_versions_merge_without_admitting_old_or_unrelated_papers(self):
         title = "Efficient Grounded Generation for Long Scientific Documents"
@@ -609,7 +617,7 @@ class PartATest(unittest.TestCase):
                 with self.subTest(work=work.work_id):
                     core, resource = _anchors(LLMClient(cache=self.cache), Publication(
                         work.title, work.year, work.venue, doi=work.doi, arxiv=work.arxiv_id,
-                    ), "", True)
+                    ), "", True, legacy_frozen=cfg.legacy_frozen_replay)
                     self.assertIn(expected[work.work_id][0], core)
                     self.assertIn(expected[work.work_id][1], resource)
                     self.assertFalse({x.casefold() for x in core} & {x.casefold() for x in resource})

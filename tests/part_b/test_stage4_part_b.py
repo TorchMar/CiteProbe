@@ -90,14 +90,28 @@ class StageFourPartBTests(unittest.TestCase):
                 return "A deterministic cached report response with enough characters to pass the minimum length requirement."
 
         replay_llm = ReplayLLM()
-        _call_classifier(replay_llm, work, candidate, "[Para 1] citation context", "fast")
+        _call_classifier(
+            replay_llm, work, candidate, "[Para 1] citation context", "fast",
+            legacy_frozen=config.legacy_frozen_replay,
+        )
         legacy_system = replay_llm.last_messages[0]["content"]
         self.assertNotIn("资源锚点仅用于检索", legacy_system)
         initial = replay_llm.last_messages
         online = ReplayLLM()
         online.cache = SimpleNamespace(replay_only=False)
-        _call_classifier(online, work, candidate, "[Para 1] citation context", "fast")
+        _call_classifier(
+            online, work, candidate, "[Para 1] citation context", "fast",
+            legacy_frozen=config.legacy_frozen_replay,
+        )
         self.assertEqual(online.last_messages, initial)
+        # When legacy_frozen is False (autonomous mode), even the same DOI uses the general prompt.
+        general_llm = ReplayLLM()
+        _call_classifier(
+            general_llm, work, candidate, "[Para 1] citation context", "fast",
+            legacy_frozen=False,
+        )
+        self.assertIn("资源锚点仅用于检索", general_llm.last_messages[0]["content"])
+        self.assertNotIn("SG-Net", general_llm.last_messages[0]["content"])
         verdict = _llm_boundary_check(replay_llm, work, candidate, "context", CitationCategory.Method_Adoption)
         self.assertIn("tentative_category", verdict)
         self.assertIn("implements_core_method", replay_llm.last_messages[1]["content"])
@@ -151,7 +165,10 @@ class StageFourPartBTests(unittest.TestCase):
             replay_client = LLMClient(cache=replay_cache, **llm_options)
             for tier in ("fast", "reason"):
                 self.assertEqual(
-                    _call_classifier(replay_client, work, candidate, "[Para 1] citation context", tier)["tentative_category"],
+                    _call_classifier(
+                        replay_client, work, candidate, "[Para 1] citation context", tier,
+                        legacy_frozen=True,
+                    )["tentative_category"],
                     "Background_Mention",
                 )
 

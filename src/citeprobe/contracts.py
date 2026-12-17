@@ -67,15 +67,11 @@ class DisambiguationIds(BaseModel):
     google_scholar_id: str = ""
     homepage_url: str = ""
 
-    @model_validator(mode="after")
-    def _check_at_least_two_anchors(self) -> "DisambiguationIds":
-        present = sum(
+    def present_count(self) -> int:
+        return sum(
             bool(v.strip())
             for v in (self.dblp_pid, self.orcid, self.google_scholar_id, self.homepage_url)
         )
-        if present < 2:
-            raise ValueError("disambiguation_ids must specify at least 2 non-empty anchors.")
-        return self
 
 
 class ApiBudget(BaseModel):
@@ -118,11 +114,18 @@ class ScholarConfig(BaseModel):
     watchlist_scholars: list[str] = Field(default_factory=list)
     pinned_works: list[PinnedWorkHint] = Field(default_factory=list)
     ecosystem_targets: list[EcosystemTargetHint] = Field(default_factory=list)
+    legacy_frozen_replay: bool = Field(
+        default=False,
+        description="仅用于复现阶段一与阶段二冻结基线缓存键的显式归档开关；常规与自主调研均保持 False。",
+    )
 
     @model_validator(mode="after")
     def _check_year_range(self) -> "ScholarConfig":
         if self.year_range[0] > self.year_range[1]:
             raise ValueError(f"Invalid year_range: {self.year_range}")
+        affil_count = sum(bool(a.strip()) for a in self.affiliation_history)
+        if affil_count < 1:
+            raise ValueError("affiliation_history must specify at least 1 non-empty institution clue.")
         return self
 
 
@@ -158,6 +161,10 @@ class RepresentativeWork(BaseModel):
     first_author_surname: str = Field(
         default="",
         description="真实第一作者英文姓氏小写或规范形式，供目标学者任通讯或末位作者时跨模块对齐引文切片。",
+    )
+    contribution_summary: str = Field(
+        default="",
+        description="自动提炼的中文核心贡献简述，供看板与报告通用展示。",
     )
 
 
@@ -324,7 +331,12 @@ class NotableAuthor(BaseModel):
     author_role: AuthorRole
     affiliation: str = ""
     honor_title: str
-    verification_source_type: Literal["static_fellow_snapshot", "official_homepage", "openalex_metric_only"]
+    verification_source_type: Literal[
+        "static_fellow_snapshot",
+        "official_homepage",
+        "wikidata_verified",
+        "openalex_metric_only",
+    ]
     verification_url: str
     verification_snippet: str
     team_phrasing_required: bool = True

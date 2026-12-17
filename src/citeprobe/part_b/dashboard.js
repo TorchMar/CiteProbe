@@ -602,17 +602,41 @@ function initialInfo(){
 }
 
 
-// Four original method diagrams. Geometry encodes weighting, dependency, extraction and selection.
-const illustrations={
-  "10.18653/v1/d17-1155":{art:"weight",name:"Instance Weighting",topic:"领域自适应",author:"Rui Wang",venue:"EMNLP",idea:"按句子和领域调整训练权重，使翻译模型适应目标领域。",ref:"https://aclanthology.org/D17-1155/"},
-  "10.1109/tpami.2020.3046683":{art:"syntax",name:"SG-Net",topic:"句法表征",author:"Zhuosheng Zhang",venue:"IEEE TPAMI",idea:"沿句法依存树寻找祖先词，用依存关系引导自注意力。",ref:"https://arxiv.org/abs/2012.13915"},
-  "10.18653/v1/2023.acl-long.482":{art:"elements",name:"SumCoT",topic:"要素感知摘要",author:"Yiming Wang",venue:"ACL",idea:"先提取实体、日期、事件和结果，再将四类要素写入摘要。",ref:"https://aclanthology.org/2023.acl-long.482/"},
-  "10.1162/tacl_a_00642":{art:"translation",name:"MAPS",topic:"类人翻译",author:"Zhiwei He",venue:"TACL",idea:"从关键词、主题和示例生成候选译文，再通过质量估计筛选。",ref:"https://arxiv.org/abs/2305.04118"}
-};
-const methods=Object.fromEntries(W.map(w=>[w.work_id,illustrations[w.doi?.toLowerCase()]||{
-  name:w.core_method_anchors[0]||w.title,topic:w.title.split(":")[0],venue:w.venue,
-  author:w.first_author_surname,idea:"",ref:w.arxiv_id?"https://arxiv.org/abs/"+w.arxiv_id:""
-}]));
+// Dynamic scholar-agnostic method diagrams & card metadata derived from extracted contribution anchors.
+function deriveMethodMeta(w,idx){
+  const text=[w.title,...(w.core_method_anchors||[]),...(w.resource_anchors||[])].join(" ").toLowerCase();
+  let art=["weight","syntax","elements","translation"][idx%4];
+  if(/\b(graph|tree|syntax|syntactic|sql|relation|structure|dependency|parse|lgesql)\b/.test(text))art="syntax";
+  else if(/\b(element|cot|chain-of-thought|summary|summarization|agent|extract|judge|bench|eval|reason)\b/.test(text))art="elements";
+  else if(/\b(translat|select|candidat|rerank|multimodal|dialogue|chemdfm|prompt|strategy)\b/.test(text))art="translation";
+  else if(/\b(weight|adapt|domain|align|optim|loss|train|embed|math)\b/.test(text))art="weight";
+  const colonIdx=w.title.indexOf(":");
+  const prefix=colonIdx>0?w.title.slice(0,colonIdx).trim():"";
+  const subtitle=colonIdx>0?w.title.slice(colonIdx+1).trim():w.title;
+  const primaryAnchor=(w.core_method_anchors&&w.core_method_anchors[0])||"";
+  const name=(prefix&&prefix.length<=30)?prefix:(primaryAnchor&&primaryAnchor.length<=34?primaryAnchor:w.title.slice(0,34));
+  const rawTopic=subtitle.split(/\s+(?:with|via|using|for|in|on)\s+/i)[0].trim();
+  const topic=(rawTopic&&rawTopic.toLowerCase()!==name.toLowerCase())?rawTopic.slice(0,32):(w.venue||"代表性工作");
+  const rawSurname=(w.first_author_surname||"").trim();
+  const author=rawSurname?rawSurname.split("-").map(s=>s?s[0].toUpperCase()+s.slice(1):"").join("-"):"";
+  const venue=(w.venue||"学术发表").replace(new RegExp("\\s*"+w.year+"\\b"),"").trim()||w.venue||"学术发表";
+  const anchorSummary=(w.core_method_anchors||[]).slice(0,2).join("、");
+  const resSummary=(w.resource_anchors||[]).slice(0,2).join("、");
+  const idea=(w.contribution_summary||"").trim()||(anchorSummary?`核心贡献聚焦 ${anchorSummary}`+(resSummary?`，资源比对线索含 ${resSummary}。`:"。"):w.selection_rationale||"");
+  const doi=(w.doi||"").trim();
+  let ref="";
+  if(/^10\.18653\/v1\//i.test(doi)){
+    let aclId=doi.slice(12);
+    if(/^[a-z]\d\d-\d+$/i.test(aclId))aclId=aclId.toUpperCase();
+    ref="https://aclanthology.org/"+aclId+"/";
+  }else if(w.arxiv_id){
+    ref="https://arxiv.org/abs/"+w.arxiv_id;
+  }else if(doi){
+    ref="https://doi.org/"+doi;
+  }
+  return {art,name,topic,author,venue,idea,ref};
+}
+const methods=Object.fromEntries(W.map((w,idx)=>[w.work_id,deriveMethodMeta(w,idx)]));
 function methodMark(k){
   const kind=methods[k].art;
   const pigment=workColor(k);

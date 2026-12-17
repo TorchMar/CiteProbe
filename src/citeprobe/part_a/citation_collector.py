@@ -20,10 +20,11 @@ from citeprobe.contracts import (
     WorkFunnelInit,
     WorkSelectionResult,
 )
+from citeprobe._legacy_baseline import FROZEN_RESOURCE_PATTERN
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
-    BENCHMARKS, arxiv_id, doi_id, is_preprint_location, name_key, normalized_text, short_oa,
+    BENCHMARKS, arxiv_id, doi_id, is_preprint_location, normalized_text, short_oa,
     specific_resource, surname, token_overlap,
 )
 
@@ -32,7 +33,11 @@ _S2_CITATION_FIELDS = (
     "contexts,intents,isInfluential,paperId,title,year,publicationDate,venue,"
     "externalIds,openAccessPdf,authors,citationCount"
 )
-_RESOURCES = re.compile(r"\b(?:data\s*sets?|benchmarks?|test sets?|annotations?|xsum|cnn/daily\s*mail)\b", re.I)
+_GENERIC_RESOURCES = re.compile(
+    r"\b(?:data\s*sets?|benchmarks?|test sets?|annotations?|corpora|corpus|leaderboard|codebase)\b",
+    re.I,
+)
+_RESOURCES = FROZEN_RESOURCE_PATTERN
 _PAGE_CAP = 5
 _SHORTLIST_SIZE = 40
 _KEY_ROLES = {AuthorRole.first, AuthorRole.last, AuthorRole.sole}
@@ -501,13 +506,21 @@ def _prestige(row: _Citation) -> tuple[int, int]:
             max((a.cited_by_count or 0 for a in authors), default=0))
 
 
-def _resource_pattern_for_work(work: RepresentativeWork, scholar_name_en: str) -> re.Pattern[str]:
-    if name_key(scholar_name_en) == "rui wang":
-        return _RESOURCES
-    terms = ["corpora", "corpus", "leaderboard", "codebase", *BENCHMARKS]
+def _resource_pattern_for_work(
+    work: RepresentativeWork,
+    scholar_name_en: str = "",
+    *,
+    legacy_frozen: bool = False,
+) -> re.Pattern[str]:
+    del scholar_name_en  # kept only for positional call backward-compatibility in unit tests
+    if legacy_frozen:
+        return FROZEN_RESOURCE_PATTERN
+    terms = [*BENCHMARKS]
     terms.extend(a.strip() for a in work.resource_anchors if specific_resource(a))
+    if not terms:
+        return _GENERIC_RESOURCES
     extra = "|".join(map(re.escape, dict.fromkeys(terms)))
-    return re.compile(rf"{_RESOURCES.pattern}|(?<!\w)(?:{extra})(?!\w)", re.I)
+    return re.compile(rf"{_GENERIC_RESOURCES.pattern}|(?<!\w)(?:{extra})(?!\w)", re.I)
 
 
 def _sample(rows: list[_Citation], budget: int, resource_pattern: re.Pattern[str] = _RESOURCES) -> list[tuple[_Citation, str]]:
@@ -585,7 +598,9 @@ def run_part_a_m2(
                   for group in _groups(merged, identifiers_only=True)]
         merged.sort(key=_priority)
         shortlist = merged[:max(_SHORTLIST_SIZE, sample_cap)]
-        pattern = _resource_pattern_for_work(work, config.scholar_name_en)
+        pattern = _resource_pattern_for_work(
+            work, config.scholar_name_en, legacy_frozen=config.legacy_frozen_replay
+        )
         shortlisted = {id(row) for row in shortlist}
         shortlist.extend(row for row, _ in _sample(merged, sample_cap, pattern) if id(row) not in shortlisted)
         _enrich(http, shortlist)

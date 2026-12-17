@@ -1,4 +1,5 @@
 mode: mvp
+legacy_frozen_replay: true
 scholar_name_zh: "王瑞"
 scholar_name_en: "Rui Wang"
 affiliation_history:

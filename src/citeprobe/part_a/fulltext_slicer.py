@@ -21,17 +21,17 @@ from citeprobe.contracts import (
     VersionReadInfo,
     WorkSelectionResult,
 )
+from citeprobe._legacy_baseline import FROZEN_FIRST_SURNAMES
 from citeprobe.infra import SQLiteCache
 from citeprobe.part_a._http import OA, Download, FetchError, PublicHTTP, http_for, safe_source_url
 from citeprobe.part_a._identity import (
-    LEGACY_FIRST_SURNAME, arxiv_id, citation_surname, doi_id, is_preprint_location, name_key,
+    arxiv_id, citation_surname, doi_id, is_preprint_location,
     normalized_text, short_oa, surname, token_overlap,
 )
 from citeprobe.part_a._text import parse_arxiv_html, parse_grobid_tei, parse_pdf
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _QUERY_STOP = frozenset("a an and as at by for from in into of on or the to using with via toward towards".split())
-_TARGET_FIRST_SURNAME = LEGACY_FIRST_SURNAME
 
 
 def _acl_pdf(doi: str) -> str:
@@ -358,15 +358,19 @@ def run_part_a_m3(
 ) -> tuple[ParsedCorpusResult, list[DecisionTraceEvent]]:
     http = http_for(cache, config.api_budget.max_http_requests)
     targets = {work.work_id: work for work in selection.representative_works}
-    # Resource-only fallback would change the frozen author-year slices and downstream prompts.
-    if name_key(config.scholar_name_en) == "rui wang":
+    # In legacy Stage-2 frozen replay, omit resource-only slice fallback to preserve frozen slice cache keys.
+    if config.legacy_frozen_replay:
         targets = {key: work.model_copy(update={"resource_anchors": []}) for key, work in targets.items()}
     grobid = _grobid_endpoint(http) if pool.candidates else ""
     documents, traces = [], []
     for candidate in pool.candidates:
         work = targets[candidate.target_work_id]
-        first_surname = (citation_surname(work.first_author_surname) or _TARGET_FIRST_SURNAME.get(doi_id(work.doi))
-                         or citation_surname(config.scholar_name_en))
+        legacy_surname = FROZEN_FIRST_SURNAMES.get(doi_id(work.doi), "") if config.legacy_frozen_replay else ""
+        first_surname = (
+            citation_surname(work.first_author_surname)
+            or legacy_surname
+            or citation_surname(config.scholar_name_en)
+        )
         doc, trace = _ReadCandidate(candidate, work, http, first_surname, grobid).run()
         documents.append(doc)
         if trace:

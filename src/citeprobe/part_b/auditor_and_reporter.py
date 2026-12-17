@@ -617,7 +617,7 @@ def _llm_report_section(
     config: ScholarConfig | None = None,
     pool: CandidatePoolResult | None = None,
 ) -> str:
-    legacy_frozen_prompt = uses_frozen_prompt(work)
+    legacy_frozen_prompt = uses_frozen_prompt(work, config)
     overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
     candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
     internal_keys: set[str] = set()
@@ -978,7 +978,7 @@ def run_part_b_m5(
     revision_rounds = 0
     # The frozen cache has no revision responses for the new disclosure rules.
     # Rebuild failing sections deterministically in both modes.
-    frozen = all(uses_frozen_prompt(w) for w in selection.representative_works) and any(
+    frozen = all(uses_frozen_prompt(w, config) for w in selection.representative_works) and any(
         v.rule_id == "AUD-INDEPENDENCE" for v in body_violations
     )
     while body_violations and revision_rounds < 2 and not frozen:

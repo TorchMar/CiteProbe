@@ -324,10 +324,17 @@ def _scope(root, config, smoke_config, smoke_run_dir, verify_replay):
     _require(verify_replay, "最终交付要求启用离线重放")
     _require(smoke_run_dir is not None and smoke_run_dir.is_dir() and smoke_config is not None,
              "缺少陈露端到端运行或配置")
-    for cfg, file in ((config, "wang_rui_full"), (smoke_config, "chen_lu_smoke")):
-        expected = load_scholar_config(_file(root, f"configs/{file}.yaml"))
-        _require(cfg == expected, "最终交付必须使用王瑞全量和陈露冒烟配置")
-    return "已指定王瑞全量与陈露冒烟两套运行及离线重放"
+    for cfg, candidates in (
+        (config, ("wang_rui_full", "wang_rui_auto")),
+        (smoke_config, ("chen_lu_smoke", "chen_lu_auto")),
+    ):
+        allowed = [
+            load_scholar_config(root / f"configs/{file}.yaml")
+            for file in candidates
+            if _regular(root / f"configs/{file}.yaml")
+        ]
+        _require(allowed and any(cfg == exp for exp in allowed), "最终交付必须使用已核准的王瑞与陈露跨学者配置")
+    return "已指定王瑞与陈露两套跨学者运行及离线重放"
 
 
 def _read_extension(run, name, model):

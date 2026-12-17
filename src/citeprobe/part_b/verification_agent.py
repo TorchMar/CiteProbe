@@ -21,6 +21,7 @@ import logging
 import re
 from pathlib import Path
 
+from citeprobe._legacy_baseline import FROZEN_FIRST_SURNAMES
 from citeprobe.contracts import (
     POSITIVE_IMPACT_CATEGORIES,
     CandidatePoolResult,
@@ -170,13 +171,14 @@ _MULTI_BASELINE_COMPARE_RE = re.compile(
     r"\b(?:we\s+(?:compare|evaluate|benchmark|assess|select)\b|baselines?\b|compared\s+(?:with|against|to)\b)",
     re.IGNORECASE,
 )
-_LEAD_SURNAMES = {
-    "10.18653/v1/d17-1155": "Wang",
-    "10.1109/tpami.2020.3046683": "Zhang",
-    "10.18653/v1/2023.acl-long.482": "Wang",
-    "10.1162/tacl_a_00642": "He",
-}
-_BOUNDARY_GUIDANCE = (
+_GENERAL_BOUNDARY_GUIDANCE = (
+    "复现目标方法并用实验证明新模型上增益减弱、耗时或成本受限，归为 Negative_Or_Limitation。"
+    "跨任务迁移核心步骤归为 Method_Extension。"
+    "实现目标论文算法后在常规公开基准上开展实验仍属核心方法采用。"
+    "只有未实现核心方法、且使用的是目标代表作提供的数据集、测试集、评测协议或代码资源，"
+    "才归为 Resource_Reuse_Only。仅使用公开通用基准不构成对目标作的资源复用。"
+)
+_LEGACY_BOUNDARY_GUIDANCE = (
     "复现目标方法并用实验证明新模型上增益减弱、耗时或成本受限，归为 Negative_Or_Limitation。"
     "跨任务迁移核心步骤（如把四要素思维链用于图像检索查询改写）归为 Method_Extension。"
     "实现 SG-Net 或 MAPS 后在 SQuAD 2.0、WMT22 等常规公开基准实验仍属核心方法采用。"
@@ -354,14 +356,14 @@ def _matches_any(text: str, anchors: list[str]) -> bool:
     return any(_matches_anchor(text, anchor) for anchor in anchors)
 
 
-def _target_surnames(work, slices, scholar_name: str) -> list[str]:
+def _target_surnames(work, slices, scholar_name: str, *, legacy_frozen: bool = False) -> list[str]:
     names: list[str] = []
     first_author_surname = getattr(work, "first_author_surname", "") if work else ""
     if first_author_surname.strip():
         names.append(first_author_surname.strip())
     doi = (getattr(work, "doi", "") or "").lower() if work else ""
-    if doi and _LEAD_SURNAMES.get(doi):
-        names.append(_LEAD_SURNAMES[doi])
+    if legacy_frozen and doi and FROZEN_FIRST_SURNAMES.get(doi):
+        names.append(FROZEN_FIRST_SURNAMES[doi].capitalize())
     for citation_slice in slices:
         entry = (getattr(citation_slice, "bib_entry_matched", "") or "").strip()
         anchor = _strip_outer_brackets(getattr(citation_slice, "anchor_text", "") or "")
@@ -471,15 +473,18 @@ def _parse_category(raw: str | None) -> CitationCategory:
 # ---------------------------------------------------------------------------
 
 
-def uses_frozen_prompt(work: RepresentativeWork) -> bool:
-    """Choose the same request schema when populating and replaying the cache."""
-    return (work.doi or "").lower() in _LEAD_SURNAMES
+def uses_frozen_prompt(work: RepresentativeWork, config: ScholarConfig | None = None) -> bool:
+    """Use Stage-2 frozen request schema ONLY when config.legacy_frozen_replay is explicitly True."""
+    if config is None or not config.legacy_frozen_replay:
+        return False
+    return (work.doi or "").lower() in FROZEN_FIRST_SURNAMES
 
 
 def _build_classify_messages(
     work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False,
     legacy_frozen_prompt: bool = False,
 ) -> list[dict[str, str]]:
+    guidance = _LEGACY_BOUNDARY_GUIDANCE if legacy_frozen_prompt else _GENERAL_BOUNDARY_GUIDANCE
     system = (
         "你是学术引文核查智能体的证据分类器。给定目标代表作的核心方法锚点与配套资源锚点，"
         "以及一段施引论文的正文片段，判断该施引论文对目标论文的引用性质。"
@@ -488,7 +493,7 @@ def _build_classify_messages(
         "泛泛背景提及(Background_Mention)。只输出合法 JSON，不要输出其它任何文字。"
         "mentions 的 para_idx 必须使用片段中 [Para N] 标明的原始段落编号。"
         "解释结果表的简称与目标方法的关系。单句背景枚举无须标记为模糊。"
-        + _BOUNDARY_GUIDANCE
+        + guidance
     )
     if not legacy_frozen_prompt and (work.resource_anchors or work.core_method_anchors):
         system += _DATASET_RESOURCE_GUIDANCE
@@ -526,10 +531,13 @@ def _call_classifier(
     candidate,
     context_text: str,
     tier: str,
+    *,
+    legacy_frozen: bool = False,
 ) -> dict:
+    use_legacy = legacy_frozen and (work.doi or "").lower() in FROZEN_FIRST_SURNAMES
     messages = _build_classify_messages(
         work, candidate, context_text, expanded=tier == "reason",
-        legacy_frozen_prompt=uses_frozen_prompt(work),
+        legacy_frozen_prompt=use_legacy,
     )
     try:
         result = llm.chat_json(messages, tier=tier)
@@ -557,13 +565,17 @@ def _llm_boundary_check(
     candidate,
     context_text: str,
     current_category: CitationCategory,
+    *,
+    legacy_frozen: bool = False,
 ) -> dict:
     """Reason-tier re-check of the method-vs-resource boundary (T5)."""
+    use_legacy = legacy_frozen and (work.doi or "").lower() in FROZEN_FIRST_SURNAMES
+    guidance = _LEGACY_BOUNDARY_GUIDANCE if use_legacy else _GENERAL_BOUNDARY_GUIDANCE
     system = (
         "你是引文边界复核器。判断施引论文究竟是「采用了目标代表作的核心方法」，"
         "还是「仅复用了其配套数据集或评测基准」。必须依据核心方法锚点与配套资源锚点"
         "比对正文证据后判断。只输出合法 JSON，不要输出其它文字。"
-    ) + _BOUNDARY_GUIDANCE
+    ) + guidance
     payload = {
         "施引论文编号": candidate.citing_work_id,
         "当前初判": current_category.value,
@@ -719,9 +731,12 @@ def _paras_text(paras) -> str:
 
 
 def _expand_context(
-    corpus_store: CorpusStore, citing_work_id: str, slices, work=None, scholar_name: str = ""
+    corpus_store: CorpusStore, citing_work_id: str, slices, work=None, scholar_name: str = "",
+    *, legacy_frozen: bool = False,
 ) -> list:
-    anchors = _work_anchors(work) + _target_surnames(work, slices, scholar_name) + [
+    anchors = _work_anchors(work) + _target_surnames(
+        work, slices, scholar_name, legacy_frozen=legacy_frozen
+    ) + [
         s.anchor_text for s in slices if s.anchor_text
     ]
     if work and any("chain-of-thought" in a.lower() for a in work.core_method_anchors):
@@ -787,13 +802,17 @@ def _build_mentions(
     work: RepresentativeWork,
     scholar_name: str = "",
     expanded_paras=(),
+    *,
+    legacy_frozen: bool = False,
 ) -> list[MentionItem]:
     mentions: list[MentionItem] = []
     seen: set[tuple[int, str]] = set()
     initial_paras = {s.para_idx for s in doc.initial_slices}
     expanded_indices = {p.para_idx for p in expanded_paras}
     citation_anchors = [s.anchor_text for s in slices]
-    keywords = citation_anchors + _work_anchors(work) + _target_surnames(work, slices, scholar_name)
+    keywords = citation_anchors + _work_anchors(work) + _target_surnames(
+        work, slices, scholar_name, legacy_frozen=legacy_frozen
+    )
 
     def allowed(quote, para):
         mentions_target = _matches_any(quote, keywords)
@@ -937,6 +956,9 @@ def _process_candidate(
     llm: LLMClient,
     counters: dict[str, int],
     scholar_name: str = "",
+    *,
+    legacy_frozen: bool = False,
+    watchlist_scholars: list[str] | None = None,
 ) -> tuple[EvidenceRecord, list[DecisionTraceEvent]]:
     traces: list[DecisionTraceEvent] = []
     doc = corpus_store.get_doc(candidate.citing_work_id)
@@ -969,7 +991,9 @@ def _process_candidate(
         slices = _slices_from_paras(candidate.citing_work_id, fallback)
     context_text = _slices_text(slices)
 
-    classification = _call_classifier(llm, work, candidate, context_text, tier="fast")
+    classification = _call_classifier(
+        llm, work, candidate, context_text, tier="fast", legacy_frozen=legacy_frozen
+    )
     is_ambiguous = bool(classification.get("is_ambiguous", False)) or _detect_ambiguity(
         slices, "\n".join(s.initial_text for s in slices), classification.get("tentative_category"), work
     )
@@ -982,11 +1006,15 @@ def _process_candidate(
     if is_ambiguous:
         expansion_used = True
         before_category = _parse_category(classification.get("tentative_category"))
-        expanded_paras = _expand_context(corpus_store, candidate.citing_work_id, slices, work, scholar_name)
+        expanded_paras = _expand_context(
+            corpus_store, candidate.citing_work_id, slices, work, scholar_name, legacy_frozen=legacy_frozen
+        )
         if expanded_paras:
             method_paras = {s.para_idx for s in slices if _explicit_method_use(s.initial_text, s.anchor_text)}
             expanded_text = _paras_text(sorted(expanded_paras, key=lambda p: p.para_idx not in method_paras))
-        re_classification = _call_classifier(llm, work, candidate, expanded_text, tier="reason")
+        re_classification = _call_classifier(
+            llm, work, candidate, expanded_text, tier="reason", legacy_frozen=legacy_frozen
+        )
         re_classification["is_ambiguous"] = False
         after_category = _parse_category(re_classification.get("tentative_category"))
         expanded_sections = sorted({p.section_title for p in expanded_paras if p.section_title})
@@ -1027,7 +1055,9 @@ def _process_candidate(
                 evidence = str(classification.get("decision_rationale", "")).strip()
         elif _has_resource_noun(local_text) or matched_resources:
             # Ambiguous boundary: reason-tier re-check against both anchor sets.
-            verdict = _llm_boundary_check(llm, work, candidate, boundary_text, category)
+            verdict = _llm_boundary_check(
+                llm, work, candidate, boundary_text, category, legacy_frozen=legacy_frozen
+            )
             if verdict.get("reuses_resource_only") and not verdict.get("implements_core_method"):
                 category = CitationCategory.Resource_Reuse_Only
                 evidence = str(verdict.get("evidence", ""))
@@ -1036,10 +1066,19 @@ def _process_candidate(
             secondary_positive = False
 
     # State 5: prestige verification (T4) + substring fidelity.
-    notable, t4s = verify_notable_authors(candidate, fellows_snapshot_path, cache)
+    notable, t4s = verify_notable_authors(
+        candidate,
+        fellows_snapshot_path,
+        cache,
+        legacy_frozen=legacy_frozen,
+        watchlist_scholars=watchlist_scholars,
+    )
     traces.extend(t4s)
 
-    mentions = _build_mentions(classification, slices, doc, corpus_store, work, scholar_name, expanded_paras)
+    mentions = _build_mentions(
+        classification, slices, doc, corpus_store, work, scholar_name, expanded_paras,
+        legacy_frozen=legacy_frozen,
+    )
 
     trace_ids = [t.trace_id for t in traces]
     rationale = str(
@@ -1123,6 +1162,8 @@ def run_part_b_m4(
             record, traces = _process_candidate(
                 candidate, work, corpus_store, fellows_snapshot_path, cache, llm, counters,
                 config.scholar_name_en,
+                legacy_frozen=config.legacy_frozen_replay,
+                watchlist_scholars=config.watchlist_scholars,
             )
             records.append(record)
             all_traces.extend(traces)

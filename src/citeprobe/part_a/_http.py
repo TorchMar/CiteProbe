@@ -212,6 +212,8 @@ class PublicHTTP:
                                 base64.b64decode(cached["body"]))
 
         headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)"}
+        if parsed.host == "sparql.dblp.org":
+            headers["Accept"] = "application/sparql-results+json"
         if source == "grobid" and pdf is not None:
             headers["Accept"] = "application/xml"
         if source == "s2" and (api_key := os.environ.get("S2_API_KEY")):

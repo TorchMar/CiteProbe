@@ -121,7 +121,14 @@ class ScholarTests(unittest.TestCase):
         work = selection.representative_works[0]
         self.assertEqual(work.first_author_surname, "wang")
         self.assertFalse(any("orcid:" in str(u.params.get("filter")) or "/authors/" in u.path for u in self.urls))
-        self.assertIs(_resource_pattern_for_work(work, WANG.scholar_name_en), _RESOURCES)
+        self.assertIs(
+            _resource_pattern_for_work(work, WANG.scholar_name_en, legacy_frozen=WANG.legacy_frozen_replay),
+            _RESOURCES,
+        )
+        self.assertIsNot(
+            _resource_pattern_for_work(work, WANG.scholar_name_en, legacy_frozen=False),
+            _RESOURCES,
+        )
         self.assertEqual(work.core_method_anchors, ["SumCoT", "four-element extraction (entity, date, event, result)",
                                                     "element-aware chain-of-thought prompting"])
         self.assertEqual(work.resource_anchors, ["expert-aligned element-aware test sets",

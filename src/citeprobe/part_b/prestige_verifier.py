@@ -1,15 +1,17 @@
-"""Part B — High-Prestige Author Verification Module (Task 1).
+"""Part B — High-Prestige Author Verification Module.
 
-Assigned to DeepSeek. Implements three-level prestige verification:
+Implements four-level evidence-grounded prestige verification:
 
 1. Static fellows snapshot exact match (with anti-homonym affiliation check).
-2. High-metric fallback: h_index >= 35 or cited_by_count >= 5000 but not in the
-   static snapshot -> recorded objectively as "openalex_metric_only", never
-   fabricating a fellowship title from LLM memory.
-3. Author-role locking: every non-sole author is forced to
-   ``team_phrasing_required=True`` to satisfy restraint red-line R3.
+2. Active Wikidata structured award & academy verification (via OpenAlex author ID /
+   ORCID / institution-verified Wikidata entity P166 & P463 claims).
+3. Official academic homepage biography verification (with academic domain guard).
+4. High-metric objective fallback: h_index >= 35 or cited_by_count >= 5000 ->
+   recorded objectively as "openalex_metric_only", never fabricating a fellowship
+   title from LLM memory.
 
-Every accepted notable author produces one ``T4_Prestige_Verification`` trace.
+Every non-sole author is locked to ``team_phrasing_required=True`` (restraint R3),
+and every accepted notable author emits one ``T4_Prestige_Verification`` trace.
 """
 
 from __future__ import annotations
@@ -37,11 +39,55 @@ from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 
 _WS_RE = re.compile(r"\s+")
 _S2_LIMITER = RateLimiter(1.1)
+_OA_LIMITER = RateLimiter(0.2)
+_WD_LIMITER = RateLimiter(0.35)
 _HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
+_USER_AGENT = "CiteProbe/1.0 (SJTU CS4314 academic citation verification)"
 
-# Metric thresholds for triggering the "high-metric but not in snapshot" path.
 _H_INDEX_THRESHOLD = 35
 _CITED_BY_THRESHOLD = 5000
+
+_RECOGNIZED_AWARD_PATTERNS = re.compile(
+    r"\b(?:"
+    r"Turing Award|Nobel Prize|"
+    r"(?:ACM|IEEE|ACL|AAAI|ISCA|IAPR|ELLIS|EurAI|CCF|Sloan Research|MacArthur)\s+Fellow(?:ship)?|"
+    r"Fellow of the (?:ACM|IEEE|Association for Computational Linguistics|AAAI|Royal Society|"
+    r"Royal Society of Edinburgh|British Academy|American Academy)"
+    r")\b|(?:中国科学院|中国工程院)院士|图灵奖|诺贝尔",
+    re.IGNORECASE,
+)
+_RECOGNIZED_ACADEMY_PATTERNS = re.compile(
+    r"\b(?:"
+    r"National Academy of (?:Engineering|Sciences)|"
+    r"Chinese Academy of (?:Sciences|Engineering)|"
+    r"Royal Society(?: of Edinburgh| of Canada)?|"
+    r"American Academy of Arts and Sciences|"
+    r"Academia Europaea"
+    r")\b|(?:中国科学院|中国工程院)",
+    re.IGNORECASE,
+)
+_CS_RESEARCH_DESC_RE = re.compile(
+    r"\b(?:computer scientist|artificial intelligence|natural language processing|"
+    r"machine learning|computational linguistics|information retrieval|data mining|"
+    r"researcher|professor)\b",
+    re.IGNORECASE,
+)
+_TRUSTED_RESEARCH_DOMAINS = (
+    "cas.cn",
+    "cae.cn",
+    "ethz.ch",
+    "epfl.ch",
+    "mpg.de",
+    "inria.fr",
+    "cnrs.fr",
+    "nus.edu.sg",
+    "ntu.edu.sg",
+    "hku.hk",
+    "cuhk.edu.hk",
+    "ust.hk",
+    "kaist.ac.kr",
+    "snu.ac.kr",
+)
 
 
 def _norm(name: str) -> str:
@@ -52,16 +98,16 @@ def _name_key(name: str) -> str:
     normalized = unicodedata.normalize("NFKD", name.casefold())
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     parts = normalized.replace("-", "").replace(".", " ").split()
+    parts = [p for p in parts if not p.isdecimal()]
     return " ".join(part for i, part in enumerate(parts) if len(part) > 1 or i in (0, len(parts) - 1))
 
 
 def _name_pattern(name: str) -> str:
     """Match joined/hyphenated names and optional middle initials in prose."""
-    parts = name.replace("-", "").replace(".", " ").split()
+    parts = [p for p in name.replace("-", "").replace(".", " ").split() if not p.isdecimal()]
     kept = [part for index, part in enumerate(parts) if not (0 < index < len(parts) - 1 and len(part) == 1)]
     if not kept:
         return r"(?!)"
-    # Latin names can be adjacent to Chinese prose without spaces.
     left = r"(?<![^\W_\u3400-\u9fff])"
     right = r"(?![^\W_\u3400-\u9fff])"
     patterns = []
@@ -77,17 +123,11 @@ def _name_pattern(name: str) -> str:
 
 
 def _load_snapshot(path: Path) -> dict:
-    """Load the static fellows snapshot JSON (small, read directly)."""
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None:
-    """Match an author against the snapshot, applying the anti-homonym affiliation check.
-
-    When the author's affiliation is empty, a name hit is only trusted if the author
-    carries a strong h-index signal; otherwise it is treated as a likely homonym and
-    skipped. Trusted empty-affiliation matches are flagged for later review.
-    """
+    """Match an author against the snapshot, applying the anti-homonym affiliation check."""
     author_name = _norm(author.name)
     normalized_name = _name_key(author.name)
     author_affil = _norm(author.affiliation)
@@ -103,11 +143,9 @@ def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None
             needs_review = False
             if keywords:
                 if author_affil:
-                    # Known affiliation that matches none of the keywords -> homonym.
                     if not any(k in author_affil for k in keywords):
                         continue
                 else:
-                    # Empty affiliation: only adopt with a strong h-index signal, flagged.
                     if h_index < _H_INDEX_THRESHOLD:
                         continue
                     needs_review = True
@@ -119,7 +157,6 @@ def _match_scholar(author: CitingAuthorRaw, scholars: list[dict]) -> dict | None
 
 
 def _resolve_role(author: CitingAuthorRaw, total_authors: int) -> AuthorRole:
-    """Map raw author position/role-hint to a canonical AuthorRole, honoring R3."""
     if total_authors <= 1:
         return AuthorRole.sole
     role = author.role_hint
@@ -163,12 +200,6 @@ def _make_t4_trace(
 
 
 def _openalex_author_url(author: CitingAuthorRaw) -> str:
-    """Build a valid OpenAlex author URL from Part A's possibly short author ID.
-
-    Part A stores ``openalex_author_id`` as a short identifier like "A5023888391";
-    the legacy ``/author/{slug}`` path 404s, so normalize to the canonical
-    ``https://openalex.org/{A...}`` form.
-    """
     raw = (author.openalex_author_id or "").strip()
     if raw.startswith(("http://", "https://")):
         return raw
@@ -180,7 +211,7 @@ def _openalex_author_url(author: CitingAuthorRaw) -> str:
     return f"https://openalex.org/authors?search={search}"
 
 
-def _cached_lookup(cache, namespace, url, fetch):
+def _cached_lookup(cache: SQLiteCache, namespace: str, url: str, fetch):
     key = cache.make_key(url)
     try:
         cached = cache.get(namespace, key)
@@ -193,6 +224,195 @@ def _cached_lookup(cache, namespace, url, fetch):
             return {}
         cache.set(namespace, key, cached)
     return cached
+
+
+def _fetch_oa_author_ids(url: str) -> dict:
+    _OA_LIMITER.wait()
+    params = {}
+    if api_key := os.environ.get("OPENALEX_API_KEY"):
+        params["api_key"] = api_key
+    resp = httpx.get(url, params=params, headers={"User-Agent": _USER_AGENT}, timeout=8)
+    if resp.status_code != 200:
+        return {}
+    data = resp.json()
+    ids = data.get("ids") if isinstance(data, dict) else {}
+    return {"ids": ids if isinstance(ids, dict) else {}}
+
+
+def _fetch_wikidata_json(url: str) -> dict:
+    _WD_LIMITER.wait()
+    resp = httpx.get(url, headers={"User-Agent": _USER_AGENT}, timeout=3.5)
+    if resp.status_code != 200:
+        return {}
+    data = resp.json()
+    return data if isinstance(data, dict) else {}
+
+
+def _extract_qid(value: str | None) -> str:
+    if not value or not isinstance(value, str):
+        return ""
+    m = re.search(r"\b(Q\d+)\b", value.strip(), re.I)
+    return m.group(1).upper() if m else ""
+
+
+def _extract_orcid_digits(value: str | None) -> str:
+    if not value or not isinstance(value, str):
+        return ""
+    m = re.search(r"((?:\d{4}-){3}\d{3}[\dX])", value, re.I)
+    return m.group(1).upper() if m else ""
+
+
+def _claim_entity_ids(claims: dict, prop: str) -> list[str]:
+    qids: list[str] = []
+    for statement in claims.get(prop) or []:
+        mainsnak = statement.get("mainsnak") or {}
+        val = (mainsnak.get("datavalue") or {}).get("value")
+        if isinstance(val, dict) and isinstance(val.get("id"), str):
+            qids.append(val["id"])
+    return list(dict.fromkeys(qids))
+
+
+def _claim_string_values(claims: dict, prop: str) -> list[str]:
+    values: list[str] = []
+    for statement in claims.get(prop) or []:
+        mainsnak = statement.get("mainsnak") or {}
+        val = (mainsnak.get("datavalue") or {}).get("value")
+        if isinstance(val, str) and val.strip():
+            values.append(val.strip())
+    return values
+
+
+def _verify_wikidata_prestige(
+    author: CitingAuthorRaw,
+    cache: SQLiteCache,
+) -> tuple[str, str, str] | None:
+    """Actively verify academic fellowships, Turing/Nobel awards, or academy memberships via Wikidata."""
+    if len(_name_key(author.name).split()) < 2:
+        return None
+    qid = ""
+    orcid = ""
+    raw_oa = (author.openalex_author_id or "").strip()
+    oa_short = raw_oa.rsplit("/", 1)[-1].upper() if raw_oa else ""
+    if re.fullmatch(r"A\d+", oa_short):
+        oa_url = f"https://api.openalex.org/authors/{oa_short}?select=id,ids"
+        oa_ids = (_cached_lookup(cache, "prestige_oa_ids", oa_url, _fetch_oa_author_ids).get("ids") or {})
+        qid = _extract_qid(oa_ids.get("wikidata"))
+        orcid = _extract_orcid_digits(oa_ids.get("orcid"))
+
+    candidate_qids: list[str] = [qid] if qid else []
+    linked_from_oa = bool(qid)
+    if not candidate_qids:
+        search_url = (
+            "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&language=en&limit=4&search="
+            + quote(author.name.strip(), safe="")
+        )
+        search_data = _cached_lookup(cache, "prestige_wd_search", search_url, _fetch_wikidata_json)
+        for item in (search_data.get("search") or [])[:4]:
+            cand_id = _extract_qid(item.get("id"))
+            if cand_id:
+                candidate_qids.append(cand_id)
+
+    if not candidate_qids:
+        return None
+
+    ent_url = (
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels|descriptions|claims"
+        "&languages=en|zh&ids=" + "|".join(candidate_qids[:4])
+    )
+    entities = (_cached_lookup(cache, "prestige_wd_entities", ent_url, _fetch_wikidata_json).get("entities") or {})
+    author_affil_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]{4,}", _norm(author.affiliation))
+        if tok not in {"university", "institute", "department", "school", "college", "laboratory", "center"}
+    }
+
+    verified_qid = ""
+    award_qids: list[str] = []
+    academy_qids: list[str] = []
+    for cid in candidate_qids[:4]:
+        entity = entities.get(cid) or {}
+        claims = entity.get("claims") or {}
+        if not claims:
+            continue
+        # Must be an instance of human (Q5)
+        if "Q5" not in _claim_entity_ids(claims, "P31"):
+            continue
+        label_en = ((entity.get("labels") or {}).get("en") or {}).get("value", "")
+        if label_en and _name_key(label_en) != _name_key(author.name):
+            if not linked_from_oa:
+                continue
+        wd_orcids = {_extract_orcid_digits(v) for v in _claim_string_values(claims, "P496")}
+        wd_orcids.discard("")
+        if orcid and wd_orcids and orcid not in wd_orcids:
+            continue
+        if not linked_from_oa and not (orcid and orcid in wd_orcids):
+            desc_en = ((entity.get("descriptions") or {}).get("en") or {}).get("value", "")
+            if not _CS_RESEARCH_DESC_RE.search(desc_en):
+                continue
+            if author_affil_tokens:
+                # Cross-check employer/affiliation labels or description if affiliation is known
+                emp_qids = (_claim_entity_ids(claims, "P108") + _claim_entity_ids(claims, "P1416"))[:6]
+                emp_text = desc_en.lower()
+                if emp_qids:
+                    emp_url = (
+                        "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels"
+                        "&languages=en&ids=" + "|".join(emp_qids)
+                    )
+                    emp_ents = (_cached_lookup(cache, "prestige_wd_labels", emp_url, _fetch_wikidata_json).get("entities") or {})
+                    emp_text += " " + " ".join(
+                        (((e.get("labels") or {}).get("en") or {}).get("value", "")).lower()
+                        for e in emp_ents.values()
+                    )
+                if not any(tok in emp_text for tok in author_affil_tokens):
+                    continue
+
+        p166 = _claim_entity_ids(claims, "P166")
+        p463 = _claim_entity_ids(claims, "P463")
+        if not p166 and not p463:
+            continue
+        verified_qid = cid
+        award_qids = p166[:15]
+        academy_qids = p463[:10]
+        break
+
+    if not verified_qid:
+        return None
+
+    lookup_ids = list(dict.fromkeys([*award_qids, *academy_qids]))[:20]
+    if not lookup_ids:
+        return None
+    lbl_url = (
+        "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels"
+        "&languages=en|zh&ids=" + "|".join(lookup_ids)
+    )
+    lbl_entities = (_cached_lookup(cache, "prestige_wd_labels", lbl_url, _fetch_wikidata_json).get("entities") or {})
+
+    honors: list[str] = []
+    for aid in award_qids:
+        labels = (lbl_entities.get(aid) or {}).get("labels") or {}
+        en_val = (labels.get("en") or {}).get("value", "")
+        zh_val = (labels.get("zh") or {}).get("value", "")
+        candidate_label = en_val or zh_val
+        if candidate_label and _RECOGNIZED_AWARD_PATTERNS.search(f"{en_val} {zh_val}"):
+            honors.append(candidate_label)
+    for mid in academy_qids:
+        labels = (lbl_entities.get(mid) or {}).get("labels") or {}
+        en_val = (labels.get("en") or {}).get("value", "")
+        zh_val = (labels.get("zh") or {}).get("value", "")
+        if _RECOGNIZED_ACADEMY_PATTERNS.search(f"{en_val} {zh_val}"):
+            if "中国科学院" in zh_val or "chinese academy of sciences" in en_val.lower():
+                honors.append("中国科学院院士")
+            elif "中国工程院" in zh_val or "chinese academy of engineering" in en_val.lower():
+                honors.append("中国工程院院士")
+            else:
+                honors.append(f"Member of {en_val}" if en_val else zh_val)
+
+    honors = list(dict.fromkeys(honors))
+    if not honors:
+        return None
+    honor_str = " / ".join(honors[:3])
+    wd_url = f"https://www.wikidata.org/wiki/{verified_qid}"
+    snippet = f"Wikidata 实体 {verified_qid} 结构化奖项与学籍记录：{honor_str}"
+    return wd_url, honor_str, snippet
 
 
 def _s2_homepage(url: str) -> dict:
@@ -214,12 +434,14 @@ def _academic_host(url: str) -> str:
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
             return ""
-        host = parsed.hostname or ""
+        host = (parsed.hostname or "").lower()
     except ValueError:
         return ""
-    if (host.endswith((".edu", ".org"))
-            or re.search(r"\.(?:edu|ac)\.[a-z]{2}$", host)
-            or any(host == domain or host.endswith("." + domain) for domain in ("cas.cn", "cae.cn"))):
+    if (
+        host.endswith((".edu", ".org"))
+        or re.search(r"\.(?:edu|ac)\.[a-z]{2}$", host)
+        or any(host == domain or host.endswith("." + domain) for domain in _TRUSTED_RESEARCH_DOMAINS)
+    ):
         return host
     return ""
 
@@ -251,24 +473,46 @@ def _fetch_homepage(url: str) -> dict:
     return {}
 
 
-def _verify_official_homepage(author: CitingAuthorRaw, cache: SQLiteCache) -> tuple[str, str, str] | None:
+def _verify_official_homepage(
+    author: CitingAuthorRaw,
+    cache: SQLiteCache,
+    *,
+    legacy_frozen: bool = False,
+) -> tuple[str, str, str] | None:
     """Read an academic URL supplied by the source or by a known S2 author profile."""
-    if (author.h_index or 0) < 45 and (author.cited_by_count or 0) < 8000:
+    min_h = 45 if legacy_frozen else _H_INDEX_THRESHOLD
+    min_cite = 8000 if legacy_frozen else _CITED_BY_THRESHOLD
+    if (author.h_index or 0) < min_h and (author.cited_by_count or 0) < min_cite:
         return None
     match = re.search(r"https://[^\s,;)]+", author.affiliation)
     url = match.group().rstrip(".") if match else ""
     if not url and author.s2_author_id:
-        endpoint = "https://api.semanticscholar.org/graph/v1/author/" + quote(author.s2_author_id, safe="") + "?fields=homepage"
+        endpoint = (
+            "https://api.semanticscholar.org/graph/v1/author/"
+            + quote(author.s2_author_id, safe="")
+            + "?fields=homepage"
+        )
         url = _cached_lookup(cache, "s2_author_homepage", endpoint, _s2_homepage).get("homepage", "")
     if not _academic_host(url):
         return None
     cached = _cached_lookup(cache, "official_homepage", url, _fetch_homepage)
+    text = cached.get("text", "")
+    if not text:
+        return None
     author_pattern = _name_pattern(author.name)
-    title = r"(?P<title>\b(?:ACL|IEEE|ACM|AAAI|ISCA)\s+Fellow\b|(?:中国科学院|中国工程院)院士)"
-    relationship = r"(?:\s*(?:[,，:：–—]|是|为)\s*|\s+(?:(?:is|was|became)\s+|(?:has been|was) (?:elected|named)\s+))"
+    title = (
+        r"(?P<title>\b(?:ACL|IEEE|ACM|AAAI|ISCA)\s+Fellow\b|"
+        r"\bFellow of (?:the )?(?:ACL|IEEE|ACM|AAAI|ISCA)\b|"
+        r"(?:中国科学院|中国工程院)院士)"
+    )
+    relationship = (
+        r"(?:\s*(?:[,，:：–—]|是|为)\s*|"
+        r"\s+(?:(?:is|was|became)\s+|(?:has been|was) (?:elected|named)\s+))"
+    )
     attribution = re.search(
         author_pattern + relationship + r"(?:an?\s+)?" + title,
-        cached.get("text", ""), re.IGNORECASE,
+        text,
+        re.IGNORECASE,
     )
     if attribution:
         return cached.get("url", url), attribution.group("title"), attribution.group()
@@ -279,15 +523,15 @@ def verify_notable_authors(
     candidate: CitingCandidate,
     fellows_snapshot_path: Path,
     cache: SQLiteCache,
+    *,
+    legacy_frozen: bool = False,
+    watchlist_scholars: list[str] | None = None,
 ) -> tuple[list[NotableAuthor], list[DecisionTraceEvent]]:
-    """Verify high-prestige authors via static fellows snapshot and h-index triggers.
-
-    Must enforce R3 (team_phrasing_required=True for all co-authored papers) and
-    record T4 trace events for every accepted notable author.
-    """
+    """Verify high-prestige authors via static snapshot, Wikidata, official homepage, and metric triggers."""
     snapshot = _load_snapshot(fellows_snapshot_path)
     scholars: list[dict] = snapshot.get("scholars", [])
     total_authors = len(candidate.authors)
+    watchlist_keys = {_name_key(n) for n in (watchlist_scholars or []) if _name_key(n)}
 
     notable: list[NotableAuthor] = []
     traces: list[DecisionTraceEvent] = []
@@ -311,7 +555,9 @@ def verify_notable_authors(
                     author_role=role,
                     affiliation=author.affiliation,
                     honor_title=honor,
-                    verification_source_type=matched.get("verification_source_type", "static_fellow_snapshot"),
+                    verification_source_type=matched.get(
+                        "verification_source_type", "static_fellow_snapshot"
+                    ),
                     verification_url=url,
                     verification_snippet=snippet,
                     team_phrasing_required=team_phrasing,
@@ -320,20 +566,50 @@ def verify_notable_authors(
             traces.append(_make_t4_trace(candidate, author, role, honor, url))
             continue
 
-        # High-metric but not in static snapshot: record objective metrics only, no fabricated title.
         high_h = author.h_index is not None and author.h_index >= _H_INDEX_THRESHOLD
-        high_cite = (
-            author.cited_by_count is not None and author.cited_by_count >= _CITED_BY_THRESHOLD
-        )
-        if high_h or high_cite:
-            homepage = _verify_official_homepage(author, cache)
+        high_cite = author.cited_by_count is not None and author.cited_by_count >= _CITED_BY_THRESHOLD
+        in_watchlist = _name_key(author.name) in watchlist_keys
+        if high_h or high_cite or in_watchlist:
+            if not legacy_frozen:
+                wikidata = _verify_wikidata_prestige(author, cache)
+                if wikidata:
+                    url, honor, snippet = wikidata
+                    notable.append(
+                        NotableAuthor(
+                            name=author.name,
+                            author_role=role,
+                            affiliation=author.affiliation,
+                            honor_title=honor,
+                            verification_source_type="wikidata_verified",
+                            verification_url=url,
+                            verification_snippet=snippet,
+                            team_phrasing_required=team_phrasing,
+                        )
+                    )
+                    traces.append(_make_t4_trace(candidate, author, role, honor, url))
+                    continue
+
+            homepage = _verify_official_homepage(author, cache, legacy_frozen=legacy_frozen)
             if homepage:
                 url, honor, snippet = homepage
-                notable.append(NotableAuthor(name=author.name, author_role=role, affiliation=author.affiliation,
-                    honor_title=honor, verification_source_type="official_homepage", verification_url=url,
-                    verification_snippet=snippet, team_phrasing_required=team_phrasing))
+                notable.append(
+                    NotableAuthor(
+                        name=author.name,
+                        author_role=role,
+                        affiliation=author.affiliation,
+                        honor_title=honor,
+                        verification_source_type="official_homepage",
+                        verification_url=url,
+                        verification_snippet=snippet,
+                        team_phrasing_required=team_phrasing,
+                    )
+                )
                 traces.append(_make_t4_trace(candidate, author, role, honor, url))
                 continue
+
+            if not (high_h or high_cite):
+                continue
+
             honor = "高指标活跃学者（未命中本地会士快照）"
             if not author.openalex_author_id and author.s2_author_id:
                 url = "https://www.semanticscholar.org/author/" + quote(author.s2_author_id, safe="")

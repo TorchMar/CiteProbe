@@ -1,0 +1,26 @@
+mode: full
+scholar_name_zh: "王瑞"
+scholar_name_en: "Rui Wang"
+affiliation_history:
+  - "Shanghai Jiao Tong University"
+  - "National Institute of Information and Communications Technology"
+  - "NICT"
+  - "CNRS"
+disambiguation_ids:
+  dblp_pid: ""
+  orcid: "0000-0001-8007-2503"
+  google_scholar_id: "nQv9D1YAAAAJ"
+  homepage_url: "https://wangruinlp.github.io/"
+core_coauthors: []
+year_range:
+  - 2016
+  - 2026
+max_representative_works: 3
+max_citing_per_work: 6
+api_budget:
+  max_llm_calls: 120
+  max_http_requests: 420
+focus_questions: []
+watchlist_scholars: []
+pinned_works: []
+ecosystem_targets: []

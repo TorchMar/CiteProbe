@@ -4,16 +4,11 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-# Compatibility only for historical selections without first-author metadata.
-LEGACY_FIRST_SURNAME = {
-    "10.18653/v1/d17-1155": "wang",
-    "10.1109/tpami.2020.3046683": "zhang",
-    "10.18653/v1/2023.acl-long.482": "wang",
-    "10.1162/tacl_a_00642": "he",
-}
-
-BENCHMARKS = ("Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "GLUE", "SuperGLUE",
-               "MultiWOZ", "MMLU", "GSM8K", "HumanEval")
+BENCHMARKS = (
+    "Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "SQuAD 2.0", "GLUE", "SuperGLUE",
+    "MultiWOZ", "MMLU", "GSM8K", "HumanEval", "MultiNLI", "SNLI", "RACE",
+    "CNN/DailyMail", "XSum", "WMT14", "WMT22",
+)
 
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
 _ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"

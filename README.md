@@ -1,12 +1,12 @@
 # CiteProbe
 
-面向 CS4314 自然语言处理课程大作业的学者正向学术影响力核查智能体系统，主目标学者锁定上海交通大学计算机科学与工程系**王瑞老师**，底层大模型主通道接入上海交通大学**致远一号**开放接口。
+面向 CS4314 自然语言处理课程大作业的**自主学术影响力调研智能体系统**。系统以指定学者的基础身份线索与调查范围为输入，自主完成同名学者消歧、代表作发现与遴选理由阐释、核心方法与配套资源贡献提取、后续施引文献多源检索、高声望学者四级身份核验、引用语境状态机核查以及证据驱动的报告生成。实验层面以本课程授课教师**王瑞老师**为主要研究对象（同时提供四篇固定代表作 `72` 条精查基线与零预设论文自主调研对照），以**陈露老师**为跨学者泛化验证对象；底层大模型主通道接入上海交通大学**致远一号**开放接口。
 
 ## 系统定位与设计主张
 
-- **确定性数据层与智能体决策层分离**：学术检索、版本合并、限流重试、本地缓存与数学统计完全由确定性 Python 代码负责；智能体聚焦同名消歧、正文扩读、受阻回退、会士身份核验、方法与资源纠偏及缺料止损六类动态决策。
-- **双轨并行与零冲突协作**：核心数据契约 `src/citeprobe/contracts.py` 与基础设施 `src/citeprobe/infra/` 已提前冻结；系统切分为 **Part A** 与 **Part B** 两个独立代码领地，依靠 `CorpusStore` 与黄金模拟数据集实现零等待并行开发。
-- **可复现与离线演示保障**：所有外部接口与大模型响应默认落盘至本地 `SQLite` 缓存，支持 `--replay-from-cache` 断网重放，每次运行冻结写入不可变原始目录 `runs/<run_id>_raw/`。
+- **端到端自主学者调研与固定基线双模式对照**：支持仅输入学者姓名、所属机构及 ORCID 或主页等线索，自动检索锁定 DBLP 与 OpenAlex 档案、综合被引规模与署名角色及阶段覆盖度自主遴选代表作、自动读取摘要提取方法与资源双锚点；核心核查与看板渲染流程零学者姓名硬编码、零特定论文词典硬编码，仅通过显式开关 `legacy_frozen_replay` 隔离阶段二历史缓存复现。
+- **确定性数据层与智能体决策层分离**：学术检索、版本合并、限流重试、本地缓存与数学统计完全由确定性 Python 代码负责；智能体聚焦同名消歧、正文扩读、受阻回退、四级高声望学者身份核验（含静态权威名录、Wikidata 结构化奖项与院士核验、受控官方主页与高引指标）、方法与资源纠偏及缺料止损六类动态决策。
+- **可复现与离线演示保障**：所有外部接口与大模型响应默认落盘至本地 `SQLite` 缓存，支持 `--replay-from-cache` 断网重放，每次运行写入独立原始目录 `runs/<run_id>_raw/`。
 
 ## 架构数据流
 
@@ -46,7 +46,23 @@ $env:PYTHONPATH="src"; python -m citeprobe verify-fixtures
 $env:PYTHONPATH="src"; python -m unittest discover -s tests -v
 ```
 
-### 3. 分段与端到端运行命令
+### 3. 统一自主调研入口与双模式运行命令
+
+无需编写 YAML 配置、无需预先查询 DBLP PID 或指定代表作名单，可直接通过 `citeprobe survey` 发起任意学者的端到端自主调研：
+
+```bash
+# 一键自主调研：仅提供学者线索与调查范围，自动消歧、自主选文、自动提取贡献并生成报告
+$env:PYTHONPATH="src"; python -m citeprobe survey --name-zh "陈露" --name-en "Lu Chen" --affiliation "Shanghai Jiao Tong University" --orcid "0000-0001-8687-4806" --homepage "https://coai-sjtu.github.io/" --years 2018-2026 --works 3 --citing-per-work 6 --run-id chen_lu_auto
+
+# 基于零预设论文配置的王瑞老师与陈露老师端到端自主调研
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_auto.yaml --part all --run-id wang_rui_auto
+$env:PYTHONPATH="src"; python -m citeprobe run --config configs/chen_lu_auto.yaml --part all --run-id chen_lu_auto
+
+# 双学者自主调研联合封版脱敏、数学守恒、交付物齐备与离线重放自检
+$env:PYTHONPATH="src"; python -m citeprobe check-release --config configs/wang_rui_auto.yaml --run-dir runs/wang_rui_auto_raw --smoke-config configs/chen_lu_auto.yaml --smoke-run-dir runs/chen_lu_auto_raw --out-dir runs/autonomous_release_check_raw --verify-replay --final
+```
+
+同时完整保留固定代表作实验基线与模块化分段调试命令：
 
 ```bash
 # 仅运行 Part A（学术检索与正文切片）
@@ -74,7 +90,7 @@ $env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_full.ya
 $env:PYTHONPATH="src"; python -m citeprobe run --config configs/chen_lu_smoke.yaml --part all --run-id chen_lu_smoke
 
 # 阶段四只读封版脱敏、数学守恒、交付物齐套与离线重放自检
-$env:PYTHONPATH="src"; python -m citeprobe check-release --run-dir runs/final_raw --smoke-run-dir runs/chen_lu_smoke_raw --out-dir runs/stage4_release_check_raw --verify-replay
+$env:PYTHONPATH="src"; python -B -m citeprobe check-release --run-dir runs/final_raw --cache-db runs/stage4_verify_889iqs4l/snapshot.sqlite3 --smoke-run-dir runs/chen_lu_smoke_raw --smoke-cache-db .cache/citeprobe_cache.sqlite3 --out-dir runs/stage4_release_check_raw --verify-replay
 ```
 
 `runs/final_raw/` 和 `runs/mvp_stage1_raw/` 是已冻结基线，CLI 禁止覆盖。可用 `--from-dir runs/final_raw/part_a` 只读复用原始输入。

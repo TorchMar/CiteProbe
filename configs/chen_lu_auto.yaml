@@ -1,0 +1,23 @@
+mode: full
+scholar_name_zh: "陈露"
+scholar_name_en: "Lu Chen"
+affiliation_history:
+  - "Shanghai Jiao Tong University"
+disambiguation_ids:
+  dblp_pid: ""
+  orcid: "0000-0001-8687-4806"
+  google_scholar_id: ""
+  homepage_url: "https://coai-sjtu.github.io/"
+core_coauthors: []
+year_range:
+  - 2018
+  - 2026
+max_representative_works: 3
+max_citing_per_work: 6
+api_budget:
+  max_llm_calls: 120
+  max_http_requests: 420
+focus_questions: []
+watchlist_scholars: []
+pinned_works: []
+ecosystem_targets: []

@@ -43,6 +43,7 @@ ROLE_LABELS = {
 PRESTIGE_SOURCE_LABELS = {
     "static_fellow_snapshot": "静态会士快照",
     "official_homepage": "受控官方主页",
+    "wikidata_verified": "Wikidata 权威奖项核验",
     "openalex_metric_only": "高引学者指标",
 }
 
