@@ -39,7 +39,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
-from citeprobe.part_b.prestige_verifier import verify_notable_authors
+from citeprobe.part_b.prestige_verifier import load_acl_directory, verify_notable_authors
 
 logger = logging.getLogger(__name__)
 
@@ -815,6 +815,9 @@ def _build_mentions(
     )
 
     def allowed(quote, para):
+        # A section retrieved without a citation anchor is not itself evidence.
+        if not any(citation_anchors) and not legacy_frozen:
+            return _matches_any(quote, _work_anchors(work))
         mentions_target = _matches_any(quote, keywords)
         if _CITATION_RE.search(quote) and not mentions_target:
             return False
@@ -871,7 +874,8 @@ def _build_mentions(
         sentences = _split_sentences(quote)
         if any(_CITATION_RE.search(sent) and not _matches_any(sent, keywords) for sent in sentences):
             quote = next((sent for sent in sentences if _matches_any(sent, keywords)), "")
-        if not quote or not allowed(quote, para) or not corpus_store.verify_substring(doc.citing_work_id, quote):
+        if (len(quote) < 5 or quote.isdecimal() or not allowed(quote, para)
+                or not corpus_store.verify_substring(doc.citing_work_id, quote)):
             continue
         key = (para_idx, " ".join(quote.split()).lower())
         if key in seen:
@@ -894,7 +898,7 @@ def _build_mentions(
                 continue
             quote = _real_sentence_for(doc, s.para_idx, work, s.anchor_text)
             para = next((p for p in doc.paragraphs if p.para_idx == s.para_idx), None)
-            if not quote or para is None or not allowed(quote, para):
+            if len(quote) < 5 or quote.isdecimal() or para is None or not allowed(quote, para):
                 continue
             fallback_paras.add(s.para_idx)
             mentions.append(
@@ -907,6 +911,43 @@ def _build_mentions(
                 )
             )
     return mentions
+
+
+def _method_boundary(
+    title: str, mentions: list[MentionItem], anchors: list[str], local_paras,
+) -> tuple[CitationCategory, str] | None:
+    """Require target-linked implementation evidence in reviews and comparisons."""
+    comparison = False
+    sections = {p.para_idx: p for p in local_paras}
+    for mention in mentions:
+        paragraph = sections.get(mention.para_idx)
+        text = paragraph.text if paragraph else mention.verbatim_quote
+        in_comparison = re.search(r"\b(?:comparisons?|compared methods|baselines?)\b", mention.section_title, re.I)
+        for sentence in _split_sentences(text):
+            if not _matches_any(sentence, anchors):
+                continue
+            baseline = re.search(
+                r"\b(?:as (?:an? |the )?(?:comparison |strong )?baseline|we (?:also )?compare|"
+                r"compared (?:with|against|to)|outperforms?|baseline models?)\b", sentence, re.I,
+            )
+            comparison |= bool(in_comparison or baseline)
+            if in_comparison or baseline or re.search(
+                r"\b(?:evaluation metrics?|we (?:use|adopt|follow) (?:the |automatic )?(?:metrics?|evaluation protocol))\b",
+                sentence, re.I,
+            ):
+                continue
+            if re.search(
+                r"\b(?:we (?:also |further )?(?:use|adopt|adapt|implement|incorporate|integrate|extend|"
+                r"build (?:on|upon)|employ|apply|modify|follow|leverage|utilize)|"
+                r"our (?:model|approach|method|system) (?:uses|extends|adopts|integrates|builds on))\b",
+                sentence, re.I,
+            ):
+                return None
+    if re.search(r"\b(?:survey|systematic review|literature review|meta-analysis|scoping review)\b", title, re.I):
+        return CitationCategory.Background_Mention, "综述介绍了目标工作，所引段落未证明施引作者实际采用或扩展其方法。"
+    if comparison:
+        return CitationCategory.Negative_Or_Limitation, "引句将目标方法列为比较对象，未见施引方法沿用或扩展该方法的直接证据。"
+    return None
 
 
 def _make_record(
@@ -959,6 +1000,7 @@ def _process_candidate(
     *,
     legacy_frozen: bool = False,
     watchlist_scholars: list[str] | None = None,
+    acl_directory: dict | None = None,
 ) -> tuple[EvidenceRecord, list[DecisionTraceEvent]]:
     traces: list[DecisionTraceEvent] = []
     doc = corpus_store.get_doc(candidate.citing_work_id)
@@ -1072,6 +1114,7 @@ def _process_candidate(
         cache,
         legacy_frozen=legacy_frozen,
         watchlist_scholars=watchlist_scholars,
+        acl_directory=acl_directory,
     )
     traces.extend(t4s)
 
@@ -1080,11 +1123,29 @@ def _process_candidate(
         legacy_frozen=legacy_frozen,
     )
 
-    trace_ids = [t.trace_id for t in traces]
     rationale = str(
         classification.get("decision_rationale", "")
         or f"经{'扩读复核' if expansion_used else '初始切片研判'}判为 {category.value}。"
     )
+    if not mentions:
+        category = CitationCategory.Background_Mention
+        secondary_positive = False
+        rationale = "已获取全文，未定位到支持实质判断的有效引句，按背景项过滤。"
+    elif not legacy_frozen and category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension):
+        anchors = [s.anchor_text for s in slices] + work.core_method_anchors
+        correction = _method_boundary(candidate.canonical_title, mentions, anchors, local_paras)
+        if correction:
+            before = category
+            category, rationale = correction
+            secondary_positive = False
+            traces.append(_make_trace(
+                "B2-ROLE", TriggerCode.T2_Context_Expansion, candidate, work,
+                gap=f"初判为 {before.value}，需核对施引作者是否实际使用目标方法。",
+                action="从逐字引句回查所在段落、章节标题和施引论文题名，区分综述转述、基线比较与实际使用。",
+                result=f"由 {before.value} 修正为 {category.value}。{rationale}",
+                delta="避免把介绍他人成果或对照实验计为施引作者的方法贡献。",
+            ))
+    trace_ids = [t.trace_id for t in traces]
 
     record = _make_record(
         candidate,
@@ -1136,6 +1197,7 @@ def run_part_b_m4(
     counters: dict[str, int] = {w.work_id: 0 for w in selection.representative_works}
 
     budget_exhausted = False
+    acl_directory = None
     for candidate in pool.candidates:
         work = works.get(candidate.target_work_id)
         if work is None:
@@ -1159,11 +1221,15 @@ def run_part_b_m4(
             records.append(record)
             continue
         try:
+            if (acl_directory is None and not config.legacy_frozen_replay
+                    and corpus_store.get_doc(candidate.citing_work_id).has_fulltext):
+                acl_directory = load_acl_directory(cache)
             record, traces = _process_candidate(
                 candidate, work, corpus_store, fellows_snapshot_path, cache, llm, counters,
                 config.scholar_name_en,
                 legacy_frozen=config.legacy_frozen_replay,
                 watchlist_scholars=config.watchlist_scholars,
+                acl_directory=acl_directory,
             )
             records.append(record)
             all_traces.extend(traces)

@@ -225,7 +225,7 @@ class TestPrestigeVerifier(unittest.TestCase):
         pool = read_json_model(MOCK_DIR / "citing_candidates.json", CandidatePoolResult)
         c02 = next(c for c in pool.candidates if c.citing_work_id == "W1-C02")
         with tempfile.TemporaryDirectory() as tmp:
-            cache = SQLiteCache(db_path=Path(tmp) / "cache.sqlite3")
+            cache = SQLiteCache(db_path=Path(tmp) / "cache.sqlite3", replay_only=True)
             notable, _ = verify_notable_authors(c02, FELLOWS, cache)
         miller = next(n for n in notable if n.name == "David Miller")
         self.assertEqual(miller.verification_source_type, "openalex_metric_only")
@@ -430,6 +430,32 @@ class TestRestraintAuditor(unittest.TestCase):
         violations = auditor.audit(section, records)
         errors = [v for v in violations if v.severity == "error"]
         self.assertEqual(errors, [])
+
+    def test_mixed_up_real_ids_and_categories_are_rejected(self) -> None:
+        store, records = self._records_and_store()
+        auditor = RestraintAuditor(store)
+        first, second = records[:2]
+        background = next(r for r in records if r.citation_category == CitationCategory.Background_Mention)
+        for claim in (
+            f"《{first.citing_title}》直接采用了该方法 [{second.evidence_id}]。",
+            f"证据 [{first.evidence_id}] 属于背景提及，不计入正向影响。",
+            f"该研究扩展了该方法 [{first.evidence_id}]。",
+            f"该文直接采用了该方法 [{background.evidence_id}]。",
+            f"### W9 另一项研究\n该文采用了该方法 [{first.evidence_id}]。",
+        ):
+            with self.subTest(claim=claim):
+                self.assertIn("AUD-CLAIM", {v.rule_id for v in auditor.audit(claim, records)})
+
+    def test_byline_is_not_personal_endorsement_and_positive_needs_quote(self) -> None:
+        store, records = self._records_and_store()
+        auditor = RestraintAuditor(store)
+        record = records[0].model_copy(deep=True)
+        name = record.notable_authors[0].name
+        byline = f"第一作者为 {name}，双库最高被引 23 次。"
+        self.assertFalse(auditor._audit_coauthor(byline, [record]))
+        self.assertTrue(auditor._audit_coauthor(f"{name} 采用了该方法。", [record]))
+        record.mentions = []
+        self.assertIn("AUD-QUOTE", {v.rule_id for v in auditor.audit("[W1-E01]", [record])})
 
 
 class TestReportAndAuditPipeline(unittest.TestCase):

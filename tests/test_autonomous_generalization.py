@@ -37,6 +37,20 @@ MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
 class AutonomousGeneralizationTests(unittest.TestCase):
+    def test_selection_uses_verified_byline_positions_only(self) -> None:
+        from citeprobe.part_a.scholar_profiler import Publication, _scholar_authorship
+
+        for authors, expected in [
+            (("A Li", "Bo Lin"), "末位作者"),
+            (("A Li", "Bo Lin", "C Xu"), "第二作者"),
+            (("A Li", "C Xu", "Bo Lin", "D Ma"), "署名第 3 位"),
+            (("Other Lin", "A Li"), "待核验"),
+        ]:
+            pub = Publication("Example", 2025, "ACL", authors)
+            _, label, _ = _scholar_authorship(pub, {}, {}, "Bo Lin")
+            self.assertIn(expected, label)
+            self.assertNotRegex(label, "核心|通讯|指导")
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -5,14 +5,14 @@
 ## 系统定位与设计主张
 
 - **端到端自主学者调研与固定基线双模式对照**：支持仅输入学者姓名、所属机构及 ORCID 或主页等线索，自动检索锁定 DBLP 与 OpenAlex 档案、综合被引规模与署名角色及阶段覆盖度自主遴选代表作、自动读取摘要提取方法与资源双锚点；核心核查与看板渲染流程零学者姓名硬编码、零特定论文词典硬编码，仅通过显式开关 `legacy_frozen_replay` 隔离阶段二历史缓存复现。
-- **确定性数据层与智能体决策层分离**：学术检索、版本合并、限流重试、本地缓存与数学统计完全由确定性 Python 代码负责；智能体聚焦同名消歧、正文扩读、受阻回退、四级高声望学者身份核验（含静态权威名录、Wikidata 结构化奖项与院士核验、受控官方主页与高引指标）、方法与资源纠偏及缺料止损六类动态决策。
+- **证据核查**由程序和模型协作完成。程序负责检索、版本合并、统计和报告编号绑定。模型结合原文判断引用性质。系统回查引文所在段落，区分综述转述、基线比较和实际方法使用。身份核验结合 ACL 官方名录、静态快照、Wikidata 和学术主页。仅命中高引指标时不授予会士头衔。
 - **可复现与离线演示保障**：所有外部接口与大模型响应默认落盘至本地 `SQLite` 缓存，支持 `--replay-from-cache` 断网重放，每次运行写入独立原始目录 `runs/<run_id>_raw/`。
 
 ## 架构数据流
 
 ```mermaid
 flowchart LR
-    CFG["configs/wang_rui_mvp.yaml"] --> PA["Part A（GPT 负责）<br/>M1 消歧建档 -> M2 正向施引归一 -> M3 四级全文切片"]
+    CFG["citeprobe survey 或学者配置文件"] --> PA["Part A<br/>M1 消歧与选文 -> M2 施引去重与抽样 -> M3 全文获取与切片"]
     PA -->|"JSON 契约 + CorpusStore"| PB["Part B（GPT 负责）<br/>M4 状态机核查与身份核验 -> M5 闭合统计、克制性审计与交互看板渲染"]
     MOCK["tests/fixtures/mvp_mock/"] -.->|"零等待离线开发"| PB
     PB --> OUT["runs/<run_id>_raw/<br/>证据表 / 覆盖统计 / 决策日志 / 审计报告 / HTML 调研报告"]
@@ -48,21 +48,25 @@ $env:PYTHONPATH="src"; python -m unittest discover -s tests -v
 
 ### 3. 统一自主调研入口与双模式运行命令
 
-无需编写 YAML 配置、无需预先查询 DBLP PID 或指定代表作名单，可直接通过 `citeprobe survey` 发起任意学者的端到端自主调研：
+提供学者姓名、机构和可靠的身份线索后，可通过 `citeprobe survey` 发起调研。系统从 DBLP 或 OpenAlex 获取发表记录。若同名消歧证据不足，可能需要补充 ORCID、主页或档案标识。两组扩样实验的输入、核查结果和限制见[自主调研复核记录](docs/AUTONOMOUS_REVIEW.md)。
 
 ```bash
 # 一键自主调研：仅提供学者线索与调查范围，自动消歧、自主选文、自动提取贡献并生成报告
-$env:PYTHONPATH="src"; python -m citeprobe survey --name-zh "陈露" --name-en "Lu Chen" --affiliation "Shanghai Jiao Tong University" --orcid "0000-0001-8687-4806" --homepage "https://coai-sjtu.github.io/" --years 2018-2026 --works 3 --citing-per-work 6 --run-id chen_lu_auto
+$env:PYTHONPATH="src"; python -B -m citeprobe survey --name-zh "陈露" --name-en "Lu Chen" --affiliation "Shanghai Jiao Tong University" --orcid "0000-0001-8687-4806" --homepage "https://coai-sjtu.github.io/" --years 2018-2026 --works 3 --citing-per-work 12
 
 # 基于零预设论文配置的王瑞老师与陈露老师端到端自主调研
-$env:PYTHONPATH="src"; python -m citeprobe run --config configs/wang_rui_auto.yaml --part all --run-id wang_rui_auto
-$env:PYTHONPATH="src"; python -m citeprobe run --config configs/chen_lu_auto.yaml --part all --run-id chen_lu_auto
+$env:PYTHONPATH="src"
+$env:LLM_REASON_MODEL="deepseek-chat"
+python -B -m citeprobe run --config configs/wang_rui_auto.yaml --cache-db .cache/validation.sqlite3 --part all --run-id wang_rui_expanded
+python -B -m citeprobe run --config configs/chen_lu_auto.yaml --cache-db .cache/validation.sqlite3 --part all --run-id chen_lu_expanded
 
 # 双学者自主调研联合封版脱敏、数学守恒、交付物齐备与离线重放自检
-$env:PYTHONPATH="src"; python -m citeprobe check-release --config configs/wang_rui_auto.yaml --run-dir runs/wang_rui_auto_raw --smoke-config configs/chen_lu_auto.yaml --smoke-run-dir runs/chen_lu_auto_raw --out-dir runs/autonomous_release_check_raw --verify-replay --final
+python -B -m citeprobe check-release --config configs/wang_rui_auto.yaml --run-dir runs/wang_rui_expanded_raw --smoke-config configs/chen_lu_auto.yaml --smoke-run-dir runs/chen_lu_expanded_raw --cache-db .cache/validation.sqlite3 --out-dir runs/expanded_release_check_raw --verify-replay --final
 ```
 
-同时完整保留固定代表作实验基线与模块化分段调试命令：
+以上命令使用 PowerShell。再次运行请换用新的运行编号和自检目录，以免覆盖已归档的结果。已具备完整本地缓存时，在两条 `run` 命令末尾加入 `--replay-from-cache` 可断网重放。缓存和运行目录均未入库。自检中的 `--verify-replay` 仅核对选文、检索、抽样和正文切片。分类与报告需单独重放核对。
+
+固定代表作实验使用原模型配置。请在新的 PowerShell 会话中执行以下命令。
 
 ```bash
 # 仅运行 Part A（学术检索与正文切片）

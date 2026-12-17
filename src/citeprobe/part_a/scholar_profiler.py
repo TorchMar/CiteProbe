@@ -876,11 +876,8 @@ def _scholar_authorship(
     total = len(authors)
     lead = _clean_person_display(authors[0])
     positions = [idx for idx, person in enumerate(authors, 1) if _name_key(person) == target]
-    if not positions:
-        target_fam = citation_surname(scholar_name_en)
-        positions = [idx for idx, person in enumerate(authors, 1) if citation_surname(person) == target_fam]
-    if not positions:
-        return "coauthor", f"目标学者参与合著，第一作者为 {lead}", 6.0
+    if len(positions) != 1:
+        return "unknown", "作者顺位待核验", 8.0
 
     pos = positions[0]
     if total == 1:
@@ -888,12 +885,12 @@ def _scholar_authorship(
     if pos == 1:
         return "first", "目标学者任第一作者", 32.0
     if pos == total:
-        return "last", f"目标学者任末位指导或通讯作者，第一作者为 {lead}", 28.0
+        return "last", f"目标学者为末位作者，第一作者为 {lead}", 28.0
     if pos == 2:
-        return "second", f"目标学者任第二核心作者，第一作者为 {lead}", 20.0
+        return "second", f"目标学者为第二作者，第一作者为 {lead}", 20.0
     if total <= 7:
-        return "coauthor", f"目标学者任核心合著者，第一作者为 {lead}", 6.0
-    return "consortium", f"目标学者参与大型团队联合署名，第一作者为 {lead}", -18.0
+        return "coauthor", f"目标学者署名第 {pos} 位，第一作者为 {lead}", 6.0
+    return "consortium", f"共 {total} 名作者，目标学者署名第 {pos} 位，第一作者为 {lead}", -18.0
 
 
 def _deduplicate_editions(publications: list[Publication], config: ScholarConfig) -> list[Publication]:

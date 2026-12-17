@@ -333,6 +333,7 @@ class NotableAuthor(BaseModel):
     honor_title: str
     verification_source_type: Literal[
         "static_fellow_snapshot",
+        "acl_directory",
         "official_homepage",
         "wikidata_verified",
         "openalex_metric_only",

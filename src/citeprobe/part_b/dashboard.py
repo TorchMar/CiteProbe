@@ -42,6 +42,7 @@ ROLE_LABELS = {
 
 PRESTIGE_SOURCE_LABELS = {
     "static_fellow_snapshot": "静态会士快照",
+    "acl_directory": "ACL 官方会士名录",
     "official_homepage": "受控官方主页",
     "wikidata_verified": "Wikidata 权威奖项核验",
     "openalex_metric_only": "高引学者指标",
@@ -537,7 +538,7 @@ _DEFENSE_TRIGGER_PRIORITY = {
 
 
 def select_defense_cases(records, traces, config, pool) -> list[dict]:
-    """Select up to two positive examples, one resource boundary, or a T6 fallback."""
+    """Prefer supported positives, then show a concrete correction or stop decision."""
     overlap = detect_coauthor_overlap(config, pool)
     candidates = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
     traces_by_work: dict[str, list] = {}
@@ -555,6 +556,8 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         relevant = sorted(relevant, key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99))
         if slot == "资源边界对照":
             relevant.sort(key=lambda t: t.trigger_code.value != "T5_Resource_Downgrade")
+        if slot == "引文复核":
+            relevant.sort(key=lambda t: not t.trace_id.startswith("TR-B2-ROLE-"))
         representative = relevant[0] if relevant else None
         main_mention = next((mention for mention in record.mentions if mention.was_expanded), None)
         if slot == "正向标杆" and any(t.trigger_code.value == "T2_Context_Expansion" for t in relevant):
@@ -651,7 +654,7 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
             value += 25
         if record.notable_authors:
             value += 20
-            if any(a.verification_source_type in {"static_fellow_snapshot", "official_homepage"} for a in record.notable_authors):
+            if any(a.verification_source_type != "openalex_metric_only" for a in record.notable_authors):
                 value += 15
         if len(record.mentions) > 1 or any(m.was_expanded for m in record.mentions):
             value += 15
@@ -676,6 +679,11 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         boundary = min(resource_cases, key=resource_score)
         cases.append(make_case(boundary, "资源边界对照"))
     elif not cases:
+        corrected = [
+            record for record in records
+            if any(t.trace_id.startswith("TR-B2-ROLE-") for t in traces_by_work.get(record.citing_work_id, []))
+        ]
+        cases.extend(make_case(record, "引文复核") for record in corrected[:2])
         t6_records = [
             record for record in records
             if any(t.trigger_code.value == "T6_Stop_Unknown_Or_Budget" for t in traces_by_work.get(record.citing_work_id, []))

@@ -30,6 +30,97 @@ FIXTURES = ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
 class StageTwoTests(unittest.TestCase):
+    def test_page_number_is_not_a_fallback_quote(self):
+        corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+        doc = corpus.documents[0]
+        work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+        doc.paragraphs = [DocParagraph(para_idx=133, section_title="Experiments", text="9566")]
+        slices = [doc.initial_slices[0].model_copy(update={"para_idx": 133, "initial_text": "9566", "anchor_text": ""})]
+        self.assertEqual(_build_mentions({}, slices, doc, CorpusStore(corpus), work), [])
+        doc.initial_slices = []
+        doc.paragraphs[0].text = "We used a public test set for evaluation."
+        self.assertEqual(_build_mentions({}, slices, doc, CorpusStore(corpus), work), [])
+
+    def test_comparison_and_shared_metrics_do_not_prove_method_use(self):
+        from citeprobe.contracts import MentionItem
+        from citeprobe.part_b.verification_agent import _method_boundary
+
+        mentions = [
+            MentionItem(section_title="Compared Methods", location_label="Para 4", para_idx=4,
+                        verbatim_quote="Alpha [4]: We use a scorer to run the baseline."),
+            MentionItem(section_title="Evaluation Metrics", location_label="Para 5", para_idx=5,
+                        verbatim_quote="We adopt automatic metrics widely used in translation [4]."),
+        ]
+        self.assertEqual(_method_boundary("Experiment", mentions, ["[4]"], [])[0],
+                         CitationCategory.Negative_Or_Limitation)
+        mentions.append(MentionItem(section_title="Method", location_label="Para 6", para_idx=6,
+                                     verbatim_quote="We extend Alpha [4] to a new task."))
+        self.assertIsNone(_method_boundary("Experiment", mentions, ["[4]"], []))
+
+    def test_wikidata_block_is_not_a_cached_negative_or_shared_across_surveys(self):
+        from citeprobe.part_b.prestige_verifier import _fetch_wikidata_json
+
+        url = "https://www.wikidata.org/w/api.php"
+        request = httpx.Request("GET", url)
+        ns = "prestige_wd_search"
+        with tempfile.TemporaryDirectory() as directory, patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=[
+            httpx.Response(403, request=request), httpx.Response(200, json={"search": []}, request=request)
+        ]) as get:
+            db = Path(directory) / "cache.sqlite"
+            cache = SQLiteCache(db)
+            self.assertEqual(_cached_lookup(cache, ns, url, _fetch_wikidata_json), {})
+            self.assertIsNone(cache.get(ns, cache.make_key(url)))
+            self.assertEqual(_cached_lookup(cache, ns, url, _fetch_wikidata_json), {})
+            self.assertEqual(get.call_count, 1)
+            cache.set(ns, cache.make_key(url), {})  # old blocked entry
+            self.assertEqual(_cached_lookup(SQLiteCache(db), ns, url, _fetch_wikidata_json), {"search": []})
+
+    def test_acl_directory_needs_a_unique_name_and_matching_institution(self):
+        from citeprobe.part_b.prestige_verifier import _fetch_acl_directory, _match_acl_directory
+
+        url = "https://www.aclweb.org/aclwiki/ACL_Fellows"
+        page = ('<div class="mw-parser-output"><h2>2024 Fellows</h2><ul><li>Jane Scholar'
+                '<ul><li>Example University</li><li>For contributions to NLP.</li></ul></li></ul></div>')
+        with patch("citeprobe.part_b.prestige_verifier.httpx.get", return_value=httpx.Response(
+                200, text=page, request=httpx.Request("GET", url))):
+            directory = _fetch_acl_directory(url)
+        author = CitingAuthorRaw(name="Jane Scholar", author_position=1, affiliation="Example University")
+        match = _match_acl_directory(author, directory)
+        self.assertEqual(match["official_verification_url"], url + "#2024_Fellows")
+        for org in ("", "Other University", "NotExample University"):
+            self.assertIsNone(_match_acl_directory(author.model_copy(update={"affiliation": org}), directory))
+        directory["jane scholar"] *= 2
+        self.assertIsNone(_match_acl_directory(author, directory))
+
+    def test_verified_quotes_separate_exposition_comparison_and_new_use(self):
+        for title, section, quote, expected in [
+            ("A Survey of Prompting", "Techniques", "Lee et al. (2023) report gains across 11 languages.", CitationCategory.Background_Mention),
+            ("Matching", "Comparison with variants", "The existing method [13] employs pooling.", CitationCategory.Negative_Or_Limitation),
+            ("Matching", "Results", "We use Alpha [13] as a baseline.", CitationCategory.Negative_Or_Limitation),
+            ("A Survey with Experiments", "Method", "We extend Alpha [13] to new languages.", CitationCategory.Method_Extension),
+        ]:
+            with self.subTest(quote=quote):
+                corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+                doc = corpus.documents[0]
+                work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+                candidate = read_json_model(FIXTURES / "citing_candidates.json", CandidatePoolResult).candidates[0]
+                candidate.canonical_title = title
+                doc.paragraphs = [DocParagraph(para_idx=1, section_title=section, text=quote)]
+                doc.initial_slices = [doc.initial_slices[0].model_copy(update={
+                    "para_idx": 1, "section_title": section, "initial_text": quote,
+                    "anchor_text": "[13]" if "[13]" in quote else "Lee et al. (2023)",
+                })]
+                verdict = {"tentative_category": "Method_Extension", "secondary_positive_evaluation": True,
+                           "mentions": [{"para_idx": 1, "verbatim_quote": quote}]}
+                with patch("citeprobe.part_b.verification_agent._call_classifier", return_value=verdict), \
+                     patch("citeprobe.part_b.verification_agent.verify_notable_authors", return_value=([], [])):
+                    record, traces = _process_candidate(candidate, work, CorpusStore(corpus), Path(), None, None, {})
+                self.assertEqual(record.citation_category, expected)
+                if expected != CitationCategory.Method_Extension:
+                    self.assertFalse(record.included_in_positive_impact)
+                    self.assertFalse(record.secondary_positive_evaluation)
+                    self.assertIn(expected.value, traces[-1].action_result)
+
     def test_method_and_comparison_slices_without_results_trigger_expansion(self):
         slice_ = CorpusStore.from_json(FIXTURES / "parsed_citations.json").get_initial_slices("W1-C04")[0]
         details = (

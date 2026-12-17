@@ -29,7 +29,7 @@ from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
-from citeprobe.part_b.dashboard import ROLE_LABELS, detect_coauthor_overlap, safe_url
+from citeprobe.part_b.dashboard import PRESTIGE_SOURCE_LABELS, ROLE_LABELS, detect_coauthor_overlap, safe_url
 from citeprobe.part_b.verification_agent import run_part_b_m4
 
 logger = logging.getLogger(__name__)
@@ -152,7 +152,7 @@ def write_evidence_csv(
                     "notable_author_verifications": " || ".join(
                         f"{a.name}{' 所在团队' if a.team_phrasing_required else ''} | "
                         f"{ROLE_LABELS.get(a.author_role.value, a.author_role.value)} | {a.honor_title} | "
-                        f"{ {'static_fellow_snapshot': '静态会士快照', 'official_homepage': '受控官方主页', 'wikidata_verified': 'Wikidata 权威奖项核验', 'openalex_metric_only': '高引学者指标'}.get(a.verification_source_type, a.verification_source_type) } | "
+                        f"{PRESTIGE_SOURCE_LABELS.get(a.verification_source_type, a.verification_source_type)} | "
                         f"{safe_url(a.verification_url)}"
                         for a in rec.notable_authors
                     ),

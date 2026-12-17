@@ -190,6 +190,7 @@ class RestraintAuditor:
     ) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         violations += self._audit_tag(report_text, evidence_records)
+        violations += self._audit_claims(report_text, evidence_records)
         violations += self._audit_quote(evidence_records)
         violations += self._audit_hype(report_text)
         violations += self._audit_coauthor(report_text, evidence_records)
@@ -333,10 +334,68 @@ class RestraintAuditor:
                     )
         return violations
 
+    def _audit_claims(self, text: str, records: list[EvidenceRecord]) -> list[AuditViolation]:
+        """Check the claim next to a real tag, even if every ID appears somewhere."""
+        by_id = {r.evidence_id: r for r in records}
+        categories = {
+            CitationCategory.Method_Adoption: r"直接采用了|采用了(?:该|原|目标)方法",
+            CitationCategory.Method_Extension: r"方法扩展|进行了扩展|扩展了(?:该|原|目标)方法",
+            CitationCategory.Positive_Evaluation: r"给出了明确的正面技术评价",
+            CitationCategory.Resource_Reuse_Only: r"仅复用|仅资源复用",
+            CitationCategory.Background_Mention: r"属于背景提及|为背景提及",
+            CitationCategory.Unknown_No_FullText: r"引用用途未知|因公开全文缺失",
+        }
+        violations = []
+        work_id = ""
+        section = ""
+        for line in text.splitlines():
+            if line.startswith("#"):
+                section = line.lstrip("# ").strip()
+                heading = re.match(r"^###\s+(W\d+)\b", line)
+                if heading:
+                    work_id = heading[1]
+                continue
+            for claim in re.split(r"[。！？；]", line):
+                tags = _TAG_RE.findall(claim)
+                if not tags:
+                    continue
+                titles = re.findall(r"《([^》]+)》", claim)
+                prose = re.sub(r"《[^》]+》", "", claim)
+                for tag in tags:
+                    record = by_id.get(tag[1:-1])
+                    if not record:
+                        continue
+                    error = ""
+                    if work_id and work_id != record.target_work_id:
+                        error = "证据属于其他代表作"
+                    elif len(titles) == 1 and record.citing_title.strip() != titles[0].strip():
+                        error = "施引论文题名与证据不符"
+                    elif ("正向实质学术影响核查结论" in section and not record.included_in_positive_impact
+                          and not re.search(r"未计入|不计入|背景提及|负面|未知|无全文", prose)):
+                        error = "正向结论引用了未计入正向影响的记录"
+                    elif "配套资源复用独立说明" in section and record.citation_category != CitationCategory.Resource_Reuse_Only:
+                        error = "资源复用小节引用了其他类别"
+                    elif record.included_in_positive_impact and re.search(r"不计入正向|未计入正向", prose):
+                        error = "正文排除了已计入正向影响的证据"
+                    elif any(cat != record.citation_category and re.search(pattern, prose)
+                             for cat, pattern in categories.items()):
+                        error = "正文的引用性质与证据分类不符"
+                    if error:
+                        violations.append(AuditViolation(
+                            rule_id="AUD-CLAIM", severity="error", location=record.evidence_id,
+                            message=f"{error}，请核对 {tag} 对应的《{record.citing_title}》。",
+                        ))
+        return violations
+
     def _audit_quote(self, evidence_records: list[EvidenceRecord]) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         for r in evidence_records:
             if not r.mentions:
+                if r.included_in_positive_impact:
+                    violations.append(AuditViolation(
+                        rule_id="AUD-QUOTE", severity="error", location=r.evidence_id,
+                        message="正向判断缺少可定位的原文短引。",
+                    ))
                 continue
             try:
                 doc = self.corpus_store.get_doc(r.citing_work_id)
@@ -397,7 +456,11 @@ class RestraintAuditor:
                 window = report_text[start:end]
                 has_team = any(t in window for t in TEAM_TERMS)
                 has_personal = any(p in sentence for p in PERSONAL_TERMS)
-                if not has_team or has_personal:
+                # A byline in the selection rationale reports authorship, not an endorsement.
+                byline = report_text[sent_start:m.start()].rstrip().endswith("第一作者为") and (
+                    report_text[m.end():sent_end].lstrip().startswith("，双库最高被引")
+                )
+                if (not has_team and not byline) or has_personal:
                     violations.append(
                         AuditViolation(
                             rule_id="AUD-COAUTHOR",
@@ -557,10 +620,13 @@ def _deterministic_section(
     lines.append(f"### {work.work_id} {work.title}（{work.year}）")
     lines.append("")
     lines.append("#### 代表作遴选依据与核心贡献拆解")
-    lines.append(f"本工作作为目标学者代表作纳入核查，遴选依据：{work.selection_rationale}")
-    lines.append("其核心方法贡献包括：" + "、".join(work.core_method_anchors) + "；")
+    lines.append(work.selection_rationale)
+    if work.contribution_summary:
+        lines.append(work.contribution_summary)
+    elif work.core_method_anchors:
+        lines.append("核查采用的方法关键词包括 " + "、".join(work.core_method_anchors) + "。")
     if work.resource_anchors:
-        lines.append("资源核查检索线索包括：" + "、".join(work.resource_anchors) + "。锚点仅用于检索与比对，不证明资源由目标论文发布或拥有。")
+        lines.append("资源核查检索线索包括 " + "、".join(work.resource_anchors) + "。这些线索不能单独证明资源归属。")
     lines.append("")
 
     lines.append("#### 正向实质学术影响核查结论")
@@ -588,6 +654,25 @@ def _deterministic_section(
     lines.append("")
 
     lines.append("#### 过滤项、未知项与覆盖边界声明")
+    for record in work_records:
+        if record.included_in_positive_impact or record in resource_records:
+            continue
+        verified = [a for a in record.notable_authors if a.verification_source_type == "acl_directory"]
+        corrected = any(t.startswith("TR-B2-ROLE-") for t in record.linked_trace_ids)
+        if not verified and not corrected:
+            continue
+        byline = "、".join(f"{a.name} 所在团队" for a in verified)
+        prefix = f"ACL 会士 {byline}参与了" if verified else ""
+        if corrected:
+            detail = record.decision_rationale.rstrip("。")
+        elif record.citation_category == CitationCategory.Negative_Or_Limitation:
+            detail = "本次查到的是对比或局限讨论"
+        elif record.mentions:
+            detail = "本次按背景提及过滤，合著身份不足以证明个人评价"
+        else:
+            detail = "未能定位可支持实质判断的原文，合著身份不足以证明个人评价"
+        lines.append(f"- {prefix}《{record.citing_title}》，{detail} [{record.evidence_id}]。")
+    lines.append("")
     lines.append(
         f"本次核查去重前双库施引记录 {breakdown.raw_citation_records} 条，"
         f"去重后 {breakdown.deduplicated_total} 条，纳入正文精查 {breakdown.selected_for_fulltext} 篇，"
@@ -721,7 +806,11 @@ def _generate_report_body(
     sections: list[str] = []
     for work in selection.representative_works:
         breakdown = breakdown_by_work[work.work_id]
-        section = _llm_report_section(llm, work, breakdown, records, config, pool)
+        # Bind titles, claim types and IDs to a single record. Historical pinned
+        # runs retain their cached prose, subject to the same claim audit.
+        section = ""
+        if config is None or config.pinned_works:
+            section = _llm_report_section(llm, work, breakdown, records, config, pool)
         if not section:
             section = _deterministic_section(work, breakdown, records, config, pool)
         sections.append(section)
@@ -981,7 +1070,9 @@ def run_part_b_m5(
     frozen = all(uses_frozen_prompt(w, config) for w in selection.representative_works) and any(
         v.rule_id == "AUD-INDEPENDENCE" for v in body_violations
     )
-    while body_violations and revision_rounds < 2 and not frozen:
+    while body_violations and revision_rounds < 2 and not frozen and config.pinned_works and not any(
+        v.rule_id == "AUD-CLAIM" for v in body_violations
+    ):
         revised = _revise_report(llm, report_body, body_violations)
         if not revised:
             break

@@ -850,7 +850,7 @@ function graph(id,q){
       <svg viewBox="0 0 100 ${h}" preserveAspectRatio="none" aria-hidden="true">${rows.map((r,i)=>curve(20,33,h/2,mid(i),[pid(r)])+list.map((t,j)=>t.ids.includes(pid(r))?curve(55,69,mid(i),end(j),[pid(r)]):"").join("")).join("")}</svg>
       <a class="root" href="#works/${esc(w.work_id)}">${esc(w.work_id)}　${esc(workName(w.work_id))}</a>
       ${rows.map((r,i)=>`<a class="twig" style="top:${mid(i)}px" data-ids="${esc(pid(r))}" href="#evidence/${esc(pid(r))}" title="${esc(r.citing_title)}"><b>${esc(pid(r))}</b>${badge(r)}</a>`).join("")}
-      ${list.map(({a,ids},i)=>`<a class="leaf" style="top:${end(i)}px" data-ids="${esc(ids.join(" "))}" href="#evidence/${esc(ids[0])}?w=${esc(w.work_id)}&q=${encodeURIComponent(a.name)}&tab=source${all?"":"&type=positive"}" title="${esc(a.display_team_name)} · ${a.source_label}">${esc(a.display_team_name)} <small>${a.verification_source_type==="static_fellow_snapshot"?"会士":a.verification_source_type==="official_homepage"?"主页":"指标"} · ${ids.length}</small></a>`).join("")}
+      ${list.map(({a,ids},i)=>`<a class="leaf" style="top:${end(i)}px" data-ids="${esc(ids.join(" "))}" href="#evidence/${esc(ids[0])}?w=${esc(w.work_id)}&q=${encodeURIComponent(a.name)}&tab=source${all?"":"&type=positive"}" title="${esc(a.display_team_name)} · ${a.source_label}">${esc(a.display_team_name)} <small>${esc(a.source_label)} · ${ids.length}</small></a>`).join("")}
     </div>`;
   }).join("");
   return title("团队关系","CITATION NETWORK",more("graph/"+(all?"all":"focus")+"?w="+work,"放射图"))+`<div class="toolbar">

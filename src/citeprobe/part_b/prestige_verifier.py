@@ -2,7 +2,7 @@
 
 Implements four-level evidence-grounded prestige verification:
 
-1. Static fellows snapshot exact match (with anti-homonym affiliation check).
+1. ACL directory and static fellows snapshot (with affiliation checks).
 2. Active Wikidata structured award & academy verification (via OpenAlex author ID /
    ORCID / institution-verified Wikidata entity P166 & P463 claims).
 3. Official academic homepage biography verification (with academic domain guard).
@@ -17,11 +17,13 @@ and every accepted notable author emits one ``T4_Prestige_Verification`` trace.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import unicodedata
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
+from weakref import WeakSet
 
 import httpx
 from bs4 import BeautifulSoup
@@ -41,6 +43,8 @@ _WS_RE = re.compile(r"\s+")
 _S2_LIMITER = RateLimiter(1.1)
 _OA_LIMITER = RateLimiter(0.2)
 _WD_LIMITER = RateLimiter(0.35)
+_ACL_URL = "https://www.aclweb.org/aclwiki/ACL_Fellows"
+_wd_blocked: WeakSet[SQLiteCache] = WeakSet()
 _HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
 _USER_AGENT = "CiteProbe/1.0 (SJTU CS4314 academic citation verification)"
 
@@ -217,9 +221,19 @@ def _cached_lookup(cache: SQLiteCache, namespace: str, url: str, fetch):
         cached = cache.get(namespace, key)
     except CacheMissInReplayError:
         return {}
-    if cached is None:
+    # Old Wikidata requests cached blocked requests as {}. Real misses have a
+    # search or entities field. Keep historical caches immutable during replay.
+    wikidata = namespace.startswith("prestige_wd_")
+    if cached is None or (not cached and wikidata and not cache.replay_only):
+        if wikidata and cache in _wd_blocked:
+            return {}
         try:
             cached = fetch(url)
+        except httpx.HTTPStatusError as exc:
+            if wikidata and exc.response.status_code in (403, 429):
+                _wd_blocked.add(cache)
+                logging.getLogger(__name__).warning("Wikidata HTTP %s，本次调研停止追加查询。", exc.response.status_code)
+            return {}
         except (httpx.HTTPError, ValueError):
             return {}
         cache.set(namespace, key, cached)
@@ -231,9 +245,10 @@ def _fetch_oa_author_ids(url: str) -> dict:
     params = {}
     if api_key := os.environ.get("OPENALEX_API_KEY"):
         params["api_key"] = api_key
-    resp = httpx.get(url, params=params, headers={"User-Agent": _USER_AGENT}, timeout=8)
-    if resp.status_code != 200:
+    resp = httpx.get(url, params=params or None, headers={"User-Agent": _USER_AGENT}, timeout=8)
+    if resp.status_code == 404:
         return {}
+    resp.raise_for_status()
     data = resp.json()
     ids = data.get("ids") if isinstance(data, dict) else {}
     return {"ids": ids if isinstance(ids, dict) else {}}
@@ -242,10 +257,50 @@ def _fetch_oa_author_ids(url: str) -> dict:
 def _fetch_wikidata_json(url: str) -> dict:
     _WD_LIMITER.wait()
     resp = httpx.get(url, headers={"User-Agent": _USER_AGENT}, timeout=3.5)
-    if resp.status_code != 200:
-        return {}
+    resp.raise_for_status()
     data = resp.json()
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict) or not ("entities" in data or "search" in data):
+        raise ValueError("Invalid Wikidata response")
+    return data
+
+
+def _fetch_acl_directory(url: str) -> dict:
+    response = httpx.get(url, headers={"User-Agent": _USER_AGENT}, timeout=12)
+    response.raise_for_status()
+    html = BeautifulSoup(response.content, "html.parser")
+    directory = {}
+    # Only use entries with an explicit institution. Older name-only lists
+    # cannot establish which person a citation belongs to.
+    for item in html.select(".mw-parser-output > ul > li"):
+        institution = item.select_one("ul > li")
+        year = item.find_previous("h2")
+        if not institution or not year or not re.fullmatch(r"\d{4} Fellows", year.get_text(strip=True)):
+            continue
+        name = " ".join(item.find_all(string=True, recursive=False)).strip()
+        org = institution.get_text(" ", strip=True)
+        if name and org and not org.startswith("For "):
+            directory.setdefault(_name_key(name), []).append([name, org, year.get_text(strip=True)[:4]])
+    if not directory:
+        raise ValueError("No ACL directory entries with affiliations")
+    return directory
+
+
+def load_acl_directory(cache: SQLiteCache) -> dict:
+    return _cached_lookup(cache, "acl_fellows", _ACL_URL, _fetch_acl_directory)
+
+
+def _match_acl_directory(author: CitingAuthorRaw, directory: dict) -> dict | None:
+    entries = directory.get(_name_key(author.name), [])
+    if len(entries) != 1 or not author.affiliation:
+        return None
+    name, org, year = entries[0]
+    if len(_name_key(name).split()) < 2 or not re.search(
+        rf"(?<!\w){re.escape(_norm(org))}(?!\w)", _norm(author.affiliation)
+    ):
+        return None
+    return dict(honor_title="ACL Fellow", verification_source_type="acl_directory",
+                official_verification_url=f"{_ACL_URL}#{year}_Fellows",
+                verification_note=f"{year} ACL Fellows · {name} · {org}")
 
 
 def _extract_qid(value: str | None) -> str:
@@ -411,7 +466,7 @@ def _verify_wikidata_prestige(
         return None
     honor_str = " / ".join(honors[:3])
     wd_url = f"https://www.wikidata.org/wiki/{verified_qid}"
-    snippet = f"Wikidata 实体 {verified_qid} 结构化奖项与学籍记录：{honor_str}"
+    snippet = f"Wikidata 实体 {verified_qid} 的奖项与学术组织成员记录为 {honor_str}"
     return wd_url, honor_str, snippet
 
 
@@ -526,6 +581,7 @@ def verify_notable_authors(
     *,
     legacy_frozen: bool = False,
     watchlist_scholars: list[str] | None = None,
+    acl_directory: dict | None = None,
 ) -> tuple[list[NotableAuthor], list[DecisionTraceEvent]]:
     """Verify high-prestige authors via static snapshot, Wikidata, official homepage, and metric triggers."""
     snapshot = _load_snapshot(fellows_snapshot_path)
@@ -540,7 +596,7 @@ def verify_notable_authors(
         role = _resolve_role(author, total_authors)
         team_phrasing = role != AuthorRole.sole
 
-        matched = _match_scholar(author, scholars)
+        matched = _match_acl_directory(author, acl_directory or {}) or _match_scholar(author, scholars)
         if matched is not None:
             honor = matched.get("honor_title", "领域会士")
             url = matched.get("official_verification_url", "")
