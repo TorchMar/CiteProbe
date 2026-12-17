@@ -1006,7 +1006,6 @@ function startField(){
   resize.observe(canvas);observer.observe(canvas);
   disposeField=()=>{visible=false;cancelAnimationFrame(frame);observer.disconnect();resize.disconnect();host.onpointermove=host.onpointerleave=null};
 }
-const media=matchMedia("(prefers-reduced-motion: reduce)");
 let moving=!media.matches, timer=0, skyFrame=0, keyboard=false;
 
 // The projected ribbon changes curvature with a low frequency torsion wave.
@@ -1031,7 +1030,7 @@ function drawRibbon(time){
       pen.lineTo(270+325*(2*u-1)*depth,y/depth);
     }
     pen.lineWidth=i%5===0?1.3:.75;
-    pen.strokeStyle=i===0||i===25?"#9df1c8a8":"#91dfc783";
+    pen.strokeStyle=i===0||i===25?"#d4f4eead":"#b2ded580";
     pen.stroke();
   }
 }
@@ -1083,8 +1082,46 @@ function intro(){
   light.addColorStop(0,"#ffffff");light.addColorStop(.16,"#fffef2");
   light.addColorStop(.29,"#fafff8bb");light.addColorStop(.48,"#ccfbe92c");light.addColorStop(1,"#dcfff000");
   pen.fillStyle=light;pen.fillRect(0,0,48,48);
-  const glows=[[.14,.39],[.32,.72],[.67,.23],[.82,.62]];
-  const chain=[[-.14,-.04],[-.045,.013],[.01,-.081],[.115,-.027],[.047,.09],[-.045,.013],[.115,-.027]];
+  // Local sky coordinates, relative brightness and the beat when each star lights up.
+  const jade="#adf1dc",gold="#ffe3a8";
+  const constellations=[
+    { // Big Dipper: the handle leads into the two sides of the bowl.
+      at:[.19,.31],narrow:[.27,.235],tilt:.12,delay:.22,color:jade,
+      stars:[[-.154,-.024,.82,0],[-.101,-.062,.69,1],[-.049,-.05,.88,2],
+        [.011,-.025,.61,3],[.036,.047,.78,4],[.133,.044,.82,5],[.15,-.044,1.12,4]],
+      links:[[0,1],[1,2],[2,3],[3,4],[3,6],[4,5],[6,5]]
+    },
+    { // Cassiopeia: an uneven W, traced from right to left.
+      at:[.72,.235],narrow:[.745,.319],tilt:-.26,delay:.48,color:gold,
+      stars:[[.123,-.046,.74,0],[.084,.042,.92,1],[.008,-.029,1.04,2],
+        [-.052,.052,.72,3],[-.116,-.064,.64,4]],
+      links:[[0,1],[1,2],[2,3],[3,4]]
+    },
+    { // Orion: the three belt stars light first, then shoulders and knees.
+      at:[.302,.73],narrow:[.26,.68],tilt:-.12,delay:.72,color:gold,
+      stars:[[0,0,.86,0],[-.024,.01,.7,1],[.024,-.01,.72,1],
+        [-.08,-.081,1.08,2],[.052,-.092,.78,2],[-.054,.118,.72,3],
+        [.072,.089,1.14,3],[-.014,-.127,.51,3]],
+      links:[[0,1],[0,2],[1,3],[2,4],[1,5],[2,6],[3,7],[4,7]]
+    }
+  ];
+  // M51: build two trails of dust once, so they turn together without flickering.
+  function spiral(u,side){
+    const angle=(1-u)*6.25, radius=.115*u*side;
+    return [radius*Math.cos(angle),radius*Math.sin(angle)];
+  }
+  const motes=Array.from({length:840},(_,i)=>{
+    const u=random(),[x,y]=spiral(u,i%2?1:-1);
+    const scatter=()=>.021*(random()+random()+random()-1.5);
+    return [x+scatter(),y+scatter(),u,random()];
+  });
+  function beacon(x,y,r,alpha){
+    ctx.globalAlpha=alpha;
+    ctx.drawImage(glow,x-3*r,y-3*r,6*r,6*r);
+    ctx.beginPath();ctx.arc(x,y,r,0,tau);ctx.stroke();
+    ctx.fillStyle="#fff8dc";
+    ctx.beginPath();ctx.arc(x,y,r*.55,0,tau);ctx.fill();
+  }
   function paint(time){
     const t=(time-born)/1000;
     if(t>3.94){endIntro();return}
@@ -1113,36 +1150,64 @@ function intro(){
       if(r<1.04)ctx.fillRect(px,py,r,r);
       else ctx.drawImage(glow,px-2*r,py-2*r,4*r,4*r);
     }
-    // The four groups pick out short, branching constellations above the dust.
-    const spread=unit*.92;
-    glows.forEach(([x,y],i)=>{
-      const elapsed=t-.32-i*.19;
-      if(elapsed<=0)return;
-      ctx.save();ctx.translate(width*x+unit*.031*Math.sin(t+i),height*y+unit*.026*Math.cos(t*1.17+i*2));
-      ctx.scale(i%2?-1:1,1);ctx.rotate(i*.91-.13*t);
-      const points=chain.map(([ax,ay],j)=>{
-        const phase=t+(j===5?1:j===6?3:j);
-        return [spread*(ax+.005*Math.sin(phase)),spread*(ay+.009*Math.cos(phase+.2*t))];
-      });
-      const alpha=ease(elapsed/.44)*(1-.44*fade);
-      ctx.strokeStyle=i%2?"#ffe6a6":"#abf5d5";ctx.lineWidth=Math.max(.86,unit*.00128);
-      points.forEach(([px,py],j)=>{
-        const progress=ease((elapsed-.145*j)/.31);
-        if(j){
-          const [bx,by]=points[j-1];
-          ctx.globalAlpha=alpha*.77;ctx.beginPath();ctx.moveTo(bx,by);
-          ctx.lineTo(bx+(px-bx)*progress,by+(py-by)*progress);ctx.stroke();
-        }
-        if(j>4||!progress)return;
-        const r=unit*(j===1?.0052:.0026)+.8;
-        ctx.globalAlpha=alpha*progress;
-        ctx.beginPath();ctx.arc(px,py,r,0,tau);ctx.stroke();
-        ctx.shadowBlur=11;ctx.shadowColor=ctx.strokeStyle;ctx.fillStyle="#fffadd";
-        ctx.beginPath();ctx.arc(px,py,r*.54,0,tau);ctx.fill();ctx.shadowBlur=0;
-        ctx.globalAlpha*=.12;ctx.beginPath();ctx.arc(px,py,2.4*r,0,tau);ctx.fill();
-      });
+    const narrow=width<height*.8,span=unit*(narrow ? 1.16 : 1);
+    const radius=Math.max(2.9,unit*.0058),lightLevel=1-.32*fade;
+    ctx.lineWidth=Math.max(.85,unit*.0013);
+    constellations.forEach((shape,i)=>{
+      const age=t-shape.delay;
+      if(age<=0)return;
+      const [x,y]=narrow?shape.narrow:shape.at;
+      ctx.save();
+      ctx.translate(width*x+unit*.014*Math.sin(t+i),height*y+unit*.018*Math.cos(.91*t+i*2));
+      ctx.rotate(shape.tilt+.076*Math.sin(.92*t+2*i));
+      ctx.strokeStyle=shape.color;
+      const points=shape.stars.map(([x,y,size,beat],j)=>[
+        span*(x+.002*Math.sin(t+j)),span*(y+.0025*Math.cos(t+j)),size,age-.168*beat
+      ]);
+      for(const [a,b] of shape.links){
+        const [ax,ay]=points[a],[bx,by,,when]=points[b];
+        const progress=ease((when+.168)/.225);
+        if(!progress)continue;
+        ctx.globalAlpha=lightLevel*.74*progress;
+        ctx.beginPath();ctx.moveTo(ax,ay);
+        ctx.lineTo(ax+(bx-ax)*progress,ay+(by-ay)*progress);ctx.stroke();
+      }
+      for(const [x,y,size,when] of points){
+        if(when<-.05)continue;
+        const intensity=lightLevel*ease((when+.05)/.21)*(.94+.06*Math.sin(when*4));
+        beacon(x,y,radius*size,intensity);
+      }
       ctx.restore();
     });
+
+    // A moving front traces the spiral arms outwards to the companion galaxy.
+    const sweep=ease((t-.85)/1.36);
+    if(sweep>0){
+      ctx.save();
+      ctx.translate(width*(narrow ? .73 : .811)+unit*.014*Math.sin(.72*t),height*(narrow ? .764 : .672)+unit*.016*Math.cos(t));
+      ctx.rotate(-.62+.13*t);ctx.scale(1,.84);
+      ctx.strokeStyle=jade;ctx.fillStyle="#c4f1e7";
+      for(const [x,y,u,weight] of motes){
+        if(u>=sweep)continue;
+        const r=(.55+weight*1.2)*Math.max(.78,unit/760);
+        ctx.globalAlpha=lightLevel*ease((sweep-u)*8)*(.18+.71*weight);
+        ctx.fillRect(span*x,span*y,r,r);
+      }
+      for(const side of [-1,1]){
+        ctx.globalAlpha=lightLevel*.55;ctx.beginPath();
+        for(let k=0;k<=64;k++){
+          const [x,y]=spiral(sweep*k/64,side);
+          ctx.lineTo(x*span,y*span);
+        }
+        ctx.stroke();
+        for(const u of (side>0?[.35,.68,1]:[.48,.86])){
+          const [x,y]=spiral(u,side);
+          beacon(x*span,y*span,radius*(u===1 ? 1 : .55),lightLevel*ease((sweep-u+.09)*11));
+        }
+      }
+      beacon(0,0,radius*1.28,lightLevel*ease(sweep*6));
+      ctx.restore();
+    }
     skyFrame=requestAnimationFrame(paint);
   }
   paint(born);

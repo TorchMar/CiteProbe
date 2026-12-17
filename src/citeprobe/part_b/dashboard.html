@@ -6,6 +6,21 @@
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>CiteProbe · {{ config.scholar_name_zh }}学术影响核查档案</title>
+<style>
+:root{--intro-sky:radial-gradient(ellipse at 62% 47%,#173638,#091c1f 58%,#061214)}
+@media screen{
+  html.starting{background:var(--intro-sky) fixed;overflow:hidden}
+  html.starting body{visibility:hidden}
+}
+</style>
+<script>
+// The wallpaper and report can take several frames to parse. Paint the opening sky first.
+const media=matchMedia("(prefers-reduced-motion: reduce)");
+if(!location.hash&&!media.matches){
+  document.documentElement.classList.add("starting");
+  document.addEventListener("DOMContentLoaded",()=>document.documentElement.classList.remove("starting"),{once:true});
+}
+</script>
 <style>{{ style }}</style>
 </head>
 <body>
