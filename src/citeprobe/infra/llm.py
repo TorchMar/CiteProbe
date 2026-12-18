@@ -22,6 +22,8 @@ class BudgetExceededError(RuntimeError):
 
 def load_dotenv_if_exists(dotenv_path: str | Path = ".env") -> dict[str, str]:
     """Load key=value pairs from a local .env file without overriding existing env vars."""
+    if os.getenv("CITEPROBE_ISOLATED") == "1":
+        return {}
     path = Path(dotenv_path)
     loaded: dict[str, str] = {}
     if not path.exists():

@@ -1,0 +1,77 @@
+{
+  "generated_at": "2026-12-13T15:03:08.629853+00:00",
+  "benchmark_sample_size": 40,
+  "systems": [
+    {
+      "system_id": "direct_llm_qa",
+      "system_label_zh": "大模型直接问答",
+      "evaluated_count": 40,
+      "accuracy_7class": 0.025,
+      "macro_f1_7class": 0.011428571428571429,
+      "positive_precision": 0.0,
+      "positive_recall": 0.0,
+      "positive_f1": 0.0,
+      "resource_separation_f1": 0.0,
+      "verbatim_quote_grounding_rate": 0.0,
+      "hallucinated_or_unverified_rate": 0.95,
+      "prestige_verification_accuracy": 0.0,
+      "restraint_compliance_rate": 0.0,
+      "notes": "分类命中 1/40，未给有效类别 39 条。正向真阳性 0，金标准与预测分母分别为 7 与 0。资源真阳性 0，金标准与预测分母分别为 2 与 0。原句回查 0/20，身份未核实 19/20，声望核验 0/89，克制合规 0/20。问答纳入上限内共返回 20 条，除去重复 0 条后，匹配 1 条，未匹配 19 条，格式无效 0 条。开放式样本外正向主张 14 条，不计入固定样本正向查准率分母。"
+    },
+    {
+      "system_id": "s2_snippet_only",
+      "system_label_zh": "仅文献索引短句与意图",
+      "evaluated_count": 40,
+      "accuracy_7class": 0.175,
+      "macro_f1_7class": 0.05555555555555556,
+      "positive_precision": 0.3,
+      "positive_recall": 0.8571428571428571,
+      "positive_f1": 0.4444444444444444,
+      "resource_separation_f1": 0.0,
+      "verbatim_quote_grounding_rate": 0.3418803418803419,
+      "hallucinated_or_unverified_rate": 0.0,
+      "prestige_verification_accuracy": 0.0,
+      "restraint_compliance_rate": 0.05,
+      "notes": "分类命中 7/40，未给有效类别 0 条。正向真阳性 6，金标准与预测分母分别为 7 与 20。资源真阳性 0，金标准与预测分母分别为 2 与 0。原句回查 40/117，身份未核实 0/40，声望核验 0/67，克制合规 2/40。"
+    },
+    {
+      "system_id": "citeprobe_full",
+      "system_label_zh": "完整系统",
+      "evaluated_count": 40,
+      "accuracy_7class": 0.85,
+      "macro_f1_7class": 0.5956043956043956,
+      "positive_precision": 0.5555555555555556,
+      "positive_recall": 0.7142857142857143,
+      "positive_f1": 0.625,
+      "resource_separation_f1": 0.6666666666666666,
+      "verbatim_quote_grounding_rate": 0.9841269841269841,
+      "hallucinated_or_unverified_rate": 0.0,
+      "prestige_verification_accuracy": 1.0,
+      "restraint_compliance_rate": 0.9,
+      "notes": "分类命中 34/40，未给有效类别 0 条。正向真阳性 5，金标准与预测分母分别为 7 与 9。资源真阳性 2，金标准与预测分母分别为 2 与 4。原句回查 62/63，身份未核实 0/40，声望核验 67/67，克制合规 36/40。"
+    },
+    {
+      "system_id": "citeprobe_full_third_party",
+      "system_label_zh": "完整系统独立第三方",
+      "evaluated_count": 33,
+      "accuracy_7class": 0.8787878787878788,
+      "macro_f1_7class": 0.611111111111111,
+      "positive_precision": 0.7142857142857143,
+      "positive_recall": 0.7142857142857143,
+      "positive_f1": 0.7142857142857143,
+      "resource_separation_f1": 0.5,
+      "verbatim_quote_grounding_rate": 1.0,
+      "hallucinated_or_unverified_rate": 0.0,
+      "prestige_verification_accuracy": 1.0,
+      "restraint_compliance_rate": 0.9393939393939394,
+      "notes": "分类命中 29/33，未给有效类别 0 条。正向真阳性 5，金标准与预测分母分别为 7 与 7。资源真阳性 1，金标准与预测分母分别为 1 与 3。原句回查 50/50，身份未核实 0/33，声望核验 56/56，克制合规 31/33。"
+    }
+  ],
+  "key_findings": [
+    "本次统一回查冻结全文。",
+    "直接问答匹配冻结样本 1 篇，分类评分使用全部 40 个样本。",
+    "完整系统与短句基线的正向查准率分别为 55.6% 和 30.0%，资源切分调和分分别为 66.7% 和 0.0%。",
+    "独立第三方口径剩余 33 条，七类准确率 87.9%。"
+  ],
+  "scholar_name_en": "Rui Wang"
+}

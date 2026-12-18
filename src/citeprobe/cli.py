@@ -416,7 +416,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="citeprobe",
         description="CiteProbe: Evidence-driven scholar citation impact verification agent.",
     )
+    from citeprobe.reproduction import register
+
     sub = parser.add_subparsers(dest="command", required=True)
+    register(sub)
 
     p_env = sub.add_parser(
         "check-env", help="Verify Python deps, SQLite cache, and Zhiyuan-1 LLM connectivity."

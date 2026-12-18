@@ -1,0 +1,109 @@
+{
+  "release": "v1.0.0",
+  "baseline": "0b6e64fbe61d28d416ab227bd11da04a1435a2f7",
+  "assets": {
+    "wang_rui_v3": {
+      "size": 77996032,
+      "sha256": "57e34104970fc504f53b6ed75165e9d27b02d13e2045482ad84c6f19fe3a3f95",
+      "compressed_sha256": "bbdb7e258ea52aa654d361ac924d281e36b3372223b37f83721fdccc4c94477a",
+      "compressed_size": 23420520,
+      "rows": 551
+    },
+    "wang_rui_old": {
+      "size": 71729152,
+      "sha256": "1132a7c4b49bc78ee45d281617ab96e4a8574dfb577632cad1b9ae5130cddf2b",
+      "compressed_sha256": "365e12cd180c8b179ba39d1dccf69f497a1309b93b9ce054f90c5e133a5190c7",
+      "compressed_size": 27424694,
+      "rows": 408
+    },
+    "chen_lu_v3": {
+      "size": 61181952,
+      "sha256": "111183f047cfeb597f6232c33c91a3ed8805550eaf867ecbb2e6415c8a51f037",
+      "compressed_sha256": "f009bf226e32b2eeee432492f8df6b62cdad198f72d5e0a15041a9dafa1a17ba",
+      "compressed_size": 24514688,
+      "rows": 479
+    },
+    "chen_lu_old": {
+      "size": 24289280,
+      "sha256": "823037a0f223390b2b317cc08bc8ecbe6d102b8b8ce38593be126551727cca83",
+      "compressed_sha256": "81a9ad746596d9a33cac6be610e6ae65cfa23245e0bb983a48e24dc458361f43",
+      "compressed_size": 12738917,
+      "rows": 44
+    }
+  },
+  "cases": {
+    "wang_rui_auto": {
+      "asset": "wang_rui_v3",
+      "config": "configs/wang_rui_auto.yaml",
+      "reason_model": "deepseek-chat",
+      "outputs": {
+        "part_a/representative_works.json": "c29316815198adf4b670bfbf505d825868d02e2320019fa5047756f87a2892c0",
+        "part_a/parsed_citations.json": "5f8947b0c36619e1cc3e757fcfe730bbaf86e3ba2015e02a4434f3fbd3432cea",
+        "part_a/citing_candidates.json": "ef1b5bb3c37ecc85aaaa0ea1c445bccaba9c384d3b813b07f6e1983d0ce9afac",
+        "evidence_table.json": "0ee091bae3f7a8ce464c37f2317b18aa550471599ea4e45287d3a88a47b38e77"
+      },
+      "methods": 3
+    },
+    "wang_rui_same3": {
+      "asset": "wang_rui_v3",
+      "config": "configs/wang_rui_auto.yaml",
+      "reason_model": "deepseek-chat",
+      "outputs": {
+        "part_a/representative_works.json": "6ce77fb849c310807bfe8760b5a8884822ef594b628b69bb438784b67f25b3d0",
+        "part_a/parsed_citations.json": "f4a6c882c380b544890c0da05a136dbb002331ccb35554b5ddb640c83a4a3215",
+        "part_a/citing_candidates.json": "2c62ef0740574728d1ce612128ff8001e29604718a697858312decce896b3955",
+        "evidence_table.json": "0a4f8e009b7ceaadb6b695cb5b14d976e5adc8c3c2dbcb43f3993d9b9fe1c3b5"
+      },
+      "selection": "experiments/wang_rui/selection.json",
+      "methods": 7
+    },
+    "wang_rui_old": {
+      "asset": "wang_rui_old",
+      "config": "configs/wang_rui_full.yaml",
+      "reason_model": "deepseek-reasoner",
+      "outputs": {
+        "part_a/representative_works.json": "8deb09492e80810345cd9ecf549ea6d39c8d21577e4a22443aecf856037febd8",
+        "part_a/parsed_citations.json": "eaac4676cdfac68d7fb62b3e9024bec08e579d729be12d19f2b4c7ebef998a07",
+        "part_a/citing_candidates.json": "aaf839710e89d0059ade7344c3d238206e51d5649d80cce89882ddb7f524d80b",
+        "evidence_table.json": "2d9d0d8f1d89161ea85cd2f25fd96827c9b09c4e74fbb4c09833265b8720e79c",
+        "part_a/ecosystem_impact.json": "789ac1fcdd1c82819c0d9fa0fc9b1d8124366cb9321cf58aefd56b53e6d034a5"
+      },
+      "methods": 9
+    },
+    "chen_lu_auto": {
+      "asset": "chen_lu_v3",
+      "config": "configs/chen_lu_auto.yaml",
+      "reason_model": "deepseek-chat",
+      "outputs": {
+        "part_a/representative_works.json": "eb9e4c03e91a47b7ed34b12dc228bdb196764c6eee6e42121feb2d61446590b5",
+        "part_a/parsed_citations.json": "faae8a94f31b9eac7612caaa26ea08ae67340b11175f39d9f22122bf42ef5139",
+        "part_a/citing_candidates.json": "1fe5cd41b188ecf0b96361d00b5b8fd2b36bc7d4b47fa147921aece16880143d",
+        "evidence_table.json": "6693b839c965532a98011343bd4407c09a37e93d070604eb29f77d7dc93ce812"
+      },
+      "methods": 4
+    },
+    "chen_lu_same3": {
+      "asset": "chen_lu_v3",
+      "config": "configs/chen_lu_auto.yaml",
+      "reason_model": "deepseek-chat",
+      "outputs": {
+        "part_a/representative_works.json": "07f2a26bd56ba30c0bacb860ed6784c206224a2384af96feb98864d195a042cc",
+        "part_a/parsed_citations.json": "7a45309e3be1fcf7c05bb5faf9c97568c06f2c0d46335cd66d555f77de64e34c",
+        "part_a/citing_candidates.json": "b3985802c042fb4cecac7c1853abbe82a432fd070fcf3b2185f6eaaf3d072a29",
+        "evidence_table.json": "242fd1282fe7c603a71b77cc8c9e1ba9a9c53909b41561e8f9541744951e31bf"
+      },
+      "selection": "experiments/chen_lu/selection.json",
+      "methods": 1
+    },
+    "chen_lu_old": {
+      "asset": "chen_lu_old",
+      "config": "configs/chen_lu_smoke.yaml",
+      "reason_model": "deepseek-reasoner",
+      "outputs": {
+        "part_a/representative_works.json": "f8ff6f2e4c4a95e4dbfae1665b810c5b02bafe267fbf33fae770ad8214461e40",
+        "part_a/parsed_citations.json": "a103082716fb40bd2f03acdf2c7240d23e068ed12abf860984700f044adb99ea",
+        "part_a/citing_candidates.json": "f5f30d5c2726bac736a02912c26ad5d828474e1215827d5b232a92b80c161212"
+      }
+    }
+  }
+}

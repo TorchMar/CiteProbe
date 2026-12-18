@@ -1,0 +1,122 @@
+{
+  "scholar_name_zh": "陈露",
+  "scholar_name_en": "Lu Chen",
+  "resolved_author_ids": {
+    "dblp": [
+      "69/157-2"
+    ],
+    "openalex": [
+      "A5100605093",
+      "A5159954326",
+      "A5139072221"
+    ],
+    "s2": [
+      "1390833791"
+    ]
+  },
+  "excluded_homonyms": [
+    "A5100432103 研究者标识冲突，排除",
+    "A5100432071 研究者标识冲突，排除",
+    "A5100432061 研究者标识冲突，排除",
+    "A5100432093 研究者标识冲突，排除",
+    "A5100432116 研究者标识冲突，排除",
+    "A5100432094 研究者标识冲突，排除",
+    "A5100432063 研究者标识冲突，排除",
+    "A5101471992 研究者标识冲突，排除",
+    "A5100432108 研究者标识冲突，排除",
+    "A5100432120 研究者标识冲突，排除",
+    "A5100432109 研究者标识冲突，排除",
+    "A5100432090 研究者标识冲突，排除",
+    "A5100432107 研究者标识冲突，排除"
+  ],
+  "selection_policy_summary": "自主代表作遴选策略：先合并同一成果的预印本与正式会刊版本并过滤非研究条目，再综合双库被引规模、载体等级、目标学者署名顺位角色、调查主题契合度与三年研究阶段覆盖度自动排序遴选。",
+  "representative_works": [
+    {
+      "work_id": "W1",
+      "title": "Schema-Guided Multi-Domain Dialogue State Tracking with Graph Attention Neural Networks",
+      "year": 2020,
+      "venue": "AAAI",
+      "doi": "10.1609/aaai.v34i05.6250",
+      "arxiv_id": "",
+      "s2_paper_id": "713a4babdac190abb2fba619e449105b7f6f0fed",
+      "openalex_id": "W2998228050",
+      "citation_count_estimate": 175,
+      "selection_rationale": "自主遴选代表作，综合评分 247.1 分：2020 年发表于 AAAI，目标学者任第一作者，双库最高被引 175 次，代表 2018 至 2020 年阶段核心成果。",
+      "core_method_anchors": [
+        "Schema-Guided Multi-Domain Dialogue State Tracking",
+        "Schema-guided multi-domain dialogue State Tracker (SST)",
+        "graph attention matching network",
+        "recurrent graph attention network"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "chen",
+      "contribution_summary": "提出基于图注意力网络的模式引导多域对话状态追踪方法，在MultiWOZ基准上取得最优性能。",
+      "coauthors": [
+        "Boer Lv",
+        "Chi Wang",
+        "Su Zhu",
+        "Bowen Tan",
+        "Kai Yu"
+      ]
+    },
+    {
+      "work_id": "W2",
+      "title": "ShadowGNN: Graph Projection Neural Network for Text-to-SQL Parser",
+      "year": 2021,
+      "venue": "NAACL-HLT",
+      "doi": "10.18653/v1/2021.naacl-main.441",
+      "arxiv_id": "2104.04689",
+      "s2_paper_id": "c114db5f1c38cbe6797bc74ef98072cac71f6cc6",
+      "openalex_id": "W3170698273",
+      "citation_count_estimate": 80,
+      "selection_rationale": "自主遴选代表作，综合评分 183.1 分：2021 年发表于 NAACL-HLT，目标学者为第二作者，第一作者为 Zhi Chen，双库最高被引 80 次，代表 2021 至 2023 年阶段核心成果。",
+      "core_method_anchors": [
+        "ShadowGNN",
+        "Graph Projection Neural Network for Text-to-SQL Parser",
+        "graph projection neural network",
+        "relation-aware transformer",
+        "context-free grammar SQL decoder"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "chen",
+      "contribution_summary": "提出ShadowGNN架构，通过抽象模式图投影网络提升跨领域文本到SQL的泛化能力。",
+      "coauthors": [
+        "Zhi Chen",
+        "Yanbin Zhao",
+        "Ruisheng Cao",
+        "Zihan Xu",
+        "Su Zhu",
+        "Kai Yu"
+      ]
+    },
+    {
+      "work_id": "W3",
+      "title": "Neural Graph Matching Networks for Chinese Short Text Matching",
+      "year": 2020,
+      "venue": "ACL",
+      "doi": "10.18653/v1/2020.acl-main.547",
+      "arxiv_id": "",
+      "s2_paper_id": "a962bbddb77d0dbcf5da45b90bce96c1551f22fb",
+      "openalex_id": "W3035490055",
+      "citation_count_estimate": 65,
+      "selection_rationale": "自主遴选代表作，综合评分 163.4 分：2020 年发表于 ACL，目标学者任第一作者，双库最高被引 65 次，代表 2018 至 2020 年阶段核心成果。",
+      "core_method_anchors": [
+        "Neural Graph Matching Networks for Chinese Short Text Matching",
+        "neural graph matching networks",
+        "attentive graph matching mechanism",
+        "word lattice graph representation"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "chen",
+      "contribution_summary": "提出基于词格图与注意力图匹配的神经图匹配网络，解决中文分词歧义对短文本匹配的影响。",
+      "coauthors": [
+        "Yanbin Zhao",
+        "Boer Lyu",
+        "Lesheng Jin",
+        "Zhi Chen",
+        "Su Zhu",
+        "Kai Yu"
+      ]
+    }
+  ]
+}

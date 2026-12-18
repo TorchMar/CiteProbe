@@ -24,6 +24,8 @@ class SQLiteCache:
         self.db_path = Path(db_path)
         self.replay_only = replay_only
         self._lock = threading.Lock()
+        if replay_only:
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -46,6 +48,8 @@ class SQLiteCache:
             conn.close()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.replay_only:
+            return sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)
         return sqlite3.connect(str(self.db_path), timeout=30.0)
 
     @staticmethod
@@ -54,6 +58,8 @@ class SQLiteCache:
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def get(self, namespace: str, key: str) -> Any | None:
+        if self.replay_only and not self.db_path.is_file():
+            raise CacheMissInReplayError(f"Missing replay database: {self.db_path}")
         with self._lock:
             conn = self._connect()
             try:

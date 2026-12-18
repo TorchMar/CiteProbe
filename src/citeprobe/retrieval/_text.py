@@ -418,8 +418,13 @@ def parse_arxiv_html(
 
 def _column_order(blocks: list[tuple], width: float) -> list[tuple]:
     halfway = width / 2
-    left = lambda block: block[2] <= halfway + 4
-    right = lambda block: block[0] >= halfway - 4
+
+    def left(block):
+        return block[2] <= halfway + 4
+
+    def right(block):
+        return block[0] >= halfway - 4
+
     if sum(map(left, blocks)) < 2 or sum(map(right, blocks)) < 2:
         return blocks
     ordered, segment = [], []

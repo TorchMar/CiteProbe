@@ -1,0 +1,124 @@
+{
+  "scholar_name_zh": "王瑞",
+  "scholar_name_en": "Rui Wang",
+  "resolved_author_ids": {
+    "dblp": [
+      "w/RuiWang15"
+    ],
+    "openalex": [
+      "A5100431149",
+      "A5139648355"
+    ],
+    "s2": [
+      "108085542",
+      "2151039787"
+    ]
+  },
+  "excluded_homonyms": [
+    "A5100431408 研究者标识冲突，排除",
+    "A5100431254 研究者标识冲突，排除",
+    "A5166007918 分数 0，机构 无匹配，DBLP 作品 0 篇，核心合作者 无匹配；缺少交叉验证，排除",
+    "A5028153158 研究者标识冲突，排除",
+    "A5100431377 研究者标识冲突，排除",
+    "A5100431163 研究者标识冲突，排除",
+    "A5100431122 研究者标识冲突，排除",
+    "A5100431418 研究者标识冲突，排除",
+    "A5100431246 研究者标识冲突，排除",
+    "A5100431239 研究者标识冲突，排除",
+    "A5100431313 研究者标识冲突，排除",
+    "A5100431134 研究者标识冲突，排除",
+    "A5050430253 研究者标识冲突，排除",
+    "A5100649565 研究者标识冲突，排除",
+    "A5100431108 研究者标识冲突，排除"
+  ],
+  "selection_policy_summary": "自主代表作遴选策略：先合并同一成果的预印本与正式会刊版本并过滤非研究条目，再综合双库被引规模、载体等级、目标学者署名顺位角色、调查主题契合度与三年研究阶段覆盖度自动排序遴选。",
+  "representative_works": [
+    {
+      "work_id": "W1",
+      "title": "SG-Net: Syntax-Guided Machine Reading Comprehension",
+      "year": 2020,
+      "venue": "AAAI",
+      "doi": "10.1609/aaai.v34i05.6511",
+      "arxiv_id": "",
+      "s2_paper_id": "",
+      "openalex_id": "W2998665041",
+      "citation_count_estimate": 221,
+      "selection_rationale": "自主遴选代表作，综合评分 265.6 分：2020 年发表于 AAAI，目标学者为末位作者，第一作者为 Zhuosheng Zhang，双库最高被引 221 次，代表 2019 至 2021 年阶段核心成果。",
+      "core_method_anchors": [
+        "SG-Net",
+        "Syntax-Guided Machine Reading Comprehension",
+        "SDOI-SAN",
+        "syntax-guided self-attention",
+        "dual contextual architecture"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "zhang",
+      "contribution_summary": "提出语法引导的注意力机制，增强机器阅读理解中的语言建模能力。",
+      "coauthors": [
+        "Zhuosheng Zhang",
+        "Yuwei Wu",
+        "Junru Zhou",
+        "Sufeng Duan",
+        "Hai Zhao"
+      ]
+    },
+    {
+      "work_id": "W2",
+      "title": "Instance Weighting for Neural Machine Translation Domain Adaptation",
+      "year": 2017,
+      "venue": "EMNLP",
+      "doi": "10.18653/v1/d17-1155",
+      "arxiv_id": "",
+      "s2_paper_id": "c80725ad0c0cd06416f3c01a78b7c419359d3fe2",
+      "openalex_id": "W2756978580",
+      "citation_count_estimate": 160,
+      "selection_rationale": "自主遴选代表作，综合评分 239.5 分：2017 年发表于 EMNLP，目标学者任第一作者，双库最高被引 160 次，代表 2016 至 2018 年阶段核心成果。",
+      "core_method_anchors": [
+        "Instance Weighting for Neural Machine Translation Domain Adaptation",
+        "sentence weighting",
+        "domain weighting",
+        "dynamic weight learning strategy"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "wang",
+      "contribution_summary": "提出两种实例加权技术用于神经机器翻译领域自适应，显著提升翻译性能。",
+      "coauthors": [
+        "Masao Utiyama",
+        "Lemao Liu",
+        "Kehai Chen",
+        "Eiichiro Sumita"
+      ]
+    },
+    {
+      "work_id": "W3",
+      "title": "Exploring Human-Like Translation Strategy with Large Language Models",
+      "year": 2024,
+      "venue": "Trans. Assoc. Comput. Linguistics",
+      "doi": "10.1162/tacl_a_00642",
+      "arxiv_id": "2305.04118",
+      "s2_paper_id": "9702aa281204e7a692fb3ecc83981198426ff70d",
+      "openalex_id": "W4392616472",
+      "citation_count_estimate": 297,
+      "selection_rationale": "自主遴选代表作，综合评分 237.3 分：2024 年发表于 Trans. Assoc. Comput. Linguistics，共 9 名作者，目标学者署名第 6 位，第一作者为 Zhiwei He，双库最高被引 297 次，代表 2022 至 2024 年阶段核心成果。",
+      "core_method_anchors": [
+        "Exploring Human-Like Translation Strategy",
+        "MAPS framework",
+        "Multi-Aspect Prompting and Selection",
+        "quality estimation-based selection mechanism"
+      ],
+      "resource_anchors": [],
+      "first_author_surname": "he",
+      "contribution_summary": "提出MAPS框架，通过多方面的提示与选择模拟人类翻译过程，提升大语言模型的翻译质量。",
+      "coauthors": [
+        "Zhiwei He",
+        "Tian Liang",
+        "Wenxiang Jiao",
+        "Zhuosheng Zhang",
+        "Yujiu Yang",
+        "Zhaopeng Tu",
+        "Shuming Shi",
+        "Xing Wang"
+      ]
+    }
+  ]
+}
