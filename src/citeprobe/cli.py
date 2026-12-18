@@ -32,7 +32,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient, load_dotenv_if_exists
-from citeprobe.part_a.pipeline import run_part_a
+from citeprobe.retrieval.pipeline import run_part_a
 
 
 def _repo_root() -> Path:
@@ -146,8 +146,10 @@ def _ensure_writable_run_dir(target_dir: Path, root: Path) -> None:
 
 def _copy_ablation_results(source: Path, run_dir: Path, scholar_name_en: str) -> None:
     pending = {}
-    for filename, model in (("human_audit_diff.json", HumanAuditDiffResult),
-                            ("ablation_metrics.json", AblationBenchmarkResult)):
+    for filename, model in (
+        ("human_audit_diff.json", HumanAuditDiffResult),
+        ("ablation_metrics.json", AblationBenchmarkResult),
+    ):
         path, target = source / filename, run_dir / filename
         if target.is_symlink() or path.is_symlink():
             raise ValueError(f"Refusing symlink for ablation artifact: {filename}")
@@ -178,8 +180,13 @@ def _execute_pipeline(
 
     if args.part in ("all", "a"):
         part_a_dir = run_dir / "part_a"
-        part_a_paths = run_part_a(config=config, out_dir=part_a_dir, cache=cache, llm=llm,
-                                  selection_from=getattr(args, "selection_from", None))
+        part_a_paths = run_part_a(
+            config=config,
+            out_dir=part_a_dir,
+            cache=cache,
+            llm=llm,
+            selection_from=getattr(args, "selection_from", None),
+        )
         print(f"[OK] Part A completed -> {part_a_dir}")
         for name, p in part_a_paths.items():
             print(f"     - {name}: {p}")
@@ -187,7 +194,7 @@ def _execute_pipeline(
         part_a_dir = Path(args.from_dir)
 
     if args.part in ("all", "b"):
-        from citeprobe.part_b.pipeline import run_part_b
+        from citeprobe.verification.pipeline import run_part_b
 
         part_b_paths = run_part_b(
             config=config,
@@ -295,7 +302,7 @@ def cmd_survey(args: argparse.Namespace) -> int:
 
 def cmd_audit_ablation(args: argparse.Namespace) -> int:
     try:
-        from citeprobe.part_a.ablation_benchmark import run_audit_and_ablation
+        from citeprobe.evaluation.ablation_benchmark import run_audit_and_ablation
     except ImportError as exc:
         print(
             "[ERROR] Stage 3 ablation_benchmark module is not available yet "
@@ -326,7 +333,7 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     root = _repo_root()
     out_dir = Path(args.out_dir)
     _ensure_writable_run_dir(out_dir, root)
-    from citeprobe.part_a.release_checker import run_release_check
+    from citeprobe.evaluation.release_checker import run_release_check
 
     cfg = load_scholar_config(args.config)
     smoke_run_dir = Path(args.smoke_run_dir) if args.smoke_run_dir else None
@@ -339,7 +346,8 @@ def cmd_check_release(args: argparse.Namespace) -> int:
         cache=Path(args.cache_db),
         final_delivery=args.final,
         smoke_cache_db=args.smoke_cache_db,
-        selection_from=args.selection_from, smoke_selection_from=args.smoke_selection_from,
+        selection_from=args.selection_from,
+        smoke_selection_from=args.smoke_selection_from,
         smoke_config=smoke_cfg,
         smoke_run_dir=smoke_run_dir,
         verify_replay=bool(args.verify_replay),
@@ -375,7 +383,8 @@ def add_release_arguments(p_release: argparse.ArgumentParser, *, require_output:
         help="Optional read-only path to cross-scholar smoke run outputs.",
     )
     p_release.add_argument(
-        "--out-dir", required=require_output,
+        "--out-dir",
+        required=require_output,
         default=str(root / "runs" / "stage4_release_check_raw"),
         help="Output directory for release_check_report.json and release_check_summary.md.",
     )
@@ -389,9 +398,15 @@ def add_release_arguments(p_release: argparse.ArgumentParser, *, require_output:
         action="store_true",
         help="Also verify zero-network offline replay consistency against SQLite cache.",
     )
-    p_release.add_argument("--final", action="store_true", help="Require both runs and offline replay for final delivery.")
-    p_release.add_argument("--selection-from", type=Path, help="Archived selection for the main fixed-work replay.")
-    p_release.add_argument("--smoke-selection-from", type=Path, help="Archived selection for the second fixed-work replay.")
+    p_release.add_argument(
+        "--final", action="store_true", help="Require both runs and offline replay for final delivery."
+    )
+    p_release.add_argument(
+        "--selection-from", type=Path, help="Archived selection for the main fixed-work replay."
+    )
+    p_release.add_argument(
+        "--smoke-selection-from", type=Path, help="Archived selection for the second fixed-work replay."
+    )
     p_release.add_argument("--smoke-cache-db", type=Path, help="Optional separate cache for the smoke run.")
 
 
@@ -403,21 +418,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_env = sub.add_parser("check-env", help="Verify Python deps, SQLite cache, and Zhiyuan-1 LLM connectivity.")
+    p_env = sub.add_parser(
+        "check-env", help="Verify Python deps, SQLite cache, and Zhiyuan-1 LLM connectivity."
+    )
     p_env.set_defaults(func=cmd_check_env)
 
-    p_fix = sub.add_parser("verify-fixtures", help="Validate YAML configs, fellows seed, and golden mvp_mock.")
+    p_fix = sub.add_parser(
+        "verify-fixtures", help="Validate YAML configs, fellows seed, and golden mvp_mock."
+    )
     p_fix.set_defaults(func=cmd_verify_fixtures)
 
     p_run = sub.add_parser("run", help="Run Part A, Part B, or the full end-to-end CiteProbe pipeline.")
-    p_run.add_argument("--config", required=True, help="Path to scholar YAML config (e.g., configs/wang_rui_mvp.yaml).")
-    p_run.add_argument("--part", choices=["all", "a", "b"], default="all", help="Which pipeline stage to execute.")
-    p_run.add_argument("--from-dir", default="", help="Input directory for --part b (e.g., tests/fixtures/mvp_mock).")
-    p_run.add_argument("--ablation-dir", default="", help="Optional audit-ablation results for --part b or all.")
+    p_run.add_argument(
+        "--config", required=True, help="Path to scholar YAML config (e.g., configs/wang_rui_mvp.yaml)."
+    )
+    p_run.add_argument(
+        "--part", choices=["all", "a", "b"], default="all", help="Which pipeline stage to execute."
+    )
+    p_run.add_argument(
+        "--from-dir", default="", help="Input directory for --part b (e.g., tests/fixtures/mvp_mock)."
+    )
+    p_run.add_argument(
+        "--ablation-dir", default="", help="Optional audit-ablation results for --part b or all."
+    )
     p_run.add_argument("--run-id", default="", help="Optional run identifier for runs/<run_id>_raw.")
-    p_run.add_argument("--out-root", default=str(root / "runs"), help="Root directory for frozen raw run outputs.")
-    p_run.add_argument("--selection-from", type=Path, help="Fixed-work control: reuse archived representative_works.json with autonomous sampling.")
-    p_run.add_argument("--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path.")
+    p_run.add_argument(
+        "--out-root", default=str(root / "runs"), help="Root directory for frozen raw run outputs."
+    )
+    p_run.add_argument(
+        "--selection-from",
+        type=Path,
+        help="Fixed-work control: reuse archived representative_works.json with autonomous sampling.",
+    )
+    p_run.add_argument(
+        "--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path."
+    )
     p_run.add_argument(
         "--fellows-snapshot",
         default=str(root / "data" / "fellows_snapshot_seed.json"),
@@ -435,7 +470,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run an autonomous zero-pinned-works scholar impact survey directly from scholar clues and scope.",
     )
     p_survey.add_argument("--name-en", required=True, help="Scholar English name (e.g., 'Lu Chen').")
-    p_survey.add_argument("--name-zh", default="", help="Optional scholar Chinese name (defaults to --name-en).")
+    p_survey.add_argument(
+        "--name-zh", default="", help="Optional scholar Chinese name (defaults to --name-en)."
+    )
     p_survey.add_argument(
         "--affiliation",
         action="append",
@@ -446,25 +483,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_survey.add_argument("--homepage", default="", help="Optional scholar or lab homepage URL.")
     p_survey.add_argument("--dblp-pid", default="", help="Optional DBLP PID (auto-discovered if omitted).")
     p_survey.add_argument("--gscholar-id", default="", help="Optional Google Scholar ID.")
-    p_survey.add_argument("--coauthor", action="append", default=[], help="Optional core co-author clue (repeatable).")
-    p_survey.add_argument("--years", default="2016-2026", help="Survey year range START-END (default: 2016-2026).")
-    p_survey.add_argument("--works", type=int, default=3, help="Max representative works to auto-select (default: 3).")
-    p_survey.add_argument("--citing-per-work", type=int, default=6, help="Average citing budget per work. Autonomous allocation caps each work at 1.5 times this budget (default: 6).")
-    p_survey.add_argument("--focus", action="append", default=[], help="Optional survey focus question (repeatable).")
-    p_survey.add_argument("--watchlist", action="append", default=[], help="Optional watchlist scholar (repeatable).")
+    p_survey.add_argument(
+        "--coauthor", action="append", default=[], help="Optional core co-author clue (repeatable)."
+    )
+    p_survey.add_argument(
+        "--years", default="2016-2026", help="Survey year range START-END (default: 2016-2026)."
+    )
+    p_survey.add_argument(
+        "--works", type=int, default=3, help="Max representative works to auto-select (default: 3)."
+    )
+    p_survey.add_argument(
+        "--citing-per-work",
+        type=int,
+        default=6,
+        help="Average citing budget per work. Autonomous allocation caps each work at 1.5 times this budget (default: 6).",
+    )
+    p_survey.add_argument(
+        "--focus", action="append", default=[], help="Optional survey focus question (repeatable)."
+    )
+    p_survey.add_argument(
+        "--watchlist", action="append", default=[], help="Optional watchlist scholar (repeatable)."
+    )
     p_survey.add_argument("--max-llm-calls", type=int, default=0, help="Optional LLM call budget override.")
-    p_survey.add_argument("--max-http-requests", type=int, default=0, help="Optional HTTP request budget override.")
-    p_survey.add_argument("--part", choices=["all", "a", "b"], default="all", help="Pipeline stage to execute.")
+    p_survey.add_argument(
+        "--max-http-requests", type=int, default=0, help="Optional HTTP request budget override."
+    )
+    p_survey.add_argument(
+        "--part", choices=["all", "a", "b"], default="all", help="Pipeline stage to execute."
+    )
     p_survey.add_argument("--from-dir", default="", help="Input directory when --part b is used.")
     p_survey.add_argument("--run-id", default="", help="Optional run identifier for runs/<run_id>_raw.")
     p_survey.add_argument("--out-root", default=str(root / "runs"), help="Root directory for run outputs.")
-    p_survey.add_argument("--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path.")
+    p_survey.add_argument(
+        "--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path."
+    )
     p_survey.add_argument(
         "--fellows-snapshot",
         default=str(root / "data" / "fellows_snapshot_seed.json"),
         help="Path to static high-prestige scholar snapshot JSON.",
     )
-    p_survey.add_argument("--replay-from-cache", action="store_true", help="Strict offline cache replay mode.")
+    p_survey.add_argument(
+        "--replay-from-cache", action="store_true", help="Strict offline cache replay mode."
+    )
     p_survey.set_defaults(func=cmd_survey)
 
     p_ablation = sub.add_parser(

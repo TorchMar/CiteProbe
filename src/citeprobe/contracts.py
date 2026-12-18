@@ -6,7 +6,7 @@ All inter-module JSON/JSONL artifacts must validate cleanly against these models
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Literal, TypeVar
@@ -69,8 +69,7 @@ class DisambiguationIds(BaseModel):
 
     def present_count(self) -> int:
         return sum(
-            bool(v.strip())
-            for v in (self.dblp_pid, self.orcid, self.google_scholar_id, self.homepage_url)
+            bool(v.strip()) for v in (self.dblp_pid, self.orcid, self.google_scholar_id, self.homepage_url)
         )
 
 
@@ -120,7 +119,7 @@ class ScholarConfig(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _check_year_range(self) -> "ScholarConfig":
+    def _check_year_range(self) -> ScholarConfig:
         if self.year_range[0] > self.year_range[1]:
             raise ValueError(f"Invalid year_range: {self.year_range}")
         affil_count = sum(bool(a.strip()) for a in self.affiliation_history)
@@ -231,7 +230,7 @@ class CitingCandidate(BaseModel):
     sampling_reason: str = ""
 
     @model_validator(mode="after")
-    def _check_forward_direction(self) -> "CitingCandidate":
+    def _check_forward_direction(self) -> CitingCandidate:
         # Allow citing preprint published at most 1 year earlier only if target was an earlier arXiv preprint.
         if self.year < self.target_work_year - 1:
             raise ValueError(
@@ -249,7 +248,7 @@ class WorkFunnelInit(BaseModel):
     skipped_by_budget: int = Field(ge=0)
 
     @model_validator(mode="after")
-    def _check_funnel_math(self) -> "WorkFunnelInit":
+    def _check_funnel_math(self) -> WorkFunnelInit:
         if self.raw_citation_records < self.deduplicated_total:
             raise ValueError(
                 f"raw_citation_records ({self.raw_citation_records}) must be >= "
@@ -311,7 +310,7 @@ class ParsedCitationDoc(BaseModel):
     fallback_notes: str = ""
 
     @model_validator(mode="after")
-    def _check_fulltext_consistency(self) -> "ParsedCitationDoc":
+    def _check_fulltext_consistency(self) -> ParsedCitationDoc:
         if not self.has_fulltext and self.version_read.source_tier != "L4_none":
             raise ValueError("has_fulltext=False must use source_tier='L4_none'.")
         if self.has_fulltext and not self.paragraphs:
@@ -353,7 +352,7 @@ class NotableAuthor(BaseModel):
     team_phrasing_required: bool = True
 
     @model_validator(mode="after")
-    def _check_restraint_and_url(self) -> "NotableAuthor":
+    def _check_restraint_and_url(self) -> NotableAuthor:
         if not self.verification_url.strip().startswith(("http://", "https://")):
             raise ValueError(f"NotableAuthor {self.name} requires a valid http(s) verification_url.")
         if self.author_role != AuthorRole.sole and not self.team_phrasing_required:
@@ -385,14 +384,16 @@ class EvidenceRecord(BaseModel):
     linked_trace_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _check_orthogonal_status_and_inclusion(self) -> "EvidenceRecord":
+    def _check_orthogonal_status_and_inclusion(self) -> EvidenceRecord:
         if self.verification_status == VerificationStatus.Unverified_No_FullText:
             if self.citation_category != CitationCategory.Unknown_No_FullText:
                 raise ValueError(
                     "R4 violation: Unverified_No_FullText must pair with citation_category=Unknown_No_FullText."
                 )
             if self.included_in_positive_impact:
-                raise ValueError("R4 violation: Unverified_No_FullText cannot be included_in_positive_impact.")
+                raise ValueError(
+                    "R4 violation: Unverified_No_FullText cannot be included_in_positive_impact."
+                )
         else:
             if self.citation_category == CitationCategory.Unknown_No_FullText:
                 raise ValueError(
@@ -409,7 +410,7 @@ class EvidenceRecord(BaseModel):
 
 class DecisionTraceEvent(BaseModel):
     trace_id: str = Field(description="Unique trace ID, e.g., TR-001")
-    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     target_work_id: str
     citing_work_id: str = ""
     trigger_code: TriggerCode
@@ -452,11 +453,7 @@ class WorkCoverageBreakdown(BaseModel):
                 f"[{self.target_work_id}] deduplicated_total ({self.deduplicated_total}) != "
                 f"selected_for_fulltext ({self.selected_for_fulltext}) + skipped_by_budget ({self.skipped_by_budget})."
             )
-        pos_sum = (
-            self.method_adoption_count
-            + self.method_extension_count
-            + self.positive_eval_only_count
-        )
+        pos_sum = self.method_adoption_count + self.method_extension_count + self.positive_eval_only_count
         if self.positive_impact_count != pos_sum:
             raise ValueError(
                 f"[{self.target_work_id}] positive_impact_count ({self.positive_impact_count}) != "
@@ -476,20 +473,22 @@ class WorkCoverageBreakdown(BaseModel):
             )
 
     @model_validator(mode="after")
-    def _enforce_conservation(self) -> "WorkCoverageBreakdown":
+    def _enforce_conservation(self) -> WorkCoverageBreakdown:
         self.validate_conservation()
         return self
 
 
 class CoverageStats(BaseModel):
-    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     scholar_name_zh: str
     scholar_name_en: str
     per_work: list[WorkCoverageBreakdown] = Field(min_length=1)
 
 
 class AuditViolation(BaseModel):
-    rule_id: str = Field(description="Rule code, e.g., AUD-TAG, AUD-QUOTE, AUD-HYPE, AUD-COAUTHOR, AUD-RESOURCE")
+    rule_id: str = Field(
+        description="Rule code, e.g., AUD-TAG, AUD-QUOTE, AUD-HYPE, AUD-COAUTHOR, AUD-RESOURCE"
+    )
     severity: Literal["error", "warning"]
     location: str
     message: str
@@ -532,14 +531,14 @@ class EcosystemArtifactRecord(BaseModel):
     note: str = ""
 
     @model_validator(mode="after")
-    def _check_url(self) -> "EcosystemArtifactRecord":
+    def _check_url(self) -> EcosystemArtifactRecord:
         if not self.url.strip().startswith(("http://", "https://")):
             raise ValueError(f"EcosystemArtifactRecord {self.artifact_id} requires a valid http(s) url.")
         return self
 
 
 class EcosystemImpactResult(BaseModel):
-    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     scholar_name_zh: str
     scholar_name_en: str
     isolation_statement: str = "开源项目与数据集社区指标独立呈现，不计入学术论文正文正向施引篇数。"
@@ -572,7 +571,7 @@ class HumanAuditItem(BaseModel):
     audit_notes: str = Field(min_length=5)
 
     @model_validator(mode="after")
-    def _check_match_consistency(self) -> "HumanAuditItem":
+    def _check_match_consistency(self) -> HumanAuditItem:
         expected_match = self.system_category == self.human_gold_category
         if self.category_match != expected_match:
             raise ValueError(
@@ -587,7 +586,7 @@ class HumanAuditItem(BaseModel):
 
 
 class HumanAuditDiffResult(BaseModel):
-    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     source_run_id: str = "final_raw"
     sampled_count: int = Field(ge=35)
     exact_category_matches: int = Field(ge=0)
@@ -598,7 +597,7 @@ class HumanAuditDiffResult(BaseModel):
     items: list[HumanAuditItem] = Field(min_length=35)
 
     @model_validator(mode="after")
-    def _check_counts(self) -> "HumanAuditDiffResult":
+    def _check_counts(self) -> HumanAuditDiffResult:
         if self.sampled_count != len(self.items):
             raise ValueError(
                 f"sampled_count ({self.sampled_count}) must equal len(items) ({len(self.items)})."
@@ -630,7 +629,7 @@ class AblationSystemMetrics(BaseModel):
 
 
 class AblationBenchmarkResult(BaseModel):
-    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    generated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     benchmark_sample_size: int = Field(ge=35)
     systems: list[AblationSystemMetrics] = Field(min_length=3)
     key_findings: list[str] = Field(min_length=1)
@@ -651,7 +650,7 @@ class ReleaseCheckItem(BaseModel):
 
 class ReleaseCheckResult(BaseModel):
     passed: bool
-    checked_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    checked_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     target_runs: list[str] = Field(default_factory=list)
     checks: list[ReleaseCheckItem] = Field(default_factory=list)
     blocking_failures: list[str] = Field(default_factory=list)

@@ -5,12 +5,28 @@ import unicodedata
 from urllib.parse import unquote, urlsplit
 
 BENCHMARKS = (
-    "Spider", "WikiSQL", "CoSQL", "SParC", "SQuAD", "SQuAD 2.0", "GLUE", "SuperGLUE",
-    "MultiWOZ", "MMLU", "GSM8K", "HumanEval", "MultiNLI", "SNLI", "RACE",
-    "CNN/DailyMail", "XSum", "WMT14", "WMT22",
+    "Spider",
+    "WikiSQL",
+    "CoSQL",
+    "SParC",
+    "SQuAD",
+    "SQuAD 2.0",
+    "GLUE",
+    "SuperGLUE",
+    "MultiWOZ",
+    "MMLU",
+    "GSM8K",
+    "HumanEval",
+    "MultiNLI",
+    "SNLI",
+    "RACE",
+    "CNN/DailyMail",
+    "XSum",
+    "WMT14",
+    "WMT22",
 )
 
-_DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
+_DOI = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
 _ARXIV = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v\d+)?"
 
 
@@ -30,9 +46,24 @@ def citation_surname(name: str) -> str:
 
 
 def specific_resource(value: str) -> bool:
-    return len(value.strip()) >= 4 and (len(value.split()) >= 2 or bool(re.search(r"[A-Z0-9]", value))) and (
-        normalized_text(value) not in {"dataset", "datasets", "benchmark", "codebase", "corpus", "test set",
-                                       "training data", "test data", "evaluation data", "source code"}
+    return (
+        len(value.strip()) >= 4
+        and (len(value.split()) >= 2 or bool(re.search(r"[A-Z0-9]", value)))
+        and (
+            normalized_text(value)
+            not in {
+                "dataset",
+                "datasets",
+                "benchmark",
+                "codebase",
+                "corpus",
+                "test set",
+                "training data",
+                "test data",
+                "evaluation data",
+                "source code",
+            }
+        )
     )
 
 
@@ -64,8 +95,14 @@ def arxiv_id(value: str | None, *, versioned: bool = False) -> str:
             parsed = urlsplit(value)
         except ValueError:
             return ""
-        if parsed.hostname not in {"arxiv.org", "export.arxiv.org", "www.arxiv.org",
-                                   "ar5iv.labs.arxiv.org", "ar5iv.org", "doi.org"}:
+        if parsed.hostname not in {
+            "arxiv.org",
+            "export.arxiv.org",
+            "www.arxiv.org",
+            "ar5iv.labs.arxiv.org",
+            "ar5iv.org",
+            "doi.org",
+        }:
             return ""
         value = re.sub(r"^/(?:abs|pdf|html)/", "", parsed.path).removesuffix(".pdf")
         value = value.removeprefix("/10.48550/arxiv.")

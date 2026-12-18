@@ -1,5 +1,5 @@
-"""Part B evidence verification and reporting, maintained by GPT for stage three."""
+"""Compatibility entry point for part_b."""
 
-from citeprobe.part_b.pipeline import run_part_b
+from citeprobe.verification.pipeline import run_part_b
 
 __all__ = ["run_part_b"]

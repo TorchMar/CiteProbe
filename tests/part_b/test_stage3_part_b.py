@@ -23,13 +23,13 @@ from citeprobe.contracts import (
 )
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.part_b import run_part_b
-from citeprobe.part_b.auditor_and_reporter import (
+from citeprobe.reporting.auditor_and_reporter import (
     RestraintAuditor,
     _compute_coverage_stats,
     _detect_coauthor_overlap,
     _render_html,
 )
-from citeprobe.part_b.dashboard import detect_coauthor_overlap, ecosystem_markdown
+from citeprobe.reporting.dashboard import detect_coauthor_overlap, ecosystem_markdown
 
 try:
     from part_b.test_part_b_unit import (
@@ -95,12 +95,15 @@ class StageThreeDashboardTests(unittest.TestCase):
         self.assertIn("SAMPLE AUTHOR", page)
         self.assertIn("url(data:image/png;base64,", page)
         self.assertNotIn("url(ginkgo.png)", page)
-        state = json.loads(page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0])
+        state = json.loads(
+            page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0]
+        )
         self.assertEqual(len(state["records"]), len(records))
         self.assertEqual(state["works"][0]["title"], selection.representative_works[0].title)
-        self.assertEqual(state["breakdowns"][0]["fulltext_count"], sum(
-            corpus.get_doc(r.citing_work_id).has_fulltext for r in records
-        ))
+        self.assertEqual(
+            state["breakdowns"][0]["fulltext_count"],
+            sum(corpus.get_doc(r.citing_work_id).has_fulltext for r in records),
+        )
         for optional in ("review", "eco", "bench", "audit"):
             self.assertIsNone(state[optional])
 
@@ -110,8 +113,7 @@ class StageThreeDashboardTests(unittest.TestCase):
         multi_selection = selection.model_copy(
             update={
                 "representative_works": [
-                    w1.model_copy(update={"work_id": f"W{i}", "year": 2020 + i})
-                    for i in range(1, 5)
+                    w1.model_copy(update={"work_id": f"W{i}", "year": 2020 + i}) for i in range(1, 5)
                 ]
             }
         )
@@ -177,7 +179,9 @@ class StageThreeDashboardTests(unittest.TestCase):
         )
         ctxs = state["records"][0]["contexts"]
         para_indices = [p["para_idx"] for p in ctxs[0]["paragraphs"]]
-        self.assertEqual(len(para_indices), len(set(para_indices)), "Overlapping neighbor paragraphs must be deduplicated")
+        self.assertEqual(
+            len(para_indices), len(set(para_indices)), "Overlapping neighbor paragraphs must be deduplicated"
+        )
         self.assertTrue(
             any(
                 "Fallback quote without paragraph index." in fq["quote_html"]
@@ -214,9 +218,7 @@ class StageThreeDashboardTests(unittest.TestCase):
             page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0]
         )
         t2_record_ids = {
-            t.citing_work_id
-            for t in traces
-            if t.trigger_code == TriggerCode.T2_Context_Expansion
+            t.citing_work_id for t in traces if t.trigger_code == TriggerCode.T2_Context_Expansion
         }
         for rec_view in state["records"]:
             self.assertEqual(
@@ -276,7 +278,11 @@ class StageThreeDashboardTests(unittest.TestCase):
 
         auditor = RestraintAuditor(corpus)
         ecosystem = read_json_model(MOCK_DIR / "ecosystem_impact.json", EcosystemImpactResult)
-        for bad_snippet in ("GitHub Stars 的增长 [ECO-01]。", "代码仓库 Alsace08/SumCoT 社区火热。", "GitHub星标超过千数。"):
+        for bad_snippet in (
+            "GitHub Stars 的增长 [ECO-01]。",
+            "代码仓库 Alsace08/SumCoT 社区火热。",
+            "GitHub星标超过千数。",
+        ):
             contaminated = f"### W1 Test\n#### 正向实质学术影响核查结论\n{bad_snippet}"
             violations = auditor.audit(contaminated, [], ecosystem)
             self.assertEqual(
@@ -368,8 +374,12 @@ class StageThreeDashboardTests(unittest.TestCase):
         ablation = AblationBenchmarkResult(
             benchmark_sample_size=35,
             systems=[
-                sys_metric.model_copy(update={"system_id": "direct_llm_qa", "system_label_zh": "大模型直接问答"}),
-                sys_metric.model_copy(update={"system_id": "s2_snippet_only", "system_label_zh": "仅文献索引短句"}),
+                sys_metric.model_copy(
+                    update={"system_id": "direct_llm_qa", "system_label_zh": "大模型直接问答"}
+                ),
+                sys_metric.model_copy(
+                    update={"system_id": "s2_snippet_only", "system_label_zh": "仅文献索引短句"}
+                ),
                 sys_metric,
             ],
             key_findings=["完整系统显著优于无全文基线。"],
@@ -379,14 +389,17 @@ class StageThreeDashboardTests(unittest.TestCase):
         self.assertNotIn("None_Match", extension)
         self.assertNotIn("Survey_Exposition_Overreach", extension)
         # Verify GFM table rows are contiguous without blank lines inside tables
-        self.assertIsNotNone(
-            re.search(r"\| 项目 \| 平台 \|[^\n]*\n\|[-|]+\|\n\| ECO-01 ", extension)
-        )
+        self.assertIsNotNone(re.search(r"\| 项目 \| 平台 \|[^\n]*\n\|[-|]+\|\n\| ECO-01 ", extension))
         self.assertIsNotNone(
             re.search(r"\| 系统方案 \| 评估样本数 \|[^\n]*\n\|[-|]+\|\n\| 大模型直接问答 ", extension)
         )
         # Verify tightened _audit_cn_paren catches 2-char acronyms and underscores
-        for bad_cn_paren in ("人工智能（AI）", "共同作者边界（R3）", "字段（team_phrasing_required）", "术语（ English ）"):
+        for bad_cn_paren in (
+            "人工智能（AI）",
+            "共同作者边界（R3）",
+            "字段（team_phrasing_required）",
+            "术语（ English ）",
+        ):
             self.assertEqual(len(auditor._audit_cn_paren(bad_cn_paren)), 1, bad_cn_paren)
 
 

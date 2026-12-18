@@ -31,17 +31,34 @@ _LIMITERS = {
     "huggingface": RateLimiter(0.3),
 }
 _RETRYABLE = {0, 429, 500, 502, 503, 504}
-_SERVICE_HOSTS = {"s2": {"api.semanticscholar.org"}, "openalex": {"api.openalex.org"},
-                  "dblp": {"dblp.org", "sparql.dblp.org"}, "github": {"api.github.com"},
-                  "huggingface": {"huggingface.co"}}
+_SERVICE_HOSTS = {
+    "s2": {"api.semanticscholar.org"},
+    "openalex": {"api.openalex.org"},
+    "dblp": {"dblp.org", "sparql.dblp.org"},
+    "github": {"api.github.com"},
+    "huggingface": {"huggingface.co"},
+}
 _ECOSYSTEM_TOKENS = {"github": "GITHUB_TOKEN", "huggingface": "HF_TOKEN"}
 _PUBLIC_SOURCES = {"arxiv", "public"}
 _ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "ar5iv.labs.arxiv.org", "ar5iv.org", "export.arxiv.org"}
 _REDIRECTS = {301, 302, 303, 307, 308}
 _BODY_LIMIT = 32 * 1024 * 1024
 _DATA_LIMIT = 16 * 1024 * 1024
-_SENSITIVE_QUERY = {"api-key", "apikey", "key", "token", "access-token", "auth", "authorization",
-                    "signature", "sig", "credential", "session", "sessionid", "password"}
+_SENSITIVE_QUERY = {
+    "api-key",
+    "apikey",
+    "key",
+    "token",
+    "access-token",
+    "auth",
+    "authorization",
+    "signature",
+    "sig",
+    "credential",
+    "session",
+    "sessionid",
+    "password",
+}
 _NAT64 = tuple(map(ipaddress.ip_network, ("64:ff9b::/96", "64:ff9b:1::/48")))
 
 
@@ -77,7 +94,7 @@ def safe_source_url(value: str, *, reject_signed: bool = False) -> str:
     """Keep clickable public provenance without credentials or signed queries."""
     if (url := _http_url(value)) is None or not _public_host(url.host):
         return ""
-    keys = {key.lower().replace("_", "-") for key in url.params.keys()}
+    keys = {key.lower().replace("_", "-") for key in url.params}
     if keys & _SENSITIVE_QUERY or any(key.startswith(("x-amz-", "x-goog-")) for key in keys):
         if reject_signed:
             return ""
@@ -90,8 +107,10 @@ def _public_destination(url: httpx.URL) -> httpx.URL | None:
     if url.port not in {None, port} or not _public_host(url.host):
         return None
     try:
-        addresses = {ipaddress.ip_address(info[4][0]) for info in
-                     socket.getaddrinfo(url.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM)}
+        addresses = {
+            ipaddress.ip_address(info[4][0])
+            for info in socket.getaddrinfo(url.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM)
+        }
     except (OSError, ValueError):
         return None
     if not addresses or not all(map(_is_public_ip, addresses)):
@@ -175,8 +194,15 @@ class PublicHTTP:
     def post_pdf(self, url: str, pdf: bytes) -> Download:
         return self._request("grobid", url, None, pdf=pdf)
 
-    def _request(self, source: str, url: str, params: dict | None,
-                 *, json_body: dict | None = None, pdf: bytes | None = None) -> Download:
+    def _request(
+        self,
+        source: str,
+        url: str,
+        params: dict | None,
+        *,
+        json_body: dict | None = None,
+        pdf: bytes | None = None,
+    ) -> Download:
         parsed = _http_url(url)
         if parsed is None or not self._allowed_origin(source, parsed):
             return Download("", 0)
@@ -200,16 +226,20 @@ class PublicHTTP:
             if self.remaining <= 0 or self._budget_denied(budget_namespace, key):
                 raise FetchError(budget_error) from None
             raise
-        retryable = _RETRYABLE | {401, 403} if source in {"s2", "openalex", "github", "huggingface"} else _RETRYABLE
+        retryable = (
+            _RETRYABLE | {401, 403} if source in {"s2", "openalex", "github", "huggingface"} else _RETRYABLE
+        )
         if cached is not None:
             if cached["status"] not in retryable:
-                return Download(cached["url"], cached["status"], cached["content_type"],
-                                base64.b64decode(cached["body"]))
+                return Download(
+                    cached["url"], cached["status"], cached["content_type"], base64.b64decode(cached["body"])
+                )
             if self.cache.replay_only:
                 if self._budget_denied(budget_namespace, key):
                     raise FetchError(budget_error)
-                return Download(cached["url"], cached["status"], cached["content_type"],
-                                base64.b64decode(cached["body"]))
+                return Download(
+                    cached["url"], cached["status"], cached["content_type"], base64.b64decode(cached["body"])
+                )
 
         headers = {"User-Agent": "CiteProbe/1.0 (SJTU CS4314 academic citation analysis)"}
         if parsed.host == "sparql.dblp.org":
@@ -229,8 +259,7 @@ class PublicHTTP:
                 headers["Authorization"] = f"Bearer {ecosystem_token}"
 
         attempts = 4 if source == "s2" else 1
-        options = {"headers": headers, "timeout": 25 if source == "grobid" else 12,
-                   "follow_redirects": False}
+        options = {"headers": headers, "timeout": 25 if source == "grobid" else 12, "follow_redirects": False}
         method = "POST" if json_body is not None or pdf is not None else "GET"
         if json_body is not None:
             options["json"] = json_body
@@ -246,15 +275,25 @@ class PublicHTTP:
                 raise
             if result.status != 429 or attempt == attempts - 1:
                 break
-            time.sleep(max(2 ** attempt, min(30, int(delay)) if delay.isascii() and delay.isdecimal()
-                                           and len(delay) <= 6 else 0))
+            time.sleep(
+                max(
+                    2**attempt,
+                    min(30, int(delay)) if delay.isascii() and delay.isdecimal() and len(delay) <= 6 else 0,
+                )
+            )
 
         if source in _ECOSYSTEM_TOKENS:
             result = _public_ecosystem_download(result, ecosystem_token)
-        self.cache.set(namespace, key, {
-            "url": result.url, "status": result.status, "content_type": result.content_type,
-            "body": base64.b64encode(result.body).decode("ascii"),
-        })
+        self.cache.set(
+            namespace,
+            key,
+            {
+                "url": result.url,
+                "status": result.status,
+                "content_type": result.content_type,
+                "body": base64.b64encode(result.body).decode("ascii"),
+            },
+        )
         if result.status in retryable and self._budget_denied(budget_namespace, key):
             self.cache.set(budget_namespace, key, False)
         return result
@@ -292,27 +331,48 @@ class PublicHTTP:
                         host = url.raw_host.decode("ascii")
                         headers = {**headers, "Host": f"[{host}]" if ":" in host else host}
                         extensions = {"sni_hostname": host}
-                client = _document_client(url, proxy) if public else httpx.Client(trust_env=source != "grobid")
-                with client, client.stream(method, destination, **{**options, "headers": headers},
-                                           extensions=extensions) as response:
+                client = (
+                    _document_client(url, proxy) if public else httpx.Client(trust_env=source != "grobid")
+                )
+                with (
+                    client,
+                    client.stream(
+                        method, destination, **{**options, "headers": headers}, extensions=extensions
+                    ) as response,
+                ):
                     status = response.status_code
                     location = response.headers.get("location")
                     if status in _REDIRECTS and location and method == "GET" and source != "grobid":
                         if len(location) > 8192 or "\\" in location:
                             break
                         following = _http_url(str(url.join(location)))
-                        if (following is None or not self._allowed_origin(source, following)
-                                or (not public and (url.host != following.host
-                                                    or url.scheme == "https" and following.scheme != "https"))):
+                        if (
+                            following is None
+                            or not self._allowed_origin(source, following)
+                            or (
+                                not public
+                                and (
+                                    url.host != following.host
+                                    or url.scheme == "https"
+                                    and following.scheme != "https"
+                                )
+                            )
+                        ):
                             break
                         url = following
                         continue
                     content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-                    limit = _BODY_LIMIT if public and content_type in {"application/pdf", "application/x-pdf"} else _DATA_LIMIT
+                    limit = (
+                        _BODY_LIMIT
+                        if public and content_type in {"application/pdf", "application/x-pdf"}
+                        else _DATA_LIMIT
+                    )
                     body = self._read_body(response, limit) if status == 200 else b""
                     if body is None:
                         break
-                    return Download(final_url, status, content_type, body), response.headers.get("retry-after", "")
+                    return Download(final_url, status, content_type, body), response.headers.get(
+                        "retry-after", ""
+                    )
             except (httpx.RequestError, httpx.InvalidURL, ValueError, ImportError, RuntimeError):
                 break
         return Download("", 0), ""
@@ -321,8 +381,12 @@ class PublicHTTP:
     def _read_body(response: httpx.Response, limit: int) -> bytes | None:
         encoding = response.headers.get("content-encoding", "").strip().lower()
         length = response.headers.get("content-length", "")
-        if (encoding in {"", "identity"} and length.isascii() and length.isdecimal()
-                and (len(length) > 9 or int(length) > limit)):
+        if (
+            encoding in {"", "identity"}
+            and length.isascii()
+            and length.isdecimal()
+            and (len(length) > 9 or int(length) > limit)
+        ):
             return None
         deadline = time.monotonic() + 45
         body = bytearray()

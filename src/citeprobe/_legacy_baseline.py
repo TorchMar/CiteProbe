@@ -67,7 +67,7 @@ FROZEN_FIRST_SURNAMES: dict[str, str] = {
 
 FROZEN_RESOURCE_PATTERN = re.compile(
     r"\b(?:data\s*sets?|benchmarks?|test sets?|annotations?|xsum|cnn/daily\s*mail)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 FROZEN_PID_REDIRECTS: dict[str, tuple[str, str]] = {

@@ -33,9 +33,13 @@ from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError
 from citeprobe.part_b import run_part_b
-from citeprobe.part_b.auditor_and_reporter import RestraintAuditor, run_part_b_m5
-from citeprobe.part_b.prestige_verifier import verify_notable_authors
-from citeprobe.part_b.verification_agent import _explicit_resource_only, _method_followups, run_part_b_m4
+from citeprobe.reporting.auditor_and_reporter import RestraintAuditor, run_part_b_m5
+from citeprobe.verification.prestige_verifier import verify_notable_authors
+from citeprobe.verification.verification_agent import (
+    _explicit_resource_only,
+    _method_followups,
+    run_part_b_m4,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
@@ -218,9 +222,7 @@ class TestPrestigeVerifier(unittest.TestCase):
         self.assertEqual(lapata.author_role, AuthorRole.last)
         self.assertTrue(lapata.team_phrasing_required)
         self.assertEqual(lapata.verification_source_type, "static_fellow_snapshot")
-        self.assertTrue(
-            any(t.trigger_code == TriggerCode.T4_Prestige_Verification for t in traces)
-        )
+        self.assertTrue(any(t.trigger_code == TriggerCode.T4_Prestige_Verification for t in traces))
 
     def test_high_metric_non_fellow_gets_openalex_only(self) -> None:
         pool = read_json_model(MOCK_DIR / "citing_candidates.json", CandidatePoolResult)
@@ -243,13 +245,18 @@ class TestVerificationStateMachine(unittest.TestCase):
     def test_followup_requires_cited_name_and_distinct_method_context(self):
         work = SimpleNamespace(core_method_anchors=["NOVA framework", "parser (XNET)", "grammar SQL decoder"])
         citation = SimpleNamespace(para_idx=1, anchor_text="[7]", initial_text="NOVA [7] translates SQL.")
-        doc = SimpleNamespace(initial_slices=[citation], paragraphs=[
-            SimpleNamespace(para_idx=2, text="We use SQL to store and retrieve the results."),
-            SimpleNamespace(para_idx=3, text="We use XNET to verify each of our examples."),
-            SimpleNamespace(para_idx=4, text="We apply two modules to generate our training data."),
-            SimpleNamespace(para_idx=5, text="NOVA provides the first round of translations for training."),
-            SimpleNamespace(para_idx=9, text="We train the student on the outputs of NOVA."),
-        ])
+        doc = SimpleNamespace(
+            initial_slices=[citation],
+            paragraphs=[
+                SimpleNamespace(para_idx=2, text="We use SQL to store and retrieve the results."),
+                SimpleNamespace(para_idx=3, text="We use XNET to verify each of our examples."),
+                SimpleNamespace(para_idx=4, text="We apply two modules to generate our training data."),
+                SimpleNamespace(
+                    para_idx=5, text="NOVA provides the first round of translations for training."
+                ),
+                SimpleNamespace(para_idx=9, text="We train the student on the outputs of NOVA."),
+            ],
+        )
         self.assertEqual([p.para_idx for p in _method_followups(doc, work)], [4, 5, 9])
         citation.anchor_text = "[8]"
         self.assertEqual(_method_followups(doc, work), [])
@@ -314,7 +321,8 @@ class TestVerificationStateMachine(unittest.TestCase):
         self.assertFalse(c03.included_in_positive_impact)
         self.assertFalse(c03.secondary_positive_evaluation)
         boundary_traces = [
-            t for t in traces
+            t
+            for t in traces
             if t.citing_work_id == "W1-C03" and t.trigger_code == TriggerCode.T5_Resource_Downgrade
         ]
         self.assertEqual(len(boundary_traces), 1)
@@ -328,9 +336,9 @@ class TestVerificationStateMachine(unittest.TestCase):
         _, _, _, store, _ = _load_context()
         llm = FakeLLM(classify_map=_make_classify_map())
         with (
-            patch("citeprobe.part_b.verification_agent._explicit_resource_only", return_value=False),
+            patch("citeprobe.verification.verification_agent._explicit_resource_only", return_value=False),
             patch(
-                "citeprobe.part_b.verification_agent._llm_boundary_check",
+                "citeprobe.verification.verification_agent._llm_boundary_check",
                 return_value={"reuses_resource_only": True, "implements_core_method": False},
             ) as boundary_check,
         ):
@@ -436,16 +444,17 @@ class TestRestraintAuditor(unittest.TestCase):
         ):
             with self.subTest(stored=stored, reported=reported):
                 record.notable_authors[0].name = stored
-                self.assertIn("AUD-COAUTHOR", {
-                    v.rule_id for v in auditor.audit(f"{reported}采用了该方法 [W1-E01]。", [record])
-                })
+                self.assertIn(
+                    "AUD-COAUTHOR",
+                    {v.rule_id for v in auditor.audit(f"{reported}采用了该方法 [W1-E01]。", [record])},
+                )
                 self.assertEqual(auditor.audit(f"{reported}所在团队采用了该方法 [W1-E01]。", [record]), [])
 
     def test_auditor_passes_clean_deterministic_report(self) -> None:
         store, records = self._records_and_store()
         auditor = RestraintAuditor(store)
-        from citeprobe.part_b.auditor_and_reporter import _compute_coverage_stats, _deterministic_section
         from citeprobe.contracts import CandidatePoolResult, WorkSelectionResult
+        from citeprobe.reporting.auditor_and_reporter import _compute_coverage_stats, _deterministic_section
 
         selection = read_json_model(MOCK_DIR / "representative_works.json", WorkSelectionResult)
         pool = read_json_model(MOCK_DIR / "citing_candidates.json", CandidatePoolResult)
@@ -485,7 +494,7 @@ class TestRestraintAuditor(unittest.TestCase):
 
 class TestReportAndAuditPipeline(unittest.TestCase):
     def test_m5_produces_passed_audit_and_reports(self) -> None:
-        config, selection, pool, store, prior = _load_context()
+        config, selection, pool, store, _prior = _load_context()
         llm = FakeLLM(classify_map=_make_classify_map(), chat_reply="")  # empty -> deterministic report
         records, traces = _run_m4(llm, store)
 
@@ -545,11 +554,12 @@ class TestReportAndAuditPipeline(unittest.TestCase):
         llm = FakeLLM(classify_map=_make_classify_map())
         records, traces = _run_m4(llm, store)
         work = selection.representative_works[0]
-        selection = selection.model_copy(update={
-            "representative_works": [work] + [
-                work.model_copy(update={"work_id": f"W{i}"}) for i in range(2, 5)
-            ],
-        })
+        selection = selection.model_copy(
+            update={
+                "representative_works": [work]
+                + [work.model_copy(update={"work_id": f"W{i}"}) for i in range(2, 5)],
+            }
+        )
         original = (
             f"### W1 {work.title}（{work.year}）\n#### 正向实质学术影响核查结论\n"
             "- 已有工作采用了原方法以生成摘要（Summarization） [W1-E01]。\n"
@@ -557,9 +567,10 @@ class TestReportAndAuditPipeline(unittest.TestCase):
         )
         valid = "### W2 第二篇代表作\n#### 过滤项、未知项与覆盖边界声明\n本次尚无可核实材料，结论限定在实际检索范围内。"
         exhausted = BudgetExceededError("LLM call budget exhausted.")
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-            llm, "chat", side_effect=[original, valid, exhausted, exhausted, exhausted]
-        ) as chat:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(llm, "chat", side_effect=[original, valid, exhausted, exhausted, exhausted]) as chat,
+        ):
             _, audit, paths = run_part_b_m5(
                 config=config,
                 selection=selection,

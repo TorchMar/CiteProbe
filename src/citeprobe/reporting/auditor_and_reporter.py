@@ -34,21 +34,21 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import CacheMissInReplayError
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
-from citeprobe.part_b.dashboard import (
+from citeprobe.reporting.dashboard import (
     ROLE_LABELS,
+    _name_keys,
     build_report_reconciliation_pack,
     coauthor_keys,
     detect_coauthor_overlap,
     ecosystem_markdown,
     fulltext_status,
     independence_statement,
-    unmatched_label,
     render_dashboard,
     sanitize_external_text,
-    _name_keys,
+    unmatched_label,
 )
-from citeprobe.part_b.prestige_verifier import _name_pattern
-from citeprobe.part_b.verification_agent import uses_frozen_prompt
+from citeprobe.verification.prestige_verifier import _name_pattern
+from citeprobe.verification.verification_agent import uses_frozen_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +171,7 @@ def _sections_named(text: str, keyword: str) -> list[str]:
         heading = match.group(2).strip()
         if keyword in heading:
             end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
-            result.append(text[match.end():end])
+            result.append(text[match.end() : end])
     return result
 
 
@@ -231,29 +231,39 @@ class RestraintAuditor:
             ]
             target_keys = _name_keys(config.scholar_name_en)
             target_is_author = any(
-                target_keys.intersection(_name_keys(name))
-                for name in overlaps[record.citing_work_id]
+                target_keys.intersection(_name_keys(name)) for name in overlaps[record.citing_work_id]
             )
             acceptable = all(
                 any(term in sentence for term in disclosure_terms)
                 and not any(term in sentence for term in _INDEPENDENCE_CONTRADICTIONS)
-                and not re.search(r"(?:无|没有|并非|不是|不属于|未见).{0,8}(?:合著|合作团队|延续|共同署名)", sentence)
+                and not re.search(
+                    r"(?:无|没有|并非|不是|不属于|未见).{0,8}(?:合著|合作团队|延续|共同署名)", sentence
+                )
                 and (
                     target_is_author
-                    or not any(term in sentence for term in (
-                        "本人参与署名", "目标学者参与署名", f"{config.scholar_name_zh}本人", "目标学者本人",
-                        f"{config.scholar_name_zh}参与署名", f"{config.scholar_name_en}参与署名",
-                    ))
+                    or not any(
+                        term in sentence
+                        for term in (
+                            "本人参与署名",
+                            "目标学者参与署名",
+                            f"{config.scholar_name_zh}本人",
+                            "目标学者本人",
+                            f"{config.scholar_name_zh}参与署名",
+                            f"{config.scholar_name_en}参与署名",
+                        )
+                    )
                 )
                 for sentence in tagged_sentences
             )
             if not tagged_sentences or not acceptable:
-                violations.append(AuditViolation(
-                    rule_id="AUD-INDEPENDENCE",
-                    severity="error",
-                    location=record.evidence_id,
-                    message="合著延续性正向证据必须在引用所在句披露合作关系。",
-                ))
+                violations.append(
+                    AuditViolation(
+                        rule_id="AUD-INDEPENDENCE",
+                        severity="error",
+                        location=record.evidence_id,
+                        message="合著延续性正向证据必须在引用所在句披露合作关系。",
+                    )
+                )
         return violations
 
     def _audit_ecosystem(
@@ -290,14 +300,10 @@ class RestraintAuditor:
                 )
         return violations
 
-    def _audit_tag(
-        self, report_text: str, evidence_records: list[EvidenceRecord]
-    ) -> list[AuditViolation]:
+    def _audit_tag(self, report_text: str, evidence_records: list[EvidenceRecord]) -> list[AuditViolation]:
         violations: list[AuditViolation] = []
         valid_ids = {r.evidence_id for r in evidence_records}
-        positive_ids = {
-            r.evidence_id for r in evidence_records if r.included_in_positive_impact
-        }
+        positive_ids = {r.evidence_id for r in evidence_records if r.included_in_positive_impact}
         tags = [m.group(0) for m in _TAG_RE.finditer(report_text)]
         seen: set[str] = set()
         for tag in tags:
@@ -373,21 +379,33 @@ class RestraintAuditor:
                         error = "证据属于其他代表作"
                     elif len(titles) == 1 and record.citing_title.strip() != titles[0].strip():
                         error = "施引论文题名与证据不符"
-                    elif ("正向实质学术影响核查结论" in section and not record.included_in_positive_impact
-                          and not re.search(r"未计入|不计入|背景提及|负面|未知|无全文", prose)):
+                    elif (
+                        "正向实质学术影响核查结论" in section
+                        and not record.included_in_positive_impact
+                        and not re.search(r"未计入|不计入|背景提及|负面|未知|无全文", prose)
+                    ):
                         error = "正向结论引用了未计入正向影响的记录"
-                    elif "配套资源复用独立说明" in section and record.citation_category != CitationCategory.Resource_Reuse_Only:
+                    elif (
+                        "配套资源复用独立说明" in section
+                        and record.citation_category != CitationCategory.Resource_Reuse_Only
+                    ):
                         error = "资源复用小节引用了其他类别"
                     elif record.included_in_positive_impact and re.search(r"不计入正向|未计入正向", prose):
                         error = "正文排除了已计入正向影响的证据"
-                    elif any(cat != record.citation_category and re.search(pattern, prose)
-                             for cat, pattern in categories.items()):
+                    elif any(
+                        cat != record.citation_category and re.search(pattern, prose)
+                        for cat, pattern in categories.items()
+                    ):
                         error = "正文的引用性质与证据分类不符"
                     if error:
-                        violations.append(AuditViolation(
-                            rule_id="AUD-CLAIM", severity="error", location=record.evidence_id,
-                            message=f"{error}，请核对 {tag} 对应的《{record.citing_title}》。",
-                        ))
+                        violations.append(
+                            AuditViolation(
+                                rule_id="AUD-CLAIM",
+                                severity="error",
+                                location=record.evidence_id,
+                                message=f"{error}，请核对 {tag} 对应的《{record.citing_title}》。",
+                            )
+                        )
         return violations
 
     def _audit_quote(self, evidence_records: list[EvidenceRecord]) -> list[AuditViolation]:
@@ -395,10 +413,14 @@ class RestraintAuditor:
         for r in evidence_records:
             if not r.mentions:
                 if r.included_in_positive_impact:
-                    violations.append(AuditViolation(
-                        rule_id="AUD-QUOTE", severity="error", location=r.evidence_id,
-                        message="正向判断缺少可定位的原文短引。",
-                    ))
+                    violations.append(
+                        AuditViolation(
+                            rule_id="AUD-QUOTE",
+                            severity="error",
+                            location=r.evidence_id,
+                            message="正向判断缺少可定位的原文短引。",
+                        )
+                    )
                 continue
             try:
                 doc = self.corpus_store.get_doc(r.citing_work_id)
@@ -460,8 +482,10 @@ class RestraintAuditor:
                 has_team = any(t in window for t in TEAM_TERMS)
                 has_personal = any(p in sentence for p in PERSONAL_TERMS)
                 # A byline in the selection rationale reports authorship, not an endorsement.
-                byline = report_text[sent_start:m.start()].rstrip().endswith("第一作者为") and (
-                    report_text[m.end():sent_end].lstrip().startswith(("，双库最高被引", "，可用来源最高被引"))
+                byline = report_text[sent_start : m.start()].rstrip().endswith("第一作者为") and (
+                    report_text[m.end() : sent_end]
+                    .lstrip()
+                    .startswith(("，双库最高被引", "，可用来源最高被引"))
                 )
                 if (not has_team and not byline) or has_personal:
                     violations.append(
@@ -506,12 +530,13 @@ class RestraintAuditor:
                 if f"[{eid}]" not in sent:
                     continue
                 mislabeled = False
-                if "采用了原方法" in sent and not re.search(
-                    r"(?:未显示|未发现|不能证明|并未|未|没有|不)\s*(?:其)?采用了原方法", sent
-                ):
-                    mislabeled = True
-                elif "采用原方法" in sent and not re.search(
-                    r"(?:未显示|未发现|不能证明|并未|未|没有|不).{0,6}采用原方法", sent
+                if (
+                    "采用了原方法" in sent
+                    and not re.search(
+                        r"(?:未显示|未发现|不能证明|并未|未|没有|不)\s*(?:其)?采用了原方法", sent
+                    )
+                    or "采用原方法" in sent
+                    and not re.search(r"(?:未显示|未发现|不能证明|并未|未|没有|不).{0,6}采用原方法", sent)
                 ):
                     mislabeled = True
                 if mislabeled:
@@ -582,7 +607,8 @@ def _actor_phrase(
 ) -> str:
     overlap = (
         detect_coauthor_overlap(config, pool).get(record.citing_work_id, [])
-        if config is not None and pool is not None else []
+        if config is not None and pool is not None
+        else []
     )
     if overlap:
         internal_keys = coauthor_keys(config, pool)
@@ -590,7 +616,8 @@ def _actor_phrase(
         target_is_author = any(target_keys.intersection(_name_keys(name)) for name in overlap)
         external_notable = next(
             (
-                author for author in record.notable_authors
+                author
+                for author in record.notable_authors
                 if not internal_keys.intersection(_name_keys(author.name))
             ),
             None,
@@ -601,10 +628,7 @@ def _actor_phrase(
             actor += f"与{external_notable.name}所在团队"
         return actor
     verified_fellow = next(
-        (
-            na for na in record.notable_authors
-            if na.verification_source_type != "openalex_metric_only"
-        ),
+        (na for na in record.notable_authors if na.verification_source_type != "openalex_metric_only"),
         None,
     )
     if verified_fellow is not None:
@@ -625,14 +649,16 @@ _CATEGORY_VERB = {
 
 
 def _deterministic_section(
-    work, breakdown: WorkCoverageBreakdown, records: list[EvidenceRecord],
-    config: ScholarConfig | None = None, pool: CandidatePoolResult | None = None,
+    work,
+    breakdown: WorkCoverageBreakdown,
+    records: list[EvidenceRecord],
+    config: ScholarConfig | None = None,
+    pool: CandidatePoolResult | None = None,
 ) -> str:
     work_records = [r for r in records if r.target_work_id == work.work_id]
     pos_records = [r for r in work_records if r.included_in_positive_impact]
     resource_records = [
-        r for r in work_records
-        if r.citation_category == CitationCategory.Resource_Reuse_Only
+        r for r in work_records if r.citation_category == CitationCategory.Resource_Reuse_Only
     ]
 
     lines: list[str] = []
@@ -645,7 +671,9 @@ def _deterministic_section(
     elif work.core_method_anchors:
         lines.append("核查采用的方法关键词包括 " + "、".join(work.core_method_anchors) + "。")
     if work.resource_anchors:
-        lines.append("资源核查检索线索包括 " + "、".join(work.resource_anchors) + "。这些线索不能单独证明资源归属。")
+        lines.append(
+            "资源核查检索线索包括 " + "、".join(work.resource_anchors) + "。这些线索不能单独证明资源归属。"
+        )
     lines.append("")
 
     lines.append("#### 正向实质学术影响核查结论")
@@ -678,7 +706,8 @@ def _deterministic_section(
         if record.included_in_positive_impact or record in resource_records:
             continue
         verified = [
-            a for a in record.notable_authors
+            a
+            for a in record.notable_authors
             if a.verification_source_type != "openalex_metric_only"
             and not internal_keys.intersection(_name_keys(a.name))
         ]
@@ -745,7 +774,9 @@ def _llm_report_section(
 ) -> str:
     legacy_frozen_prompt = uses_frozen_prompt(work, config)
     overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
-    candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
+    candidates_by_work = (
+        {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
+    )
     internal_keys = coauthor_keys(config, pool)
     evidence_cards = []
     for r in records:
@@ -760,8 +791,7 @@ def _llm_report_section(
             "secondary_positive_evaluation": r.secondary_positive_evaluation,
             "version_read": r.version_read.version_label,
             "mentions": [
-                {"section_title": m.section_title, "verbatim_quote": m.verbatim_quote}
-                for m in r.mentions
+                {"section_title": m.section_title, "verbatim_quote": m.verbatim_quote} for m in r.mentions
             ],
             "notable_authors": [
                 {
@@ -775,14 +805,17 @@ def _llm_report_section(
         }
         if not legacy_frozen_prompt:
             card["source_independence"] = (
-                "含目标学者或合作团队" if overlap_by_work.get(r.citing_work_id)
+                "含目标学者或合作团队"
+                if overlap_by_work.get(r.citing_work_id)
                 else unmatched_label(pool)
                 if candidates_by_work.get(r.citing_work_id) and candidates_by_work[r.citing_work_id].authors
                 else "待核验"
             )
             card["overlapping_coauthors"] = overlap_by_work.get(r.citing_work_id, [])
             for author_card, author in zip(card["notable_authors"], r.notable_authors):
-                author_card["is_target_or_core_coauthor"] = bool(internal_keys.intersection(_name_keys(author.name)))
+                author_card["is_target_or_core_coauthor"] = bool(
+                    internal_keys.intersection(_name_keys(author.name))
+                )
         evidence_cards.append(card)
     section_title = f"{work.work_id} {work.title}（{work.year}）"
     system = (
@@ -806,7 +839,9 @@ def _llm_report_section(
         "证据卡": evidence_cards,
     }
     if not legacy_frozen_prompt:
-        payload["资源归属限制"] = "资源锚点不证明目标论文发布或拥有资源，只有证据卡明确支持时才可作此归属陈述。"
+        payload["资源归属限制"] = (
+            "资源锚点不证明目标论文发布或拥有资源，只有证据卡明确支持时才可作此归属陈述。"
+        )
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -857,9 +892,7 @@ def _generate_report_body(
     return "\n\n".join(sections)
 
 
-def _revise_report(
-    llm: LLMClient, report_text: str, violations: list[AuditViolation]
-) -> str:
+def _revise_report(llm: LLMClient, report_text: str, violations: list[AuditViolation]) -> str:
     system = (
         "你是报告修订器。根据给定的违规清单，定向修改报告相关段落以消除全部违规，"
         "保持克制客观，不引入新事实。输出修订后的完整 Markdown 报告。"
@@ -938,20 +971,26 @@ def _render_markdown(
             f"| 合计 | {totals['raw_citation_records']} | {totals['deduplicated_total']} | "
             f"{totals['selected_for_fulltext']} | {totals['skipped_by_budget']} | {status_totals['obtained']} | "
             f"{status_totals['verification_completed']} | {status_totals['budget_stopped']} | {status_totals['no_fulltext']} | "
-            + " | ".join(str(totals[key]) for key in (
-                "positive_impact_count", "method_adoption_count", "method_extension_count",
-                "positive_eval_only_count", "resource_reuse_only_count", "background_filtered_count",
-                "negative_filtered_count", "unknown_no_fulltext_count",
-            ))
+            + " | ".join(
+                str(totals[key])
+                for key in (
+                    "positive_impact_count",
+                    "method_adoption_count",
+                    "method_extension_count",
+                    "positive_eval_only_count",
+                    "resource_reuse_only_count",
+                    "background_filtered_count",
+                    "negative_filtered_count",
+                    "unknown_no_fulltext_count",
+                )
+            )
             + " |"
         )
     coverage_md = "\n".join(coverage_lines) + "\n\n"
 
     overlap = detect_coauthor_overlap(config, pool)
     candidate_ids = (
-        {candidate.citing_work_id for candidate in pool.candidates if candidate.authors}
-        if pool
-        else set()
+        {candidate.citing_work_id for candidate in pool.candidates if candidate.authors} if pool else set()
     )
     coverage_md += "- " + independence_statement(evidence_records, overlap, pool) + "\n\n"
 
@@ -1110,8 +1149,12 @@ def run_part_b_m5(
     frozen = all(uses_frozen_prompt(w, config) for w in selection.representative_works) and any(
         v.rule_id == "AUD-INDEPENDENCE" for v in body_violations
     )
-    while body_violations and revision_rounds < 2 and not frozen and config.pinned_works and not any(
-        v.rule_id == "AUD-CLAIM" for v in body_violations
+    while (
+        body_violations
+        and revision_rounds < 2
+        and not frozen
+        and config.pinned_works
+        and not any(v.rule_id == "AUD-CLAIM" for v in body_violations)
     ):
         revised = _revise_report(llm, report_body, body_violations)
         if not revised:
@@ -1123,10 +1166,8 @@ def run_part_b_m5(
     if any(v.severity == "error" for v in body_violations):
         headings = list(re.finditer(r"^###\s+(W\d+)\b[^\n]*", report_body, re.MULTILINE))
         generated = {
-            heading.group(1): report_body[heading.start():end].strip()
-            for heading, end in zip(
-                headings, [h.start() for h in headings[1:]] + [len(report_body)]
-            )
+            heading.group(1): report_body[heading.start() : end].strip()
+            for heading, end in zip(headings, [h.start() for h in headings[1:]] + [len(report_body)])
         }
         breakdowns = {item.target_work_id: item for item in stats.per_work}
         sections = []
@@ -1141,9 +1182,7 @@ def run_part_b_m5(
             sections.append(section)
         report_body = "\n\n".join(sections)
 
-    violations = auditor.audit(
-        report_body, evidence_records, ecosystem, human_audit, ablation, config, pool
-    )
+    violations = auditor.audit(report_body, evidence_records, ecosystem, human_audit, ablation, config, pool)
     errors = [v for v in violations if v.severity == "error"]
     audit_report = AuditReport(
         passed=len(errors) == 0,
@@ -1173,12 +1212,22 @@ def run_part_b_m5(
         audit_report,
     )
 
-    from citeprobe.part_b.dashboard import select_defense_cases
+    from citeprobe.reporting.dashboard import select_defense_cases
 
     defense_cases = select_defense_cases(evidence_records, all_traces, config, pool)
     reconciliation = build_report_reconciliation_pack(
-        config, selection, pool, stats, evidence_records, all_traces, audit_report,
-        defense_cases, corpus_store, ecosystem, human_audit, ablation,
+        config,
+        selection,
+        pool,
+        stats,
+        evidence_records,
+        all_traces,
+        audit_report,
+        defense_cases,
+        corpus_store,
+        ecosystem,
+        human_audit,
+        ablation,
     )
 
     md_path = out_dir / "survey_report.md"
@@ -1188,8 +1237,12 @@ def run_part_b_m5(
     html_path.write_text(html_text, encoding="utf-8")
     reconciliation_path.write_text(json.dumps(reconciliation, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    return stats, audit_report, {
-        "survey_report_md": md_path,
-        "survey_report_html": html_path,
-        "defense_and_report_pack": reconciliation_path,
-    }
+    return (
+        stats,
+        audit_report,
+        {
+            "survey_report_md": md_path,
+            "survey_report_html": html_path,
+            "defense_and_report_pack": reconciliation_path,
+        },
+    )

@@ -105,9 +105,7 @@ ERROR_CAUSE_LABELS = {
 
 _HYPHEN_RE = re.compile(r"[-‐‑‒–—―]+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-_CN_PAREN_INLINE_RE = re.compile(
-    r"([\u4e00-\u9fff])\s*[（(]\s*([A-Za-z][A-Za-z0-9_,=:\s./+-]*)\s*[)）]"
-)
+_CN_PAREN_INLINE_RE = re.compile(r"([\u4e00-\u9fff])\s*[（(]\s*([A-Za-z][A-Za-z0-9_,=:\s./+-]*)\s*[)）]")
 
 
 def _name_keys(name: str) -> set[str]:
@@ -163,9 +161,7 @@ def detect_coauthor_overlap(config, pool) -> dict[str, list[str]]:
     overlaps: dict[str, list[str]] = {}
     for candidate in pool.candidates:
         matched = [
-            author.name
-            for author in candidate.authors
-            if target_keys.intersection(_name_keys(author.name))
+            author.name for author in candidate.authors if target_keys.intersection(_name_keys(author.name))
         ]
         if matched:
             overlaps[candidate.citing_work_id] = matched
@@ -181,8 +177,7 @@ def independence_statement(records, overlap, pool) -> str:
     positive = [record for record in records if record.included_in_positive_impact]
     if pool is None:
         return (
-            f"独立性口径说明：计入正向实质影响 {len(positive)} 篇，"
-            "当前未提供候选作者清单，来源独立性待核验。"
+            f"独立性口径说明：计入正向实质影响 {len(positive)} 篇，当前未提供候选作者清单，来源独立性待核验。"
         )
     known = {candidate.citing_work_id for candidate in pool.candidates if candidate.authors}
     related = sum(bool(overlap.get(record.citing_work_id)) for record in positive)
@@ -372,11 +367,7 @@ def _build_record_contexts(record, corpus_store) -> list[dict]:
     contexts: list[dict] = []
     for win in windows:
         win_indices = {p["para_idx"] for p in win}
-        win_mentions = [
-            m.model_dump(mode="json")
-            for m in record.mentions
-            if m.para_idx in win_indices
-        ]
+        win_mentions = [m.model_dump(mode="json") for m in record.mentions if m.para_idx in win_indices]
         first_m = win_mentions[0] if win_mentions else record.mentions[0].model_dump(mode="json")
         fallback_quotes = [
             {
@@ -388,30 +379,34 @@ def _build_record_contexts(record, corpus_store) -> list[dict]:
             for idx, m in enumerate(record.mentions)
             if m.para_idx in win_indices and idx not in matched_mention_ids
         ]
-        contexts.append({
-            "mention": first_m,
-            "mentions_in_window": win_mentions,
-            "paragraphs": win,
-            "fallback_quotes": fallback_quotes,
-        })
+        contexts.append(
+            {
+                "mention": first_m,
+                "mentions_in_window": win_mentions,
+                "paragraphs": win,
+                "fallback_quotes": fallback_quotes,
+            }
+        )
 
     # Any mention whose para_idx had no expanded paragraphs at all gets its own direct quote card
     covered_para_indices = set(para_map.keys())
     for idx, m in enumerate(record.mentions):
         if idx not in matched_mention_ids and (m.para_idx is None or m.para_idx not in covered_para_indices):
-            contexts.append({
-                "mention": m.model_dump(mode="json"),
-                "mentions_in_window": [m.model_dump(mode="json")],
-                "paragraphs": [],
-                "fallback_quotes": [
-                    {
-                        "location_label": m.location_label,
-                        "section_title": m.section_title,
-                        "was_expanded": m.was_expanded,
-                        "quote_html": "<mark>" + html.escape(m.verbatim_quote) + "</mark>",
-                    }
-                ],
-            })
+            contexts.append(
+                {
+                    "mention": m.model_dump(mode="json"),
+                    "mentions_in_window": [m.model_dump(mode="json")],
+                    "paragraphs": [],
+                    "fallback_quotes": [
+                        {
+                            "location_label": m.location_label,
+                            "section_title": m.section_title,
+                            "was_expanded": m.was_expanded,
+                            "quote_html": "<mark>" + html.escape(m.verbatim_quote) + "</mark>",
+                        }
+                    ],
+                }
+            )
     return contexts
 
 
@@ -562,13 +557,21 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
 
     def make_case(record, slot: str) -> dict:
         relevant = [
-            trace for trace in traces
+            trace
+            for trace in traces
             if trace.citing_work_id == record.citing_work_id
-            or (trace.target_work_id == record.target_work_id and trace.trigger_code.value == "T1_Disambiguation")
+            or (
+                trace.target_work_id == record.target_work_id
+                and trace.trigger_code.value == "T1_Disambiguation"
+            )
         ]
         if slot == "T6 止损回退":
-            relevant = [trace for trace in relevant if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"]
-        relevant = sorted(relevant, key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99))
+            relevant = [
+                trace for trace in relevant if trace.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
+            ]
+        relevant = sorted(
+            relevant, key=lambda trace: _DEFENSE_TRIGGER_PRIORITY.get(trace.trigger_code.value, 99)
+        )
         if slot == "资源边界对照":
             relevant.sort(key=lambda t: t.trigger_code.value != "T5_Resource_Downgrade")
         if slot == "引文复核":
@@ -580,25 +583,34 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         mention = main_mention or (record.mentions[0] if record.mentions else None)
         citation_candidate = candidates.get(record.citing_work_id)
         independence = (
-            "含目标学者或合作团队" if overlap.get(record.citing_work_id)
-            else unmatched_label(pool) if citation_candidate and citation_candidate.authors
+            "含目标学者或合作团队"
+            if overlap.get(record.citing_work_id)
+            else unmatched_label(pool)
+            if citation_candidate and citation_candidate.authors
             else "待核验"
         )
         if slot == "T6 止损回退":
-            counterfactual = representative.conclusion_delta if representative else "预算耗尽时停止核查，将未完成项保留为未知，不计入正向影响。"
+            counterfactual = (
+                representative.conclusion_delta
+                if representative
+                else "预算耗尽时停止核查，将未完成项保留为未知，不计入正向影响。"
+            )
         elif record.included_in_positive_impact:
             counterfactual = (
-                representative.conclusion_delta if representative
+                representative.conclusion_delta
+                if representative
                 else "缺少正文与作者核验材料时，正向影响结论应降为待核验。"
             )
         elif record.citation_category.value == "Resource_Reuse_Only":
             counterfactual = (
-                representative.conclusion_delta if representative
+                representative.conclusion_delta
+                if representative
                 else "若缺少方法执行证据，应仅记录资源复用，不计入正向方法影响。"
             )
         else:
             counterfactual = (
-                representative.conclusion_delta if representative
+                representative.conclusion_delta
+                if representative
                 else "材料不足时保留未知，不据此推断学术影响。"
             )
         author_credentials = [
@@ -607,7 +619,9 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
                 "display_name": f"{author.name} 所在团队" if author.team_phrasing_required else author.name,
                 "role": ROLE_LABELS.get(author.author_role.value, author.author_role.value),
                 "title": author.honor_title,
-                "source": PRESTIGE_SOURCE_LABELS.get(author.verification_source_type, author.verification_source_type),
+                "source": PRESTIGE_SOURCE_LABELS.get(
+                    author.verification_source_type, author.verification_source_type
+                ),
                 "url": safe_url(author.verification_url),
             }
             for author in record.notable_authors
@@ -623,14 +637,20 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
             "year": record.citing_year,
             "venue": sanitize_external_text(record.citing_venue, 120),
             "category": record.citation_category.value,
-            "category_label": CATEGORY_LABELS.get(record.citation_category.value, record.citation_category.value),
+            "category_label": CATEGORY_LABELS.get(
+                record.citation_category.value, record.citation_category.value
+            ),
             "version_label": record.version_read.version_label,
             "version_tier": TIER_LABELS.get(record.version_read.source_tier, record.version_read.source_tier),
             "version_url": safe_url(record.version_read.read_url),
             "independence": independence,
             "authors": author_credentials,
-            "section_title": sanitize_external_text(mention.section_title, 160) if mention else "未提供段落定位",
-            "location_label": sanitize_external_text(mention.location_label, 120) if mention else "未提供段落定位",
+            "section_title": sanitize_external_text(mention.section_title, 160)
+            if mention
+            else "未提供段落定位",
+            "location_label": sanitize_external_text(mention.location_label, 120)
+            if mention
+            else "未提供段落定位",
             "quote": mention.verbatim_quote if mention else "未提供可回查短引。",
             "quote_expanded": bool(mention and mention.was_expanded),
             "evidence_quotes": [
@@ -677,16 +697,17 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
 
     chosen = sorted(positive, key=lambda record: (-score(record), record.evidence_id))[:2]
     cases = [make_case(record, "正向标杆") for record in chosen]
-    resource_cases = [
-        record for record in records
-        if record.citation_category.value == "Resource_Reuse_Only"
-    ]
+    resource_cases = [record for record in records if record.citation_category.value == "Resource_Reuse_Only"]
     if resource_cases:
+
         def resource_score(record) -> tuple[int, int, int, int, str]:
             related = traces_by_work.get(record.citing_work_id, [])
             has_t5 = any(t.trigger_code.value == "T5_Resource_Downgrade" for t in related)
             independent = record.citing_work_id in known_authors and not overlap.get(record.citing_work_id)
-            same_work = any(case["slot"] == "正向标杆" and case["evidence_id"].split("-E", 1)[0] == record.target_work_id for case in cases)
+            same_work = any(
+                case["slot"] == "正向标杆" and case["evidence_id"].split("-E", 1)[0] == record.target_work_id
+                for case in cases
+            )
             # Multiple quotes from one paragraph count as one supporting passage.
             paragraphs = {m.para_idx for m in record.mentions if m.para_idx is not None}
             return (-int(has_t5), -int(same_work), -int(independent), -len(paragraphs), record.evidence_id)
@@ -695,13 +716,20 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         cases.append(make_case(boundary, "资源边界对照"))
     elif not cases:
         corrected = [
-            record for record in records
-            if any(t.trace_id.startswith("TR-B2-ROLE-") for t in traces_by_work.get(record.citing_work_id, []))
+            record
+            for record in records
+            if any(
+                t.trace_id.startswith("TR-B2-ROLE-") for t in traces_by_work.get(record.citing_work_id, [])
+            )
         ]
         cases.extend(make_case(record, "引文复核") for record in corrected[:2])
         t6_records = [
-            record for record in records
-            if any(t.trigger_code.value == "T6_Stop_Unknown_Or_Budget" for t in traces_by_work.get(record.citing_work_id, []))
+            record
+            for record in records
+            if any(
+                t.trigger_code.value == "T6_Stop_Unknown_Or_Budget"
+                for t in traces_by_work.get(record.citing_work_id, [])
+            )
         ]
         if t6_records:
             cases.append(make_case(min(t6_records, key=lambda record: record.evidence_id), "T6 止损回退"))
@@ -714,21 +742,39 @@ def fulltext_status(records, traces):
     return {
         "obtained": len(obtained),
         "verification_completed": sum(r.verification_status.value == "Verified_FullText" for r in records),
-        "budget_stopped": sum(r.citing_work_id in stopped and r.citation_category == CitationCategory.Unknown_No_FullText
-                              for r in obtained),
+        "budget_stopped": sum(
+            r.citing_work_id in stopped and r.citation_category == CitationCategory.Unknown_No_FullText
+            for r in obtained
+        ),
         "no_fulltext": len(records) - len(obtained),
     }
 
 
 def build_report_reconciliation_pack(
-    config, selection, pool, stats, records, traces, audit_report, defense_cases,
-    corpus_store=None, ecosystem=None, human_audit=None, ablation=None,
+    config,
+    selection,
+    pool,
+    stats,
+    records,
+    traces,
+    audit_report,
+    defense_cases,
+    corpus_store=None,
+    ecosystem=None,
+    human_audit=None,
+    ablation=None,
 ) -> dict:
     """Build the deterministic cross-deliverable ledger for the course report."""
     overlap = detect_coauthor_overlap(config, pool)
     candidates_with_authors = {c.citing_work_id for c in pool.candidates if c.authors}
-    candidate_counts = {work.work_id: sum(c.target_work_id == work.work_id for c in pool.candidates) for work in selection.representative_works}
-    record_counts = {work.work_id: sum(r.target_work_id == work.work_id for r in records) for work in selection.representative_works}
+    candidate_counts = {
+        work.work_id: sum(c.target_work_id == work.work_id for c in pool.candidates)
+        for work in selection.representative_works
+    }
+    record_counts = {
+        work.work_id: sum(r.target_work_id == work.work_id for r in records)
+        for work in selection.representative_works
+    }
     source_funnels = {funnel.target_work_id: funnel for funnel in pool.funnels}
     funnel_checks = {}
     selected_work_ids = {work.work_id for work in selection.representative_works}
@@ -756,7 +802,12 @@ def build_report_reconciliation_pack(
         )
         source_matches = bool(source_funnel) and all(
             getattr(source_funnel, key) == getattr(breakdown, key)
-            for key in ("raw_citation_records", "deduplicated_total", "selected_for_fulltext", "skipped_by_budget")
+            for key in (
+                "raw_citation_records",
+                "deduplicated_total",
+                "selected_for_fulltext",
+                "skipped_by_budget",
+            )
         )
         consistent = (
             candidate_counts.get(work_id, 0) == breakdown.selected_for_fulltext
@@ -765,8 +816,10 @@ def build_report_reconciliation_pack(
             and source_matches
         )
         funnel_checks[work_id] = {
-            "candidate_count_matches_selected": candidate_counts.get(work_id, 0) == breakdown.selected_for_fulltext,
-            "evidence_count_matches_selected": record_counts.get(work_id, 0) == breakdown.selected_for_fulltext,
+            "candidate_count_matches_selected": candidate_counts.get(work_id, 0)
+            == breakdown.selected_for_fulltext,
+            "evidence_count_matches_selected": record_counts.get(work_id, 0)
+            == breakdown.selected_for_fulltext,
             "category_counts_match_evidence": category_match,
             "stats_match_source_funnel": source_matches,
             "conserved": consistent,
@@ -780,12 +833,19 @@ def build_report_reconciliation_pack(
     if corpus_store is not None:
         for record in records:
             try:
-                paragraphs = {p.para_idx: " ".join(p.text.split()) for p in corpus_store.get_doc(record.citing_work_id).paragraphs}
+                paragraphs = {
+                    p.para_idx: " ".join(p.text.split())
+                    for p in corpus_store.get_doc(record.citing_work_id).paragraphs
+                }
             except KeyError:
                 paragraphs = {}
             for mention in record.mentions:
                 quote = " ".join(mention.verbatim_quote.split())
-                locations = [paragraphs.get(mention.para_idx, "")] if mention.para_idx is not None else list(paragraphs.values())
+                locations = (
+                    [paragraphs.get(mention.para_idx, "")]
+                    if mention.para_idx is not None
+                    else list(paragraphs.values())
+                )
                 if not quote or not any(quote in paragraph for paragraph in locations):
                     quotes_grounded = False
                     break
@@ -798,7 +858,9 @@ def build_report_reconciliation_pack(
     for record in records:
         key = record.citation_category.value
         categories[key] = categories.get(key, 0) + 1
-    tiers: dict[str, int] = {tier: 0 for tier in ("L1_arxiv_html", "L2_acl_pdf", "L3_preprint_fallback", "L4_none")}
+    tiers: dict[str, int] = {
+        tier: 0 for tier in ("L1_arxiv_html", "L2_acl_pdf", "L3_preprint_fallback", "L4_none")
+    }
     for record in records:
         key = record.version_read.source_tier
         tiers[key] = tiers.get(key, 0) + 1
@@ -810,8 +872,15 @@ def build_report_reconciliation_pack(
     for work in selection.representative_works:
         work_records = [record for record in records if record.target_work_id == work.work_id]
         fulltext_by_work[work.work_id] = fulltext_status(work_records, traces)
-    total_fulltext = {key: sum(row[key] for row in fulltext_by_work.values()) for key in ("obtained", "verification_completed", "budget_stopped", "no_fulltext")}
-    audit_zero_errors = bool(audit_report and audit_report.passed and not any(v.severity == "error" for v in audit_report.violations))
+    total_fulltext = {
+        key: sum(row[key] for row in fulltext_by_work.values())
+        for key in ("obtained", "verification_completed", "budget_stopped", "no_fulltext")
+    }
+    audit_zero_errors = bool(
+        audit_report
+        and audit_report.passed
+        and not any(v.severity == "error" for v in audit_report.violations)
+    )
     optional: dict = {}
     if ecosystem:
         optional["ecosystem"] = {
@@ -836,7 +905,9 @@ def build_report_reconciliation_pack(
         "scholar_and_scope": {
             "scholar_name_zh": config.scholar_name_zh,
             "scholar_name_en": config.scholar_name_en,
-            "disambiguation_anchor_count": sum(bool(value) for value in config.disambiguation_ids.model_dump().values()),
+            "disambiguation_anchor_count": sum(
+                bool(value) for value in config.disambiguation_ids.model_dump().values()
+            ),
             "excluded_homonym_count": len(selection.excluded_homonyms),
             "api_budget": config.api_budget.model_dump(mode="json"),
             "representative_work_limit": config.max_representative_works,
@@ -857,9 +928,14 @@ def build_report_reconciliation_pack(
             "fulltext_status_total": total_fulltext,
             "fulltext_tiers": tiers,
             "positive_independence": {
-                "independent_third_party": sum(not overlap.get(r.citing_work_id) and r.citing_work_id in candidates_with_authors for r in positive),
+                "independent_third_party": sum(
+                    not overlap.get(r.citing_work_id) and r.citing_work_id in candidates_with_authors
+                    for r in positive
+                ),
                 "coauthor_continuation": sum(bool(overlap.get(r.citing_work_id)) for r in positive),
-                "pending_verification": sum(r.citing_work_id not in candidates_with_authors for r in positive),
+                "pending_verification": sum(
+                    r.citing_work_id not in candidates_with_authors for r in positive
+                ),
             },
             "citation_categories": categories,
             "trigger_counts": trigger_counts,
@@ -929,9 +1005,7 @@ def render_dashboard(
                 author["verification_source_type"], author["verification_source_type"]
             )
             author["display_team_name"] = (
-                f"{author['name']} 所在团队"
-                if author.get("team_phrasing_required", True)
-                else author["name"]
+                f"{author['name']} 所在团队" if author.get("team_phrasing_required", True) else author["name"]
             )
 
         record_traces = [
@@ -946,12 +1020,8 @@ def render_dashboard(
             )
         ]
         view["traces"] = record_traces
-        view["has_t2_expansion"] = any(
-            t["trigger_code"] == "T2_Context_Expansion" for t in record_traces
-        )
-        view["has_t5_downgrade"] = any(
-            t["trigger_code"] == "T5_Resource_Downgrade" for t in record_traces
-        )
+        view["has_t2_expansion"] = any(t["trigger_code"] == "T2_Context_Expansion" for t in record_traces)
+        view["has_t5_downgrade"] = any(t["trigger_code"] == "T5_Resource_Downgrade" for t in record_traces)
         view["contexts"] = _build_record_contexts(record, corpus_store)
         views.append(view)
 
@@ -967,15 +1037,17 @@ def render_dashboard(
             works_view.append(wd)
     else:
         for b in stats.per_work:
-            works_view.append({
-                "work_id": b.target_work_id,
-                "title": b.target_work_id,
-                "year": "",
-                "venue": "",
-                "core_method_anchors": [],
-                "resource_anchors": [],
-                "positive_count": b.positive_impact_count,
-            })
+            works_view.append(
+                {
+                    "work_id": b.target_work_id,
+                    "title": b.target_work_id,
+                    "year": "",
+                    "venue": "",
+                    "core_method_anchors": [],
+                    "resource_anchors": [],
+                    "positive_count": b.positive_impact_count,
+                }
+            )
 
     ecosystem_view = None
     if ecosystem and ecosystem.artifacts:

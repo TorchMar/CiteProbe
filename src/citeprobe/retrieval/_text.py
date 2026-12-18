@@ -10,11 +10,29 @@ from xml.etree import ElementTree
 from bs4 import BeautifulSoup, Tag
 
 from citeprobe.contracts import CitationAnchorSlice, DocParagraph, RepresentativeWork
-from citeprobe.part_a._identity import citation_surname, normalized_text, specific_resource
+from citeprobe.discovery._identity import citation_surname, normalized_text, specific_resource
 
-_STOP = set("a an and as at by for from in into of on or the to using with".split())
+_STOP = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "using",
+    "with",
+}
 _REFERENCE_HEADING = re.compile(
-    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature cited|参考文献)\s*$", re.I
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature cited|参考文献)\s*$", re.IGNORECASE
 )
 _PDF_HEADING = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{1,85}$")
 _BARE_NUM_HEADING = re.compile(r"^\d+(?:\.\d+)*\.?$")
@@ -24,11 +42,12 @@ _STANDARD_HEADING = re.compile(
     r"approach|proposed method|problem formulation|experimental setup|experiments?(?:\s+and\s+results)?|"
     r"results(?:\s+and\s+(?:analysis|discussion))?|analysis|ablation study|discussion|"
     r"conclusions?(?:\s+and\s+future\s+work)?|limitations|acknowledg(?:e)?ments|"
-    r"ethical considerations|ethics statement|broader impact)$", re.I
+    r"ethical considerations|ethics statement|broader impact)$",
+    re.IGNORECASE,
 )
 _CAPTION_OR_META_PREFIX = re.compile(
     r"^(?:figure|fig\.|table|tab\.|algorithm|alg\.|equation|eq\.|theorem|lemma|proposition|definition|proof)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _APPENDIX = re.compile(r"^(?:Appendix\b.{0,85}|[A-Z](?:\.\d+)*\.?\s+[A-Z][^.!?]{2,75})$")
 _NUMERIC_MARKERS = re.compile(r"\[\s*\d{1,6}(?:\s*[,;–—−-]\s*\d{1,6})*\s*\]")
@@ -46,7 +65,7 @@ def _clean(text: str) -> str:
 def _label_matches(marker: str, target: int) -> bool:
     for part in re.split(r"[,;]", marker[1:-1]):
         ends = [int(value) for value in _DASH.split(part.strip())]
-        if (ends[0] == target if len(ends) == 1 else len(ends) == 2 and ends[0] <= target <= ends[1]):
+        if ends[0] == target if len(ends) == 1 else len(ends) == 2 and ends[0] <= target <= ends[1]:
             return True
     return False
 
@@ -60,7 +79,7 @@ def _citation_years(work: RepresentativeWork) -> set[int]:
     years = {work.year}
     if work.arxiv_id or (work.doi and not work.doi.casefold().startswith("10.18653/")):
         years.update((work.year + 1, work.year + 2))
-    if (len(stem) == 2 and stem.isdecimal()):
+    if len(stem) == 2 and stem.isdecimal():
         year = int(stem) + (1900 if int(stem) >= 91 else 2000)
         if 0 <= work.year - year <= 3:
             years.add(year)
@@ -71,13 +90,14 @@ def _matches_reference(text: str, work: RepresentativeWork, *, legacy_frozen: bo
     lowered = text.casefold()
     if work.doi and re.search(re.escape(work.doi.casefold()) + r"(?![\w/-])", lowered):
         return True
-    if work.arxiv_id and re.search(r"(?<![\d.])" + re.escape(work.arxiv_id.casefold()) + r"(?![\d.])",
-                                  lowered):
+    if work.arxiv_id and re.search(
+        r"(?<![\d.])" + re.escape(work.arxiv_id.casefold()) + r"(?![\d.])", lowered
+    ):
         return True
     expected = normalized_text(work.title)
     found = normalized_text(text)
     years = "|".join(map(str, sorted(_citation_years(work))))
-    if not re.search(rf"\b(?:{years})[a-z]?\b", text, re.I):
+    if not re.search(rf"\b(?:{years})[a-z]?\b", text, re.IGNORECASE):
         return False
     if f" {expected} " in f" {found} ":
         return True
@@ -101,18 +121,22 @@ def _matches_reference(text: str, work: RepresentativeWork, *, legacy_frozen: bo
     if count == len(words):
         return True
     first = re.split(r"\.\s+(?=[A-Z])", text, maxsplit=4)
-    return any(len(set(words) & set(normalized_text(part).split())) >= max(3, 0.85 * len(set(words)))
-               for part in first)
+    return any(
+        len(set(words) & set(normalized_text(part).split())) >= max(3, 0.85 * len(set(words)))
+        for part in first
+    )
 
 
-def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str, *, legacy_frozen=False):
+def _author_year_pattern(
+    work: RepresentativeWork, bibliography: str, default_surname: str, *, legacy_frozen=False
+):
     family = citation_surname(work.first_author_surname)
     labels = {str(year) for year in _citation_years(work)}
     if not bibliography and not legacy_frozen:
         labels = {str(work.year)}
     if bibliography:
         entry = _NUMERIC_ENTRY.sub("", bibliography)
-        if re.match(r"\s*(?:and\b|&)", entry, re.I):
+        if re.match(r"\s*(?:and\b|&)", entry, re.IGNORECASE):
             # A clipped bibliography can start at the last coauthor. Its year alone
             # cannot disambiguate two references to a common surname.
             return None
@@ -121,35 +145,48 @@ def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_su
             family = family or citation_surname(lead)
         elif initial := re.match(r"^(?:[A-Z]\.(?:-[A-Z]\.)?\s*)+([^\W\d_]+(?:-[^\W\d_]+)?)", entry):
             family = family or initial.group(1)
-        printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.I)
+        printed = re.search(rf"\b(?:{'|'.join(sorted(labels))})[a-z]?\b", entry, re.IGNORECASE)
         if printed:
             labels = {printed[0]}
     family = family or default_surname
     if not family:
         return None
     year = "|".join(sorted(map(re.escape, labels)))
-    return re.compile(rf"\b{re.escape(family)}(?:\s+et\s+al\.?)?\s*(?:,\s*|\(\s*|\s+)"
-                      rf"(?:{year})\b\)?", re.I)
+    return re.compile(
+        rf"\b{re.escape(family)}(?:\s+et\s+al\.?)?\s*(?:,\s*|\(\s*|\s+)"
+        rf"(?:{year})\b\)?",
+        re.IGNORECASE,
+    )
 
 
 def _fallback_anchor(text: str, work: RepresentativeWork) -> str:
     resources = [a for a in work.resource_anchors if specific_resource(a)]
     for anchor in work.core_method_anchors + resources:
-        flags = 0 if anchor.isupper() and len(anchor) <= 6 else re.I
+        flags = 0 if anchor.isupper() and len(anchor) <= 6 else re.IGNORECASE
         if match := re.search(rf"(?<!\w){re.escape(anchor)}(?!\w)", text, flags):
             return match[0]
-    title = re.search(re.escape(work.title), text, re.I)
+    title = re.search(re.escape(work.title), text, re.IGNORECASE)
     return title[0] if title else ""
 
 
-def _append_slice(paragraph: DocParagraph, anchor: str, bibliography: str,
-                  slices: list[CitationAnchorSlice], document_id: str) -> None:
+def _append_slice(
+    paragraph: DocParagraph,
+    anchor: str,
+    bibliography: str,
+    slices: list[CitationAnchorSlice],
+    document_id: str,
+) -> None:
     if anchor:
-        slices.append(CitationAnchorSlice(
-            slice_id=f"{document_id}-S{len(slices) + 1:02d}",
-            para_idx=paragraph.para_idx, section_title=paragraph.section_title,
-            anchor_text=anchor, bib_entry_matched=bibliography, initial_text=paragraph.text,
-        ))
+        slices.append(
+            CitationAnchorSlice(
+                slice_id=f"{document_id}-S{len(slices) + 1:02d}",
+                para_idx=paragraph.para_idx,
+                section_title=paragraph.section_title,
+                anchor_text=anchor,
+                bib_entry_matched=bibliography,
+                initial_text=paragraph.text,
+            )
+        )
 
 
 def _bib_keys(node: Tag) -> set[str]:
@@ -187,8 +224,14 @@ class _TEITree(ElementTree.TreeBuilder):
         raise ValueError("TEI document type declarations are disabled")
 
 
-def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
-                     default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+def parse_grobid_tei(
+    xml: bytes,
+    work: RepresentativeWork,
+    document_id: str,
+    default_surname: str = "",
+    *,
+    legacy_frozen: bool = False,
+) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     try:
         document = ElementTree.fromstring(xml, parser=ElementTree.XMLParser(target=_TEITree()))
     except (ElementTree.ParseError, LookupError, ValueError):
@@ -201,8 +244,11 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
     for reference in document.iter(f"{_TEI}biblStruct"):
         identifier = reference.get(_XML_ID)
         # Publication dates in GROBID are often attributes without text.
-        text = _clean(" ".join((*reference.itertext(),
-                                *(date.get("when", "") for date in reference.iter(f"{_TEI}date")))))
+        text = _clean(
+            " ".join(
+                (*reference.itertext(), *(date.get("when", "") for date in reference.iter(f"{_TEI}date")))
+            )
+        )
         if identifier and _matches_reference(text, work, legacy_frozen=legacy_frozen):
             bibliography[identifier] = text
 
@@ -254,19 +300,29 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
     read(body, "")
     if not slices:
         for paragraph in fallback_paragraphs:
-            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), primary_reference, slices, document_id)
+            _append_slice(
+                paragraph, _fallback_anchor(paragraph.text, work), primary_reference, slices, document_id
+            )
     return paragraphs, slices
 
 
-def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
-                     default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+def parse_arxiv_html(
+    html: bytes,
+    work: RepresentativeWork,
+    document_id: str,
+    default_surname: str = "",
+    *,
+    legacy_frozen: bool = False,
+) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     soup = BeautifulSoup(html, "html.parser")
     article = soup.find("article") or soup.find("main") or soup.body or soup
     headings = ("h1", "h2", "h3", "h4")
     if not article.find(["section", *headings]):
         return [], []
 
-    bibliography_zones = list(article.select(".ltx_bibliography, #references, #bibliography, [role=doc-bibliography]"))
+    bibliography_zones = list(
+        article.select(".ltx_bibliography, #references, #bibliography, [role=doc-bibliography]")
+    )
     for heading in article.find_all(headings):
         if _REFERENCE_HEADING.fullmatch(_clean(heading.get_text(" "))):
             parent = heading.find_parent("section")
@@ -303,8 +359,11 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
             continue
         paragraph = DocParagraph(para_idx=len(paragraphs), section_title=section, text=text)
         paragraphs.append(paragraph)
-        links = [(link, keys) for link in node.select("a[href], cite, bibref, [data-bibref]")
-                 if (keys := _bib_keys(link))]
+        links = [
+            (link, keys)
+            for link in node.select("a[href], cite, bibref, [data-bibref]")
+            if (keys := _bib_keys(link))
+        ]
         anchors: dict[str, str] = {}
         for link, keys in links:
             for key in sorted(keys & matched.keys()):
@@ -341,16 +400,19 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
                         break
                     offset += len(part)
                 text = note.get_text()
-                line = text[text.rfind("\n", 0, offset) + 1:].split("\n", 1)[0]
+                line = text[text.rfind("\n", 0, offset) + 1 :].split("\n", 1)[0]
                 if "@" in line or marker not in line or len(line.split()) < 6:
                     continue
-                paragraph = DocParagraph(para_idx=len(paragraphs), section_title="Author note",
-                                         text=_clean(line))
+                paragraph = DocParagraph(
+                    para_idx=len(paragraphs), section_title="Author note", text=_clean(line)
+                )
                 paragraphs.append(paragraph)
-                _append_slice(paragraph, marker, matched[sorted(keys)[0]], slices, document_id)
+                _append_slice(paragraph, marker, matched[min(keys)], slices, document_id)
     if not slices:
         for paragraph in fallback_paragraphs:
-            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), fallback_bib, slices, document_id)
+            _append_slice(
+                paragraph, _fallback_anchor(paragraph.text, work), fallback_bib, slices, document_id
+            )
     return paragraphs, slices
 
 
@@ -395,9 +457,13 @@ def _pdf_blocks(pdf: bytes) -> list[str]:
     repeated = Counter()
     for blocks, height in pages:
         repeated.update({normalized_text(b[4]) for b in blocks if _in_margin(b, height)})
-    return [b[4].strip() for blocks, height in pages for b in blocks if b[4].strip()
-            and not (_in_margin(b, height) and
-                     (repeated[normalized_text(b[4])] > 1 or b[4].strip().isdigit()))]
+    return [
+        b[4].strip()
+        for blocks, height in pages
+        for b in blocks
+        if b[4].strip()
+        and not (_in_margin(b, height) and (repeated[normalized_text(b[4])] > 1 or b[4].strip().isdigit()))
+    ]
 
 
 def _in_margin(block: tuple, height: float) -> bool:
@@ -409,12 +475,12 @@ def _is_unnumbered_pdf_heading(line: str, *, after_frontmatter: bool) -> bool:
         return True
     if not after_frontmatter or not (4 <= len(line) <= 72):
         return False
-    if re.search(r'[:“”"]|\b(?:for|of|and|with|to|in|from|on|by)$', line, re.I):
+    if re.search(r'[:“”"]|\b(?:for|of|and|with|to|in|from|on|by)$', line, re.IGNORECASE):
         return False
     if line.endswith((".", "?", "!", ",", ";", ":")) or _CAPTION_OR_META_PREFIX.match(line):
         return False
     if any(tok in line for tok in ("[", "]", "=", "@", "http://", "https://")) or re.search(
-        r"\b(?:19|20)\d\d\b|\bet al\b", line, re.I
+        r"\b(?:19|20)\d\d\b|\bet al\b", line, re.IGNORECASE
     ):
         return False
     words = line.split()
@@ -436,7 +502,8 @@ def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[l
     in_references = False
     legacy_standard = re.compile(
         r"^(?:abstract|introduction|related work|methodology|methods|experiments|results|"
-        r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
+        r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$",
+        re.IGNORECASE,
     )
     legacy_pdf_heading = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{2,85}$")
     for raw in blocks:
@@ -451,17 +518,23 @@ def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[l
         consumed = 1
         if not legacy_frozen and len(lines) >= 2:
             second = _clean(lines[1])
-            if second and second[0].isupper() and len(second) <= 80 and not second.endswith((".", "?", "!", ";")):
-                if _BARE_NUM_HEADING.fullmatch(first):
-                    first = f"{first} {second}"
-                    consumed = 2
-                elif _BARE_ALPHA_HEADING.fullmatch(first) and (
-                    in_references
-                    or "." in first
-                    or re.search(
-                        r"\b(?:appendix|details|hyperparameters|prompts?|examples?|supplementary|analysis|ablation|setup)\b",
-                        second,
-                        re.I,
+            if (
+                second
+                and second[0].isupper()
+                and len(second) <= 80
+                and not second.endswith((".", "?", "!", ";"))
+            ):
+                if (
+                    _BARE_NUM_HEADING.fullmatch(first)
+                    or _BARE_ALPHA_HEADING.fullmatch(first)
+                    and (
+                        in_references
+                        or "." in first
+                        or re.search(
+                            r"\b(?:appendix|details|hyperparameters|prompts?|examples?|supplementary|analysis|ablation|setup)\b",
+                            second,
+                            re.IGNORECASE,
+                        )
                     )
                 ):
                     first = f"{first} {second}"
@@ -469,7 +542,11 @@ def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[l
                 if (
                     consumed == 2
                     and len(lines) >= 3
-                    and re.search(r"\b(?:with|for|of|on|in|to|and|from|via|over|by|under|towards?)$", first, re.I)
+                    and re.search(
+                        r"\b(?:with|for|of|on|in|to|and|from|via|over|by|under|towards?)$",
+                        first,
+                        re.IGNORECASE,
+                    )
                 ):
                     third = _clean(lines[2])
                     if (
@@ -507,8 +584,11 @@ def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[l
                         )
                     ),
                 )
-                or (_PDF_HEADING.fullmatch(first) and not first.endswith((".", "?", "!"))
-                    and not re.search(r"\bPage\s+\d+\s+of\s+\d+", first, re.I))
+                or (
+                    _PDF_HEADING.fullmatch(first)
+                    and not first.endswith((".", "?", "!"))
+                    and not re.search(r"\bPage\s+\d+\s+of\s+\d+", first, re.IGNORECASE)
+                )
             )
         ):
             section, lines = first, lines[consumed:]
@@ -523,10 +603,12 @@ def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[l
                 if re.search(r"[A-Za-z]{2}-$", previous.text) and re.match(r"[a-z]{2}", text):
                     previous.text = previous.text[:-1] + text
                     continue
-                numeric_wrap = (re.search(r"\[\s*\d[\d\s,;–—−-]*$", previous.text)
-                                and re.match(r"[\d,;–—−\s-]+\]", text))
-                year_wrap = (re.search(r"\([^()]{0,150}\b(?:19|20)\d\d[a-z]?\s*;\s*$", previous.text)
-                             and re.match(r"[^()]{0,150}\b(?:19|20)\d\d[a-z]?\)", text))
+                numeric_wrap = re.search(r"\[\s*\d[\d\s,;–—−-]*$", previous.text) and re.match(
+                    r"[\d,;–—−\s-]+\]", text
+                )
+                year_wrap = re.search(
+                    r"\([^()]{0,150}\b(?:19|20)\d\d[a-z]?\s*;\s*$", previous.text
+                ) and re.match(r"[^()]{0,150}\b(?:19|20)\d\d[a-z]?\)", text)
                 if numeric_wrap or year_wrap:
                     previous.text += " " + text
                     continue
@@ -547,15 +629,24 @@ def _numeric_references(blocks: list[str]) -> dict[int, str]:
     return {number: _clean(" ".join(entry)) for number, entry in entries.items()}
 
 
-def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
-              default_surname: str = "", *, legacy_frozen: bool = False,
-              legacy_pdf_headings: bool | None = None) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+def parse_pdf(
+    pdf: bytes,
+    work: RepresentativeWork,
+    document_id: str,
+    default_surname: str = "",
+    *,
+    legacy_frozen: bool = False,
+    legacy_pdf_headings: bool | None = None,
+) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
     use_legacy_headings = legacy_frozen if legacy_pdf_headings is None else legacy_pdf_headings
     paragraphs, references = _pdf_structure(_pdf_blocks(pdf), legacy_frozen=use_legacy_headings)
     if not paragraphs:
         return [], []
-    numeric = {number: ref for number, ref in _numeric_references(references).items()
-               if _matches_reference(ref, work, legacy_frozen=legacy_frozen)}
+    numeric = {
+        number: ref
+        for number, ref in _numeric_references(references).items()
+        if _matches_reference(ref, work, legacy_frozen=legacy_frozen)
+    }
     bibliography = next(iter(numeric.values()), "") or next(
         (_clean(ref) for ref in references if _matches_reference(ref, work, legacy_frozen=legacy_frozen)), ""
     )
@@ -563,7 +654,9 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
     if numeric:
         for paragraph in paragraphs:
             for marker in dict.fromkeys(_NUMERIC_MARKERS.findall(paragraph.text)):
-                if entry := next((ref for number, ref in numeric.items() if _label_matches(marker, number)), ""):
+                if entry := next(
+                    (ref for number, ref in numeric.items() if _label_matches(marker, number)), ""
+                ):
                     _append_slice(paragraph, marker, entry, slices, document_id)
         if slices:
             return paragraphs, slices
@@ -575,5 +668,7 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
                 _append_slice(paragraph, anchor, bibliography, slices, document_id)
     if not slices:
         for paragraph in paragraphs:
-            _append_slice(paragraph, _fallback_anchor(paragraph.text, work), bibliography, slices, document_id)
+            _append_slice(
+                paragraph, _fallback_anchor(paragraph.text, work), bibliography, slices, document_id
+            )
     return paragraphs, slices

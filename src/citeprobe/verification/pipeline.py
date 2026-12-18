@@ -1,8 +1,4 @@
-"""Part B pipeline entrypoint, maintained by GPT for stage three.
-
-Follow docs/LAB_PART_B_DEEPSEEK.md Task 4 and docs/LAB_STAGE3_PART_B_GPT.md to wire
-M4 -> M5 using Part A JSON artifacts or mvp_mock fixtures.
-"""
+"""Coordinate verification and persist validated experiment outputs."""
 
 from __future__ import annotations
 
@@ -28,9 +24,15 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
-from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
-from citeprobe.part_b.dashboard import PRESTIGE_SOURCE_LABELS, ROLE_LABELS, detect_coauthor_overlap, safe_url, unmatched_label
-from citeprobe.part_b.verification_agent import run_part_b_m4
+from citeprobe.reporting.auditor_and_reporter import run_part_b_m5
+from citeprobe.reporting.dashboard import (
+    PRESTIGE_SOURCE_LABELS,
+    ROLE_LABELS,
+    detect_coauthor_overlap,
+    safe_url,
+    unmatched_label,
+)
+from citeprobe.verification.verification_agent import run_part_b_m4
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +71,7 @@ def _is_compatible_ecosystem(
             return False
     work_ids = {w.work_id for w in selection.representative_works}
     linked = {a.linked_work_id for a in ecosystem.artifacts if a.linked_work_id}
-    if linked and len(work_ids) > 1 and not linked.issubset(work_ids):
-        return False
-    return True
+    return not (linked and len(work_ids) > 1 and not linked.issubset(work_ids))
 
 
 def _is_compatible_human_audit(
@@ -143,10 +143,13 @@ def write_evidence_csv(
                     "linked_trace_ids": ", ".join(rec.linked_trace_ids),
                     "version_read_tier": rec.version_read.source_tier,
                     "source_independence": (
-                        "待核验" if pool is None else
-                        "含目标学者或合作团队" if overlaps.get(rec.citing_work_id) else
-                        unmatched_label(pool) if candidates.get(rec.citing_work_id) and candidates[rec.citing_work_id].authors else
                         "待核验"
+                        if pool is None
+                        else "含目标学者或合作团队"
+                        if overlaps.get(rec.citing_work_id)
+                        else unmatched_label(pool)
+                        if candidates.get(rec.citing_work_id) and candidates[rec.citing_work_id].authors
+                        else "待核验"
                     ),
                     "overlapping_coauthors": "; ".join(overlaps.get(rec.citing_work_id, [])),
                     "notable_author_verifications": " || ".join(
@@ -198,7 +201,11 @@ def run_part_b(
         AblationBenchmarkResult,
         validator=lambda obj, d: (
             human_audit is not None
-            or (d in (out_dir, part_a_dir) and len(selection.representative_works) >= 1 and total_candidates >= obj.benchmark_sample_size)
+            or (
+                d in (out_dir, part_a_dir)
+                and len(selection.representative_works) >= 1
+                and total_candidates >= obj.benchmark_sample_size
+            )
             or (len(selection.representative_works) > 1 and total_candidates >= obj.benchmark_sample_size)
         ),
     )

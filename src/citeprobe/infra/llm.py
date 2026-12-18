@@ -94,7 +94,9 @@ class LLMClient:
         min_interval_sec: float | None = None,
     ) -> None:
         load_dotenv_if_exists()
-        self.base_url = (base_url or os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1")).rstrip("/")
+        self.base_url = (base_url or os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1")).rstrip(
+            "/"
+        )
         self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
         self.fast_model = fast_model or os.getenv("LLM_FAST_MODEL", "deepseek-chat")
         self.reason_model = reason_model or os.getenv("LLM_REASON_MODEL", "deepseek-reasoner")
@@ -102,12 +104,10 @@ class LLMClient:
         self.max_calls = max_calls
         # deepseek-reasoner can spend a long time reasoning before emitting the final
         # answer, so the default read timeout is generous and overridable via env.
-        self.timeout_sec = (
-            timeout_sec if timeout_sec is not None
-            else _env_float("LLM_TIMEOUT_SEC", 180.0)
-        )
+        self.timeout_sec = timeout_sec if timeout_sec is not None else _env_float("LLM_TIMEOUT_SEC", 180.0)
         self.min_interval_sec = (
-            min_interval_sec if min_interval_sec is not None
+            min_interval_sec
+            if min_interval_sec is not None
             else _env_float("LLM_MIN_INTERVAL_SEC", 0.0, allow_zero=True)
         )
         self._rate_limiter = RateLimiter(self.min_interval_sec)
@@ -116,7 +116,9 @@ class LLMClient:
 
     def _headers(self) -> dict[str, str]:
         if not self.api_key or self.api_key == "your_zhiyuan_api_key_here":
-            raise RuntimeError("LLM_API_KEY is not configured. Please copy .env.example to .env and fill your key.")
+            raise RuntimeError(
+                "LLM_API_KEY is not configured. Please copy .env.example to .env and fill your key."
+            )
         return {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -196,13 +198,13 @@ class LLMClient:
                 except ValueError:
                     delay = -1.0
                 if not math.isfinite(delay) or delay < 0:
-                    delay = max(6.5, float(2 ** (attempt + 1))) if status == 429 else float(2 ** attempt)
+                    delay = max(6.5, float(2 ** (attempt + 1))) if status == 429 else float(2**attempt)
                 time.sleep(delay)
                 continue
             except (httpx.TimeoutException, httpx.TransportError):
                 if attempt == 2:
                     raise
-                time.sleep(float(2 ** attempt))
+                time.sleep(float(2**attempt))
                 continue
             self.calls_used += 1
             content = data["choices"][0]["message"].get("content")

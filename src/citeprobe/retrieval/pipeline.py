@@ -1,25 +1,24 @@
-"""Part A Pipeline Entrypoint (Assigned to GPT).
-
-Follow docs/LAB_PART_A_GPT.md Task 4 to wire M1 -> M2 -> M3 and persist all contract JSON/JSONL files.
-"""
+"""Coordinate retrieval and persist validated experiment outputs."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from citeprobe.contracts import (
-    ScholarConfig, WorkSelectionResult, read_json_model,
+    ScholarConfig,
+    WorkSelectionResult,
+    read_json_model,
     write_json_model,
     write_jsonl_models,
 )
+from citeprobe.discovery.scholar_profiler import run_part_a_m1
+from citeprobe.infra._http import http_run
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
-from citeprobe.part_a._http import http_run
-from citeprobe.part_a.citation_collector import run_part_a_m2
-from citeprobe.part_a.ecosystem_collector import ecosystem_budget, run_part_a_ecosystem
-from citeprobe.part_a.fulltext_slicer import run_part_a_m3
-from citeprobe.part_a.scholar_profiler import run_part_a_m1
+from citeprobe.retrieval.citation_collector import run_part_a_m2
+from citeprobe.retrieval.ecosystem_collector import ecosystem_budget, run_part_a_ecosystem
+from citeprobe.retrieval.fulltext_slicer import run_part_a_m3
 
 
 def run_part_a(
@@ -35,17 +34,26 @@ def run_part_a(
         selection, t1_traces = run_part_a_m1(config=config, cache=cache, llm=llm)
         if selection_from is not None:
             control = read_json_model(selection_from, WorkSelectionResult)
-            if (config.pinned_works or config.legacy_frozen_replay
-                    or control.scholar_name_en != config.scholar_name_en
-                    or control.scholar_name_zh != config.scholar_name_zh
-                    or len(control.representative_works) != config.max_representative_works
-                    or not any(set(ids) & set(control.resolved_author_ids.get(source, []))
-                               for source, ids in selection.resolved_author_ids.items() if source in {"dblp", "openalex"})):
+            if (
+                config.pinned_works
+                or config.legacy_frozen_replay
+                or control.scholar_name_en != config.scholar_name_en
+                or control.scholar_name_zh != config.scholar_name_zh
+                or len(control.representative_works) != config.max_representative_works
+                or not any(
+                    set(ids) & set(control.resolved_author_ids.get(source, []))
+                    for source, ids in selection.resolved_author_ids.items()
+                    if source in {"dblp", "openalex"}
+                )
+            ):
                 raise ValueError("对照选文与已核验的学者身份或配置不符")
             selection = control.model_copy(update={"historical_coauthors": selection.historical_coauthors})
             selection.selection_policy_summary = "固定对照，沿用归档代表作及锚点，在本次合作网络下重新抽样。"
             for event in t1_traces:
-                event.action_taken += "以上消歧记录来自本次自主选文，随后按已核验的身份换入对照组。" + selection.selection_policy_summary
+                event.action_taken += (
+                    "以上消歧记录来自本次自主选文，随后按已核验的身份换入对照组。"
+                    + selection.selection_policy_summary
+                )
         pool = run_part_a_m2(config=config, selection=selection, cache=cache)
         corpus, t3_traces = run_part_a_m3(config=config, selection=selection, pool=pool, cache=cache)
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 import httpx
 from pydantic import ValidationError
 
+from citeprobe.cli import build_parser, cmd_check_release
 from citeprobe.contracts import (
     AblationBenchmarkResult,
     AblationSystemMetrics,
@@ -42,7 +43,6 @@ from citeprobe.contracts import (
     read_jsonl_models,
     write_json_model,
 )
-from citeprobe.cli import build_parser, cmd_check_release
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient, extract_json_object
@@ -228,21 +228,21 @@ class TestContractsAndInfra(unittest.TestCase):
             )
 
     def test_r2_and_r4_evidence_record_validators(self) -> None:
-        base_kwargs = dict(
-            evidence_id="W1-E01",
-            target_work_id="W1",
-            citing_work_id="W1-C03",
-            citing_title="Sample",
-            citing_year=2024,
-            merged_versions=[VersionRef(source="acl")],
-            version_read=VersionReadInfo(
+        base_kwargs = {
+            "evidence_id": "W1-E01",
+            "target_work_id": "W1",
+            "citing_work_id": "W1-C03",
+            "citing_title": "Sample",
+            "citing_year": 2024,
+            "merged_versions": [VersionRef(source="acl")],
+            "version_read": VersionReadInfo(
                 source_tier="L2_acl_pdf",
                 parser_engine="pymupdf",
                 read_url="https://aclanthology.org/sample.pdf",
                 version_label="ACL PDF",
             ),
-            decision_rationale="仅复用测试集，未采用原方法。",
-        )
+            "decision_rationale": "仅复用测试集，未采用原方法。",
+        }
         # R2: Resource_Reuse_Only cannot be marked included_in_positive_impact=True
         with self.assertRaises(ValidationError):
             EvidenceRecord(
@@ -450,7 +450,10 @@ Let me inspect the citation carefully. It only uses the test split.
                     str(out_dir),
                     "--cache-db",
                     str(cache_db),
-                    "--selection-from", "main.json", "--smoke-selection-from", "second.json",
+                    "--selection-from",
+                    "main.json",
+                    "--smoke-selection-from",
+                    "second.json",
                     "--verify-replay",
                 ]
             )
@@ -463,7 +466,7 @@ Let me inspect the citation carefully. It only uses the test split.
                 return {"release_check_report": out_path}
 
             fake_module = unittest.mock.MagicMock(run_release_check=fake_release_check)
-            with patch.dict("sys.modules", {"citeprobe.part_a.release_checker": fake_module}):
+            with patch.dict("sys.modules", {"citeprobe.evaluation.release_checker": fake_module}):
                 exit_code = cmd_check_release(custom_args)
 
             self.assertEqual(exit_code, 0)
@@ -505,20 +508,28 @@ class TestLLMClient(unittest.TestCase):
         return SQLiteCache(directory / "llm.sqlite3")
 
     def _cache_key(self, llm: LLMClient) -> str:
-        return SQLiteCache.make_key({
-            "base_url": llm.base_url,
-            "model": llm.resolve_model("fast"),
-            "messages": self.messages,
-            "temperature": 0.1,
-            "max_tokens": 2048,
-        })
+        return SQLiteCache.make_key(
+            {
+                "base_url": llm.base_url,
+                "model": llm.resolve_model("fast"),
+                "messages": self.messages,
+                "temperature": 0.1,
+                "max_tokens": 2048,
+            }
+        )
 
     def test_env_float_defaults_and_valid_values(self) -> None:
         for value in ("", " \t", "invalid", "-1", "nan", "inf", "0", "6.5"):
-            with self.subTest(value=value), patch.dict(os.environ, {
-                "LLM_TIMEOUT_SEC": value,
-                "LLM_MIN_INTERVAL_SEC": value,
-            }):
+            with (
+                self.subTest(value=value),
+                patch.dict(
+                    os.environ,
+                    {
+                        "LLM_TIMEOUT_SEC": value,
+                        "LLM_MIN_INTERVAL_SEC": value,
+                    },
+                ),
+            ):
                 llm = LLMClient()
                 self.assertEqual(llm.timeout_sec, 6.5 if value == "6.5" else 180.0)
                 self.assertEqual(llm.min_interval_sec, 6.5 if value == "6.5" else 0.0)
@@ -533,7 +544,9 @@ class TestLLMClient(unittest.TestCase):
                 llm = LLMClient(api_key="test-key", cache=cache)
                 self.http.post.reset_mock()
                 self.http.post.return_value = self._response(
-                    content=content, reasoning_content="internal thought", reasoning="other internal thought",
+                    content=content,
+                    reasoning_content="internal thought",
+                    reasoning="other internal thought",
                 )
                 with self.assertRaisesRegex(RuntimeError, "LLM returned empty content after retries"):
                     llm.chat(self.messages)
@@ -612,7 +625,9 @@ class TestLLMClient(unittest.TestCase):
 
     def test_proxy_policy_applies_to_ping_and_chat(self) -> None:
         self.http.get.return_value = httpx.Response(
-            200, request=httpx.Request("GET", f"{self.base_url}/models"), json={"data": [{"id": "test-model"}]},
+            200,
+            request=httpx.Request("GET", f"{self.base_url}/models"),
+            json={"data": [{"id": "test-model"}]},
         )
         self.http.post.return_value = self._response(content="final answer")
         cases = (
@@ -622,9 +637,15 @@ class TestLLMClient(unittest.TestCase):
             ("https://models.sjtu.edu.cn.example.test/v1", "", True),
         )
         for base_url, use_proxy, trust_env in cases:
-            with self.subTest(base_url=base_url, use_proxy=use_proxy), patch.dict(os.environ, {
-                "LLM_USE_PROXY": use_proxy,
-            }):
+            with (
+                self.subTest(base_url=base_url, use_proxy=use_proxy),
+                patch.dict(
+                    os.environ,
+                    {
+                        "LLM_USE_PROXY": use_proxy,
+                    },
+                ),
+            ):
                 self.http_client.reset_mock()
                 llm = LLMClient(base_url=base_url, api_key="test-key", timeout_sec=17.0)
                 self.assertEqual(llm.ping_models(), ["test-model"])

@@ -1,5 +1,5 @@
-"""Part A (Assigned to GPT): Deterministic Academic Retrieval & Full-Text Slicing."""
+"""Compatibility entry point for part_a."""
 
-from citeprobe.part_a.pipeline import run_part_a
+from citeprobe.retrieval.pipeline import run_part_a
 
 __all__ = ["run_part_a"]

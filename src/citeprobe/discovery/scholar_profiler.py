@@ -26,43 +26,53 @@ from citeprobe.contracts import (
     TriggerCode,
     WorkSelectionResult,
 )
-from citeprobe.infra import BudgetExceededError, CacheMissInReplayError, LLMClient, SQLiteCache
-from citeprobe.part_a._http import OA, S2, FetchError, PublicHTTP, http_for
-from citeprobe.part_a._identity import (
+from citeprobe.discovery._identity import (
     BENCHMARKS,
     arxiv_id,
     citation_surname,
     doi_id,
-    name_key as _name_key,
     normalized_text,
     short_oa,
     specific_resource,
     token_overlap,
 )
+from citeprobe.discovery._identity import name_key as _name_key
+from citeprobe.infra import BudgetExceededError, CacheMissInReplayError, LLMClient, SQLiteCache
+from citeprobe.infra._http import OA, S2, FetchError, PublicHTTP, http_for
 
 _S2_FIELDS = "paperId,title,year,venue,citationCount,abstract,externalIds,authors"
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _LOG = logging.getLogger(__name__)
-_ACCESS_POINTER = re.compile(r"https?://|\bwww\.|\b(?:available|accessible)\s+(?:at|from|via)\b", re.I)
+_ACCESS_POINTER = re.compile(
+    r"https?://|\bwww\.|\b(?:available|accessible)\s+(?:at|from|via)\b", re.IGNORECASE
+)
 _CN_PAREN_EN = re.compile(r"([\u4e00-\u9fff])\s*[（(]\s*([A-Za-z][A-Za-z0-9_\s./+-]{1,})\s*[)）]")
 _NON_PAPER_TITLE = re.compile(
     r"^(?:proceedings of\b|preface\b|editorial\b|erratum\b|corrigendum\b|front matter\b|author index\b)",
-    re.I,
+    re.IGNORECASE,
 )
 _SURVEY_WORK_TITLE = re.compile(
     r"\b(?:survey|literature review|systematic review|scoping review|bibliometric|tutorial)\b|^an?\s+overview\s+of\b",
-    re.I,
+    re.IGNORECASE,
 )
 _RESOURCE_OWNERSHIP_CUE = re.compile(
     r"\b(?:we\s+(?:also\s+)?(?:release|publish|open[- ]source|introduce|construct|build|collect|curate|annotate|present)|"
     r"our\s+(?:new\s+)?(?:source\s+)?(?:code(?:base)?|dataset|benchmark|corpus|test\s+set|annotations?|model)|"
     r"expert[- ]aligned\s+evaluation|new\s+(?:dataset|benchmark|corpus|testbed)|"
     r"code\s+(?:and\s+(?:data|models?)\s+)?(?:is|are)\s+(?:publicly\s+)?available)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _HYPE_TERMS = (
-    "盛赞", "广泛赞誉", "开创性突破", "颠覆性", "无可替代",
-    "不存在负面", "学界公认唯一", "举世瞩目", "无与伦比", "登峰造极",
+    "盛赞",
+    "广泛赞誉",
+    "开创性突破",
+    "颠覆性",
+    "无可替代",
+    "不存在负面",
+    "学界公认唯一",
+    "举世瞩目",
+    "无与伦比",
+    "登峰造极",
 )
 
 
@@ -180,7 +190,7 @@ def _orcid(value: str | None) -> str:
     match = re.fullmatch(
         r"(?:https?://orcid\.org/)?((?:\d{4}-){3}\d{3}[\dX])/?",
         (value or "").strip(),
-        re.I,
+        re.IGNORECASE,
     )
     return match[1].upper() if match else ""
 
@@ -242,7 +252,8 @@ def _discover_dblp_pid_via_sparql(
                 return pid
 
     clean_dois = [
-        d for d in dict.fromkeys(doi_id(x) for x in candidate_dois)
+        d
+        for d in dict.fromkeys(doi_id(x) for x in candidate_dois)
         if d and not arxiv_id(d) and re.fullmatch(r"10\.\d{4,9}/[A-Za-z0-9._;()/-]+", d)
     ][:12]
     if clean_dois:
@@ -281,9 +292,15 @@ def _publications_from_openalex_works(oa_works: list[dict]) -> list[Publication]
         authors = tuple(
             name
             for a in (row.get("authorships") or [])
-            if (name := ((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "").strip())
+            if (
+                name := (
+                    (a.get("author") or {}).get("display_name") or a.get("raw_author_name") or ""
+                ).strip()
+            )
         )
-        pubs.append(Publication(title=title, year=year, venue=venue, authors=authors, doi=doi, arxiv=id_arxiv))
+        pubs.append(
+            Publication(title=title, year=year, venue=venue, authors=authors, doi=doi, arxiv=id_arxiv)
+        )
     return pubs
 
 
@@ -299,13 +316,17 @@ def _prefetched_openalex_author_works(
     matched_ids: list[str] = []
 
     if orcid:
-        by_orcid = _json_or_empty(http, "openalex", f"{OA}/authors", {"filter": f"orcid:{orcid}", "per-page": 10})
+        by_orcid = _json_or_empty(
+            http, "openalex", f"{OA}/authors", {"filter": f"orcid:{orcid}", "per-page": 10}
+        )
         for row in by_orcid.get("results") or []:
             key = short_oa(row.get("id"), "A")
             if key and _orcid(row.get("orcid")) == orcid:
                 matched_ids.append(key)
 
-    by_name = _json_or_empty(http, "openalex", f"{OA}/authors", {"search": config.scholar_name_en, "per-page": 25})
+    by_name = _json_or_empty(
+        http, "openalex", f"{OA}/authors", {"search": config.scholar_name_en, "per-page": 25}
+    )
     for row in by_name.get("results") or []:
         key = short_oa(row.get("id"), "A")
         if not key or key in matched_ids or _name_key(row.get("display_name") or "") != target_name:
@@ -342,7 +363,10 @@ def _prefetched_openalex_author_works(
     if coauthors and len(matched_ids) > 1:
         valid_ids = set()
         for w in rows:
-            w_authors = {_name_key((a.get("author") or {}).get("display_name") or "") for a in (w.get("authorships") or [])}
+            w_authors = {
+                _name_key((a.get("author") or {}).get("display_name") or "")
+                for a in (w.get("authorships") or [])
+            }
             if w_authors & coauthors:
                 for a in w.get("authorships") or []:
                     aid = short_oa((a.get("author") or {}).get("id"), "A")
@@ -479,7 +503,8 @@ def _resolve_openalex(
     publications: list[Publication],
     known_works: list[dict],
     orcid: str,
-    *, dblp_available: bool = True,
+    *,
+    dblp_available: bool = True,
 ) -> tuple[list[str], list[str], list[str], int]:
     target_name = _name_key(config.scholar_name_en)
     names = {_name_key(name) for name in config.core_coauthors if _name_key(name)}
@@ -523,7 +548,9 @@ def _resolve_openalex(
     total = int(count) if count.isdecimal() else 0
     verified = set()
     if supplement and orcid:
-        extra = _json_or_empty(http, "openalex", f"{OA}/authors", {"filter": f"orcid:{orcid}", "per-page": 10})
+        extra = _json_or_empty(
+            http, "openalex", f"{OA}/authors", {"filter": f"orcid:{orcid}", "per-page": 10}
+        )
         for row in extra.get("results") or []:
             key = short_oa(row.get("id"), "A")
             if key and _orcid(row.get("orcid")) == orcid:
@@ -587,7 +614,10 @@ def _resolve_openalex(
         orcid_match = key in verified or bool(orcid and candidate_orcid == orcid)
         confirmed = orcid_match or bool(
             (dblp_available and (known_by_author.get(key) or titles))
-            or (history_hits and (len(collaborators) >= 2 or (not dblp_available and known_by_author.get(key))))
+            or (
+                history_hits
+                and (len(collaborators) >= 2 or (not dblp_available and known_by_author.get(key)))
+            )
         )
         overview = (
             f"{key} 分数 {score}，机构 {', '.join(history_hits) or '无匹配'}，"
@@ -635,7 +665,7 @@ def _recover_work_abstract(http: PublicHTTP, pub: Publication) -> str:
             except (ElementTree.ParseError, ValueError):
                 pass
     clean_doi = doi_id(pub.doi)
-    acl_match = re.fullmatch(r"10\.18653/v1/([a-z0-9]+(?:[.-][a-z0-9]+)*)", clean_doi, re.I)
+    acl_match = re.fullmatch(r"10\.18653/v1/([a-z0-9]+(?:[.-][a-z0-9]+)*)", clean_doi, re.IGNORECASE)
     if acl_match:
         identifier = acl_match[1].upper() if re.fullmatch(r"[a-z]\d\d-\d+", acl_match[1]) else acl_match[1]
         resp = http.get("public", f"https://aclanthology.org/{identifier}/")
@@ -644,7 +674,7 @@ def _recover_work_abstract(http: PublicHTTP, pub: Publication) -> str:
             node = soup.select_one(".acl-abstract")
             if node:
                 text = " ".join(node.get_text(" ").split())
-                text = re.sub(r"^Abstract\s*", "", text, flags=re.I).strip()
+                text = re.sub(r"^Abstract\s*", "", text, flags=re.IGNORECASE).strip()
                 if len(text) >= 40:
                     return text
     return ""
@@ -673,24 +703,26 @@ def _deterministic_anchors(pub: Publication, abstract: str) -> tuple[list[str], 
     prefix = prefix.strip()
     if not sep or not (1 <= len(prefix.split()) <= 4 and 2 <= len(prefix) <= 36):
         prefix, subtitle = "", pub.title
-    contribution = re.split(r"\b(?:on|using|with|via|for)\b", subtitle, maxsplit=1, flags=re.I)[0]
-    dataset = re.search(r"\b(?:data\s*sets?|benchmarks?|corpus|corpora|testbeds?)\b", contribution, re.I)
-    topic = re.sub(r"^(?:an?|the)\s+", "", subtitle.strip(), flags=re.I)
+    contribution = re.split(r"\b(?:on|using|with|via|for)\b", subtitle, maxsplit=1, flags=re.IGNORECASE)[0]
+    dataset = re.search(
+        r"\b(?:data\s*sets?|benchmarks?|corpus|corpora|testbeds?)\b", contribution, re.IGNORECASE
+    )
+    topic = re.sub(r"^(?:an?|the)\s+", "", subtitle.strip(), flags=re.IGNORECASE)
     resources = []
     if dataset:
         name = prefix or pub.title
         resources.extend([name, f"{name} dataset"])
-        task = re.split(r"\b(?:for|on|of)\s+", topic, maxsplit=1, flags=re.I)[-1]
+        task = re.split(r"\b(?:for|on|of)\s+", topic, maxsplit=1, flags=re.IGNORECASE)[-1]
         methods = [task if task and normalized_text(task) != normalized_text(name) else f"{name} evaluation"]
     else:
-        core = re.split(r"\s+(?:with|via|using)\s+", topic, maxsplit=1, flags=re.I)[0]
+        core = re.split(r"\s+(?:with|via|using)\s+", topic, maxsplit=1, flags=re.IGNORECASE)[0]
         methods = [prefix, core] if prefix else [core]
     if re.search(
         r"\b(?:we (?:also )?(?:release|publish|open[- ]source) (?:our |the )?"
         r"(?:source )?(?:code(?:base)?|implementation)|our (?:source )?code is "
         r"(?:publicly )?available)\b",
         abstract,
-        re.I,
+        re.IGNORECASE,
     ):
         resources.append(f"{prefix or topic} codebase")
     for match in re.finditer(
@@ -714,10 +746,28 @@ def _valid_model_resource(phrase: str, pub: Publication, abstract: str) -> bool:
     if not _RESOURCE_OWNERSHIP_CUE.search(combined):
         return False
     prefix = pub.title.partition(":")[0].strip()
-    tokens = [w for w in normalized_text(phrase).split() if len(w) >= 3 and w not in {
-        "dataset", "datasets", "benchmark", "benchmarks", "codebase", "repository",
-        "code", "corpus", "test", "set", "sets", "evaluation", "model", "models",
-    }]
+    tokens = [
+        w
+        for w in normalized_text(phrase).split()
+        if len(w) >= 3
+        and w
+        not in {
+            "dataset",
+            "datasets",
+            "benchmark",
+            "benchmarks",
+            "codebase",
+            "repository",
+            "code",
+            "corpus",
+            "test",
+            "set",
+            "sets",
+            "evaluation",
+            "model",
+            "models",
+        }
+    ]
     haystack = normalized_text(combined)
     if prefix and 2 <= len(prefix) <= 32 and normalized_text(prefix) in normalized_text(phrase):
         return True
@@ -829,7 +879,9 @@ def _extract_contribution_and_anchors(
             if normalized_text(value) and normalized_text(value) not in resource_keys
         }.values()
     )
-    resources = list({normalized_text(value): value for value in resources if normalized_text(value)}.values())
+    resources = list(
+        {normalized_text(value): value for value in resources if normalized_text(value)}.values()
+    )
     if not method:
         method = [pub.title]
         resources = [value for value in resources if normalized_text(value) != normalized_text(pub.title)]
@@ -857,7 +909,7 @@ def _venue_weight(venue: str) -> int:
         r"neurips|nips|iclr|icml|aaai|ijcai|kdd|sigir|www|cvpr|iccv|eccv|taslp|"
         r"audio\s+speech\s+lang\.?\s+process|icassp|interspeech)\b",
         venue,
-        re.I,
+        re.IGNORECASE,
     ):
         return 30
     return 12 if venue and "corr" not in venue.casefold() and "arxiv" not in venue.casefold() else 0
@@ -928,7 +980,9 @@ def _extract_work_coauthors(
         ]
     if not raw_names:
         raw_names = [
-            _clean_person_display((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "")
+            _clean_person_display(
+                (a.get("author") or {}).get("display_name") or a.get("raw_author_name") or ""
+            )
             for a in (oa.get("authorships") or [])
         ]
         raw_names = [a for a in raw_names if a]
@@ -969,11 +1023,7 @@ def _deduplicate_editions(publications: list[Publication], config: ScholarConfig
                 doi=existing.doi or pub.doi,
                 arxiv=existing.arxiv or pub.arxiv,
             )
-    return [
-        pub
-        for pub in by_title.values()
-        if config.year_range[0] <= pub.year <= config.year_range[1]
-    ]
+    return [pub for pub in by_title.values() if config.year_range[0] <= pub.year <= config.year_range[1]]
 
 
 def _batch_oa_cite_hints(
@@ -1029,8 +1079,11 @@ def _batch_oa_cite_hints(
 
 
 def _hint(pub: Publication, hints: dict[str, int]) -> int:
-    return max(hints.get(f"doi:{pub.doi}", -1), hints.get(f"arxiv:{pub.arxiv}", -1),
-               hints.get(f"title:{normalized_text(pub.title)}", -1))
+    return max(
+        hints.get(f"doi:{pub.doi}", -1),
+        hints.get(f"arxiv:{pub.arxiv}", -1),
+        hints.get(f"title:{normalized_text(pub.title)}", -1),
+    )
 
 
 def _recover_missing_hints(http: PublicHTTP, pubs: list[Publication], hints: dict[str, int]) -> None:
@@ -1038,11 +1091,12 @@ def _recover_missing_hints(http: PublicHTTP, pubs: list[Publication], hints: dic
     missing = [p for p in pubs if _hint(p, hints) < 0]
     identified = [p for p in missing if p.doi or p.arxiv]
     for offset in range(0, len(identified), 100):
-        batch = identified[offset:offset + 100]
+        batch = identified[offset : offset + 100]
         ids = [f"DOI:{p.doi}" if p.doi else f"ARXIV:{p.arxiv}" for p in batch]
         try:
-            rows = http.post_json("s2", f"{S2}/paper/batch",
-                                  {"fields": "title,year,externalIds,citationCount"}, {"ids": ids})
+            rows = http.post_json(
+                "s2", f"{S2}/paper/batch", {"fields": "title,year,externalIds,citationCount"}, {"ids": ids}
+            )
         except FetchError:
             continue
         if isinstance(rows, list):
@@ -1055,24 +1109,34 @@ def _recover_missing_hints(http: PublicHTTP, pubs: list[Publication], hints: dic
 
     # Bound supplementary requests so that discovery retains its HTTP budget.
     for pub in [p for p in missing if _hint(p, hints) < 0][:12]:
-        matches = _json_or_empty(http, "openalex", f"{OA}/works",
-                                 {"filter": "title.search:" + normalized_text(pub.title), "per-page": 10})
+        matches = _json_or_empty(
+            http,
+            "openalex",
+            f"{OA}/works",
+            {"filter": "title.search:" + normalized_text(pub.title), "per-page": 10},
+        )
         for row in matches.get("results") or []:
             count = row.get("cited_by_count")
-            authors = {_name_key((a.get("author") or {}).get("display_name") or "")
-                       for a in row.get("authorships") or []}
-            if (type(count) is int and count >= 0
-                    and normalized_text(row.get("title") or "") == normalized_text(pub.title)
-                    and (not pub.authors or any(_name_key(a) in authors for a in pub.authors))
-                    and _paper_matches(row, pub, doi_id(row.get("doi")), arxiv_id(row.get("doi") or ""))):
+            authors = {
+                _name_key((a.get("author") or {}).get("display_name") or "")
+                for a in row.get("authorships") or []
+            }
+            if (
+                type(count) is int
+                and count >= 0
+                and normalized_text(row.get("title") or "") == normalized_text(pub.title)
+                and (not pub.authors or any(_name_key(a) in authors for a in pub.authors))
+                and _paper_matches(row, pub, doi_id(row.get("doi")), arxiv_id(row.get("doi") or ""))
+            ):
                 hints[f"title:{normalized_text(pub.title)}"] = count
                 break
         if _hint(pub, hints) < 0:
             # Exact title/year or stable identifier check, using the same
             # cache keys as the final metadata pass.
             s2, oa = _metadata(http, pub)
-            valid = [v for v in (s2.get("citationCount"), oa.get("cited_by_count"))
-                     if type(v) is int and v >= 0]
+            valid = [
+                v for v in (s2.get("citationCount"), oa.get("cited_by_count")) if type(v) is int and v >= 0
+            ]
             if valid:
                 hints[f"title:{normalized_text(pub.title)}"] = max(valid)
 
@@ -1103,8 +1167,10 @@ def _automatic_shortlist(
 
     if coverage is not None:
         counts = [_hint(pub, cite_hints) for pub in deduped]
-        coverage.append(f"初筛 {len(counts)} 篇，缺少被引提示 {counts.count(-1)} 篇，"
-                        f"明确零被引 {counts.count(0)} 篇。缺失值不代表零被引。")
+        coverage.append(
+            f"初筛 {len(counts)} 篇，缺少被引提示 {counts.count(-1)} 篇，"
+            f"明确零被引 {counts.count(0)} 篇。缺失值不代表零被引。"
+        )
 
     def pre_score(pub: Publication) -> tuple[float, int, str]:
         hint_cites = max(0, _hint(pub, cite_hints))
@@ -1188,6 +1254,7 @@ def _select_autonomous_works(
     selected_titles: list[str] = []
 
     for index in range(min(len(enriched), config.max_representative_works)):
+
         def candidate_score(entry: tuple[Publication, dict, dict]) -> tuple[float, int, str]:
             pub, s2, oa = entry
             cites = _citations(s2, oa)
@@ -1235,7 +1302,7 @@ def _select_autonomous_works(
         "自主代表作遴选策略：先合并同一成果的预印本与正式会刊版本并过滤非研究条目，"
         "再综合可用被引数据、载体等级、目标学者署名顺位角色、调查主题契合度与三年研究阶段覆盖度自动排序遴选。"
     )
-    return selected, policy + ''.join(coverage)
+    return selected, policy + "".join(coverage)
 
 
 def run_part_a_m1(
@@ -1262,9 +1329,7 @@ def run_part_a_m1(
             _, oa_prefetched_works = _prefetched_openalex_author_works(config, http, _orcid(orcid))
     else:
         _, oa_prefetched_works = _prefetched_openalex_author_works(config, http, _orcid(orcid))
-        candidate_dois = [
-            d for w in oa_prefetched_works if (d := doi_id(w.get("doi"))) and not arxiv_id(d)
-        ]
+        candidate_dois = [d for w in oa_prefetched_works if (d := doi_id(w.get("doi"))) and not arxiv_id(d)]
         pid = _discover_dblp_pid_via_sparql(
             http,
             config.scholar_name_en,
@@ -1357,7 +1422,8 @@ def run_part_a_m1(
         http,
         publications,
         [oa for _, _, oa, _, _ in selected if oa],
-        orcid, dblp_available=bool(pid),
+        orcid,
+        dblp_available=bool(pid),
     )
     if not pid and not resolved:
         raise FetchError("OpenAlex-only author identity lacks matching affiliation or identifier")
@@ -1374,7 +1440,8 @@ def run_part_a_m1(
         excluded_homonyms=excluded,
         historical_coauthors=(
             _historical_coauthors(publications, config.scholar_name_en)
-            if not config.legacy_frozen_replay and not pins else []
+            if not config.legacy_frozen_replay and not pins
+            else []
         ),
         selection_policy_summary=policy,
         representative_works=works,
@@ -1392,10 +1459,15 @@ def run_part_a_m1(
         observed_gap=f"{config.scholar_name_en} 的机构履历含 {history}，单一同名档案不足以确认身份。",
         action_taken=(
             f"读取 {dblp_source} 中{pid_clause} {len(publications)} 条发表记录，"
-            + ("按机构、作品及核心合作者网络交叉匹配。" if pid else "按单一来源核对机构及署名。") + redirect_clause
+            + ("按机构、作品及核心合作者网络交叉匹配。" if pid else "按单一来源核对机构及署名。")
+            + redirect_clause
         ),
         action_result=(
-            ("；".join(evidence) if evidence else "保留已核验发表清单，未取得足够证据确认额外 OpenAlex 作者档案")
+            (
+                "；".join(evidence)
+                if evidence
+                else "保留已核验发表清单，未取得足够证据确认额外 OpenAlex 作者档案"
+            )
             + f"。排除未交叉验证同名档案 {len(excluded)} 个，作品标识按可用来源记录。"
         ),
         conclusion_delta=(

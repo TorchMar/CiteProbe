@@ -14,17 +14,26 @@ import httpx
 import pymupdf
 
 from citeprobe.contracts import CandidatePoolResult, ReleaseCheckResult, load_scholar_config, read_json_model
+from citeprobe.discovery.scholar_profiler import (
+    Publication,
+    _anchors,
+    _metadata,
+    _pinned_publication,
+    _resolve_first_author_surname,
+    run_part_a_m1,
+)
+from citeprobe.evaluation.release_checker import _dashboard_structure, _Failure, main, run_release_check
 from citeprobe.infra import CacheMissInReplayError, SQLiteCache
-from citeprobe.part_a._http import Download
-from citeprobe.part_a._text import (
-    _author_year_pattern, _fallback_anchor, parse_arxiv_html, parse_grobid_tei, parse_pdf,
+from citeprobe.infra._http import Download
+from citeprobe.retrieval._text import (
+    _author_year_pattern,
+    _fallback_anchor,
+    parse_arxiv_html,
+    parse_grobid_tei,
+    parse_pdf,
 )
-from citeprobe.part_a.citation_collector import _RESOURCES, _resource_pattern_for_work
-from citeprobe.part_a.fulltext_slicer import run_part_a_m3
-from citeprobe.part_a.release_checker import _dashboard_structure, _Failure, main, run_release_check
-from citeprobe.part_a.scholar_profiler import (
-    Publication, _anchors, _metadata, _pinned_publication, _resolve_first_author_surname, run_part_a_m1,
-)
+from citeprobe.retrieval.citation_collector import _RESOURCES, _resource_pattern_for_work
+from citeprobe.retrieval.fulltext_slicer import run_part_a_m3
 
 ROOT = Path(__file__).resolve().parents[2]
 CHEN = load_scholar_config(ROOT / "configs/chen_lu_smoke.yaml")
@@ -55,14 +64,24 @@ class ScholarTests(unittest.TestCase):
             url = request.url
             self.urls.append(url)
             if url.host == "dblp.org":
-                xml = (f"<dblpperson><r><article>{byline}<title>{work.title}</title><year>{work.year}</year>"
-                       f"<ee>https://doi.org/{work.doi}</ee></article></r></dblpperson>")
+                xml = (
+                    f"<dblpperson><r><article>{byline}<title>{work.title}</title><year>{work.year}</year>"
+                    f"<ee>https://doi.org/{work.doi}</ee></article></r></dblpperson>"
+                )
                 return httpx.Response(200, text=xml)
             if url.path.endswith("/authors") and url.params.get("filter"):
-                return httpx.Response(200, json={"results": [
-                    {"id": "A5100605093", "orcid": config.disambiguation_ids.orcid if conflicting else orcid + "/"},
-                    {"id": "A45", "orcid": "https://orcid.org/other"},
-                ]})
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": "A5100605093",
+                                "orcid": config.disambiguation_ids.orcid if conflicting else orcid + "/",
+                            },
+                            {"id": "A45", "orcid": "https://orcid.org/other"},
+                        ]
+                    },
+                )
             if url.path.endswith("/authors"):
                 rows = [{"id": "A42", "display_name": name}]
                 if not outside:
@@ -71,17 +90,26 @@ class ScholarTests(unittest.TestCase):
             if url.path.endswith("/authors/A5100605099"):
                 return httpx.Response(200, json=author)
             if "/works/" in url.path:
-                return httpx.Response(200, json={"id": "W13", "title": work.title, "doi": work.doi,
-                                                 "authorships": [{"author": author}]})
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "W13",
+                        "title": work.title,
+                        "doi": work.doi,
+                        "authorships": [{"author": author}],
+                    },
+                )
             if url.path.endswith("/works"):
                 return httpx.Response(200, json={"results": []})
             return httpx.Response(200, json={"title": work.title, "authors": [{"name": "Wrong Name"}]})
 
         client = httpx.Client
         transport = httpx.MockTransport(respond)
-        with patch("citeprobe.part_a._http.httpx.Client", side_effect=lambda **kw: client(transport=transport)), \
-                patch("citeprobe.part_a._http._public_destination", side_effect=lambda url: url), \
-                patch("citeprobe.part_a._http.RateLimiter.wait"):
+        with (
+            patch("citeprobe.infra._http.httpx.Client", side_effect=lambda **kw: client(transport=transport)),
+            patch("citeprobe.infra._http._public_destination", side_effect=lambda url: url),
+            patch("citeprobe.infra._http.RateLimiter.wait"),
+        ):
             return run_part_a_m1(config, self.cache, Mock())
 
     def test_first_author_and_split_profiles(self):
@@ -90,8 +118,10 @@ class ScholarTests(unittest.TestCase):
         self.assertCountEqual(selection.resolved_author_ids["openalex"], ["A5100605099", "A5100605093"])
         self.assertIn("A42", selection.excluded_homonyms[0])
         self.assertIn("3126", traces[0].action_result)
-        self.assertEqual([u.params["filter"] for u in self.urls if u.path.endswith("/authors") and
-                          "filter" in u.params], ["orcid:0000-0001-8687-4806"])
+        self.assertEqual(
+            [u.params["filter"] for u in self.urls if u.path.endswith("/authors") and "filter" in u.params],
+            ["orcid:0000-0001-8687-4806"],
+        )
 
     def test_publication_owner_outside_search_page(self):
         selection, _ = self.profile(outside=True)
@@ -112,7 +142,9 @@ class ScholarTests(unittest.TestCase):
         self.assertFalse(pinned.authors)
         http = Mock()
         http.json.side_effect = lambda _, url, params: (
-            {"data": [{"title": hint.title, "externalIds": {"DOI": wrong.doi}}]} if url.endswith("/match") else {}
+            {"data": [{"title": hint.title, "externalIds": {"DOI": wrong.doi}}]}
+            if url.endswith("/match")
+            else {}
         )
         self.assertEqual(_metadata(http, pinned), ({}, {}))
 
@@ -120,7 +152,9 @@ class ScholarTests(unittest.TestCase):
         selection, _ = self.profile(WANG)
         work = selection.representative_works[0]
         self.assertEqual(work.first_author_surname, "wang")
-        self.assertFalse(any("orcid:" in str(u.params.get("filter")) or "/authors/" in u.path for u in self.urls))
+        self.assertFalse(
+            any("orcid:" in str(u.params.get("filter")) or "/authors/" in u.path for u in self.urls)
+        )
         self.assertIs(
             _resource_pattern_for_work(work, WANG.scholar_name_en, legacy_frozen=WANG.legacy_frozen_replay),
             _RESOURCES,
@@ -129,15 +163,31 @@ class ScholarTests(unittest.TestCase):
             _resource_pattern_for_work(work, WANG.scholar_name_en, legacy_frozen=False),
             _RESOURCES,
         )
-        self.assertEqual(work.core_method_anchors, ["SumCoT", "four-element extraction (entity, date, event, result)",
-                                                    "element-aware chain-of-thought prompting"])
-        self.assertEqual(work.resource_anchors, ["expert-aligned element-aware test sets",
-                                                 "CNN/DailyMail expert annotations", "XSum expert annotations"])
+        self.assertEqual(
+            work.core_method_anchors,
+            [
+                "SumCoT",
+                "four-element extraction (entity, date, event, result)",
+                "element-aware chain-of-thought prompting",
+            ],
+        )
+        self.assertEqual(
+            work.resource_anchors,
+            [
+                "expert-aligned element-aware test sets",
+                "CNN/DailyMail expert annotations",
+                "XSum expert annotations",
+            ],
+        )
 
     def test_surname_precedence(self):
         pub = Publication("Title", 2021, "ACL")
-        oa = {"authorships": [{"author": {"display_name": "Lu Chen"}},
-                              {"author_position": "first", "raw_author_name": "R.-S. Cao 0002"}]}
+        oa = {
+            "authorships": [
+                {"author": {"display_name": "Lu Chen"}},
+                {"author_position": "first", "raw_author_name": "R.-S. Cao 0002"},
+            ]
+        }
         self.assertEqual(_resolve_first_author_surname(pub, {}, oa, "Lu Chen"), "cao")
         s2 = {"authors": [{"name": "Rui Wang 0015"}]}
         self.assertEqual(_resolve_first_author_surname(pub, s2, oa, "Lu Chen"), "wang")
@@ -165,8 +215,10 @@ class ScholarTests(unittest.TestCase):
         work = self.profile()[0].representative_works[0]
         entry = f"Ruisheng Cao, Lu Chen, and Kai Yu. 2021. {work.title}"
         unknown = work.model_copy(update={"first_author_surname": ""})
-        html = (f"<article><section><p>Following Cao et al. (2021), we use graphs.</p></section>"
-                f"<div class='ltx_bibliography'><li id='b1'>{entry}</li></div></article>")
+        html = (
+            f"<article><section><p>Following Cao et al. (2021), we use graphs.</p></section>"
+            f"<div class='ltx_bibliography'><li id='b1'>{entry}</li></div></article>"
+        )
         hits = parse_arxiv_html(html.encode(), unknown, "W1-C01", "chen")[1]
         self.assertEqual([s.anchor_text for s in hits], ["Cao et al. (2021)"])
         self.assertRegex("Cao et al. (2021)", _author_year_pattern(work, "R. Chen, et al. 2021.", "chen"))
@@ -219,12 +271,22 @@ class ScholarTests(unittest.TestCase):
         pattern = _resource_pattern_for_work(edited, "Lu Chen")
         self.assertRegex("We used WebSRC", pattern)
         self.assertRegex("We used CoSQL", pattern)
-        pool = CandidatePoolResult(funnels=[dict(
-            target_work_id="W1", raw_citation_records=1, deduplicated_total=1,
-            selected_for_fulltext=1, skipped_by_budget=0,
-        )], candidates=[SEED["samples"][0]["citing_candidate"]])
-        with patch("citeprobe.part_a.fulltext_slicer.http_for") as factory, \
-                patch("citeprobe.part_a.fulltext_slicer._grobid_endpoint", return_value=""):
+        pool = CandidatePoolResult(
+            funnels=[
+                {
+                    "target_work_id": "W1",
+                    "raw_citation_records": 1,
+                    "deduplicated_total": 1,
+                    "selected_for_fulltext": 1,
+                    "skipped_by_budget": 0,
+                }
+            ],
+            candidates=[SEED["samples"][0]["citing_candidate"]],
+        )
+        with (
+            patch("citeprobe.retrieval.fulltext_slicer.http_for") as factory,
+            patch("citeprobe.retrieval.fulltext_slicer._grobid_endpoint", return_value=""),
+        ):
             factory.return_value.get.side_effect = lambda _, url: Download(url, 200, "text/html", html)
             corpus, _ = run_part_a_m3(CHEN, selection, pool, self.cache)
             self.assertEqual(corpus.documents[0].initial_slices[0].anchor_text, "Cao et al. (2021)")
@@ -233,8 +295,11 @@ class ScholarTests(unittest.TestCase):
         work = self.profile()[0].representative_works[0]
         for parser, wrapper, linked in [
             (parse_arxiv_html, "<article><section><p>{}</p></section></article>", "<a href='#bib.b2'>{}</a>"),
-            (parse_grobid_tei, "<TEI xmlns='http://www.tei-c.org/ns/1.0'><text><body><p>{}</p></body></text></TEI>",
-             "<ref type='bibr' target='#b2'>{}</ref>"),
+            (
+                parse_grobid_tei,
+                "<TEI xmlns='http://www.tei-c.org/ns/1.0'><text><body><p>{}</p></body></text></TEI>",
+                "<ref type='bibr' target='#b2'>{}</ref>",
+            ),
         ]:
             with self.subTest(parser=parser.__name__):
                 cite = "Cao et al. (2021)"
@@ -276,8 +341,15 @@ class ReleaseTests(unittest.TestCase):
         self.out = self.root / "reports"
         self.cache = SQLiteCache(self.root / "cache.db")
         self.cache.set("test", "ok", 1)
-        for file in [".gitignore", "pyproject.toml", ".env.example", "configs/chen_lu_smoke.yaml",
-                     "configs/wang_rui_mvp.yaml", "configs/wang_rui_full.yaml", "data/fellows_snapshot_seed.json"]:
+        for file in [
+            ".gitignore",
+            "pyproject.toml",
+            ".env.example",
+            "configs/chen_lu_smoke.yaml",
+            "configs/wang_rui_mvp.yaml",
+            "configs/wang_rui_full.yaml",
+            "data/fellows_snapshot_seed.json",
+        ]:
             target = self.root / file
             target.parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / file, target)
@@ -285,21 +357,60 @@ class ReleaseTests(unittest.TestCase):
         sample = SEED["samples"][0]
         record = sample["evidence_record"]
         self.config = load_scholar_config(ROOT / "configs/wang_rui_full.yaml").model_copy(
-            update={"max_representative_works": 1, "ecosystem_targets": []})
-        names = dict(scholar_name_zh=self.config.scholar_name_zh, scholar_name_en=self.config.scholar_name_en)
-        self.write("part_a/representative_works.json", dict(
-            **names, selection_policy_summary="单篇离线测试", representative_works=SEED["works"][:1]))
-        funnel = dict(target_work_id="W1", raw_citation_records=2, deduplicated_total=1,
-                      selected_for_fulltext=1, skipped_by_budget=0)
-        self.write("part_a/citing_candidates.json", dict(funnels=[funnel], candidates=[sample["citing_candidate"]]))
-        self.write("part_a/parsed_citations.json", dict(documents=[dict(
-            citing_work_id=record["citing_work_id"], target_work_id="W1", has_fulltext=True,
-            version_read=record["version_read"], paragraphs=sample["context_paragraphs"])]))
+            update={"max_representative_works": 1, "ecosystem_targets": []}
+        )
+        names = {
+            "scholar_name_zh": self.config.scholar_name_zh,
+            "scholar_name_en": self.config.scholar_name_en,
+        }
+        self.write(
+            "part_a/representative_works.json",
+            dict(**names, selection_policy_summary="单篇离线测试", representative_works=SEED["works"][:1]),
+        )
+        funnel = {
+            "target_work_id": "W1",
+            "raw_citation_records": 2,
+            "deduplicated_total": 1,
+            "selected_for_fulltext": 1,
+            "skipped_by_budget": 0,
+        }
+        self.write(
+            "part_a/citing_candidates.json", {"funnels": [funnel], "candidates": [sample["citing_candidate"]]}
+        )
+        self.write(
+            "part_a/parsed_citations.json",
+            {
+                "documents": [
+                    {
+                        "citing_work_id": record["citing_work_id"],
+                        "target_work_id": "W1",
+                        "has_fulltext": True,
+                        "version_read": record["version_read"],
+                        "paragraphs": sample["context_paragraphs"],
+                    }
+                ]
+            },
+        )
         self.write("evidence_table.json", [record])
-        self.write("coverage_stats.json", dict(**names, per_work=[dict(
-            **funnel, positive_impact_count=0, method_adoption_count=0, method_extension_count=0,
-            positive_eval_only_count=0, resource_reuse_only_count=0, background_filtered_count=1,
-            negative_filtered_count=0, unknown_no_fulltext_count=0)]))
+        self.write(
+            "coverage_stats.json",
+            dict(
+                **names,
+                per_work=[
+                    dict(
+                        **funnel,
+                        positive_impact_count=0,
+                        method_adoption_count=0,
+                        method_extension_count=0,
+                        positive_eval_only_count=0,
+                        resource_reuse_only_count=0,
+                        background_filtered_count=1,
+                        negative_filtered_count=0,
+                        unknown_no_fulltext_count=0,
+                    )
+                ],
+            ),
+        )
         self.write("audit_report.json", {"passed": True})
         for file in ("decision_trace.jsonl", "part_a/part_a_traces.jsonl"):
             self.write(file, sample["linked_traces"][0])
@@ -321,8 +432,12 @@ class ReleaseTests(unittest.TestCase):
 
     def test_success_and_read_only(self):
         def digest():
-            return {p: hashlib.sha256(p.read_bytes()).digest() for p in self.root.rglob("*")
-                    if p.is_file() and not p.is_relative_to(self.out)}
+            return {
+                p: hashlib.sha256(p.read_bytes()).digest()
+                for p in self.root.rglob("*")
+                if p.is_file() and not p.is_relative_to(self.out)
+            }
+
         before = digest()
         report = self.check()
         self.assertEqual(len(report.checks), 11)
@@ -344,16 +459,20 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("TestStudent", content)
 
     def test_public_urls_and_local_paths_in_json(self):
-        self.write("public.json", {"url": "https://example.org/users/author/论文/1",
-                                   "title": "task-classification-benchmark"})
+        self.write(
+            "public.json",
+            {"url": "https://example.org/users/author/论文/1", "title": "task-classification-benchmark"},
+        )
         self.check()
         private = "E:" + "/文档/文件"
         (self.run_dir / "private.json").write_text(json.dumps({"source": private}), encoding="utf-8")
         self.check("SEC-03")
 
     def test_wrong_publication_and_mismatched_evidence(self):
-        for name, field in [("part_a/representative_works.json", "representative_works"),
-                            ("evidence_table.json", None)]:
+        for name, field in [
+            ("part_a/representative_works.json", "representative_works"),
+            ("evidence_table.json", None),
+        ]:
             with self.subTest(name=name):
                 path = self.run_dir / name
                 original = path.read_bytes()
@@ -373,8 +492,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_external_dashboard_assets_and_duplicate_trace(self):
         path = self.run_dir / "survey_report.html"
-        path.write_text('<a href="https://example.org/source">来源</a><img src="data:image/png;base64,AA==">',
-                        encoding="utf-8")
+        path.write_text(
+            '<a href="https://example.org/source">来源</a><img src="data:image/png;base64,AA==">',
+            encoding="utf-8",
+        )
         self.check()
         path.write_text('<img src="//example.org/image.png">', encoding="utf-8")
         trace = self.run_dir / "decision_trace.jsonl"
@@ -392,15 +513,18 @@ class ReleaseTests(unittest.TestCase):
         self.check("CON-01", "CON-02")
 
     def test_ecosystem_must_belong_to_target_scholar(self):
-        self.write("part_a/ecosystem_impact.json", dict(scholar_name_zh=CHEN.scholar_name_zh,
-                                                       scholar_name_en=CHEN.scholar_name_en))
+        self.write(
+            "part_a/ecosystem_impact.json",
+            {"scholar_name_zh": CHEN.scholar_name_zh, "scholar_name_en": CHEN.scholar_name_en},
+        )
         self.check("CON-03")
 
     def test_invalid_audit_and_missing_deliverables(self):
         self.write("part_a/ablation_metrics.json", {})
         (self.run_dir / "decision_trace.jsonl").unlink()
         (self.run_dir / "survey_report.html").write_text(
-            "<link href='https://example.org/site.css' rel='stylesheet'>", encoding="utf-8")
+            "<link href='https://example.org/site.css' rel='stylesheet'>", encoding="utf-8"
+        )
         self.check("CON-03", "DEL-01", "DEL-02")
 
     def replay_frozen_evidence(self, config, part_a, output, seed, cache, llm):
@@ -409,14 +533,16 @@ class ReleaseTests(unittest.TestCase):
         shutil.copyfile(self.run_dir / "evidence_table.json", output / "evidence_table.json")
 
     def test_warm_and_cold_replay_never_loads_dotenv(self):
-        self.enterContext(patch("citeprobe.part_b.pipeline.run_part_b", side_effect=self.replay_frozen_evidence))
+        self.enterContext(
+            patch("citeprobe.verification.pipeline.run_part_b", side_effect=self.replay_frozen_evidence)
+        )
         smoke = self.root / "runs/smoke"
         shutil.copytree(self.run_dir, smoke)
         self.cache.set("part_a_http_dblp", "test", True)
         cold = SQLiteCache(self.root / "cold.db")
         original = self.cache
         hot = original.db_path
-        options = dict(smoke_config=self.config, smoke_run_dir=smoke, verify_replay=True)
+        options = {"smoke_config": self.config, "smoke_run_dir": smoke, "verify_replay": True}
 
         def digest():
             return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (hot, cold.db_path)}
@@ -426,18 +552,25 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(cache.replay_only)
             self.assertNotIn(cache.db_path, (hot, cold.db_path))
             self.assertTrue(cache.get("part_a_http_dblp", "test"))
-            return {k: self.run_dir / "part_a" / (k + ".json")
-                    for k in ("representative_works", "citing_candidates", "parsed_citations")}
+            return {
+                k: self.run_dir / "part_a" / (k + ".json")
+                for k in ("representative_works", "citing_candidates", "parsed_citations")
+            }
 
         before = digest()
-        with chdir(self.root), patch("citeprobe.infra.llm.load_dotenv_if_exists",
-                                    side_effect=AssertionError("dotenv")), patch("httpx.Client.send") as send:
+        with (
+            chdir(self.root),
+            patch("citeprobe.infra.llm.load_dotenv_if_exists", side_effect=AssertionError("dotenv")),
+            patch("httpx.Client.send") as send,
+        ):
             for present in (False, True):
                 with self.subTest(present=present):
                     if present:
                         # Synthetic empty fixture, outside the checkout and the delivery package.
                         (self.root / ".env").touch()
-                    with patch("citeprobe.part_a.release_checker.run_part_a", side_effect=replay) as runner:
+                    with patch(
+                        "citeprobe.evaluation.release_checker.run_part_a", side_effect=replay
+                    ) as runner:
                         self.check(**options)
                         self.assertEqual(runner.call_count, 2)
                         result = self.check("REP-02-SMOKE", smoke_cache_db=cold.db_path, **options)
@@ -460,9 +593,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(missing.parent.exists())
 
     def test_legacy_baseline_does_not_certify_final_delivery(self):
-        header = ("evidence_id,target_work_id,citing_work_id,citing_title,citing_year,citing_venue,"
-                  "verification_status,citation_category,secondary_positive_evaluation,included_in_positive_impact,"
-                  "version_read_label,version_read_url,notable_authors,verbatim_quotes,decision_rationale,linked_trace_ids")
+        header = (
+            "evidence_id,target_work_id,citing_work_id,citing_title,citing_year,citing_venue,"
+            "verification_status,citation_category,secondary_positive_evaluation,included_in_positive_impact,"
+            "version_read_label,version_read_url,notable_authors,verbatim_quotes,decision_rationale,linked_trace_ids"
+        )
         (self.run_dir / "evidence_table.csv").write_text(header, encoding="utf-8")
         base = self.check()
         self.assertIn("冻结基线", base.summary)
@@ -472,10 +607,23 @@ class ReleaseTests(unittest.TestCase):
 
     def test_direct_entry_prevents_eager_creation_or_dotenv_load(self):
         path = self.root / "missing-cache" / "db"
-        with chdir(self.root), redirect_stdout(StringIO()), patch("citeprobe.infra.llm.load_dotenv_if_exists") as loader:
+        with (
+            chdir(self.root),
+            redirect_stdout(StringIO()),
+            patch("citeprobe.infra.llm.load_dotenv_if_exists") as loader,
+        ):
             (self.root / ".env").touch()
-            status = main(["--cache-db", str(path), "--run-dir", str(self.run_dir),
-                           "--out-dir", str(self.out), "--verify-replay"])
+            status = main(
+                [
+                    "--cache-db",
+                    str(path),
+                    "--run-dir",
+                    str(self.run_dir),
+                    "--out-dir",
+                    str(self.out),
+                    "--verify-replay",
+                ]
+            )
             self.assertEqual(status, 1)
             loader.assert_not_called()
         self.assertFalse(path.parent.exists())
@@ -487,22 +635,40 @@ class ReleaseTests(unittest.TestCase):
 
         missing = self.root / "absent" / "db"
         with redirect_stdout(StringIO()), patch("citeprobe.cli.load_dotenv_if_exists") as loader:
-            status = cli_main(["check-release", "--cache-db", str(missing), "--run-dir", str(self.run_dir),
-                               "--out-dir", str(self.out), "--verify-replay", "--final",
-                               "--smoke-cache-db", str(missing)])
+            status = cli_main(
+                [
+                    "check-release",
+                    "--cache-db",
+                    str(missing),
+                    "--run-dir",
+                    str(self.run_dir),
+                    "--out-dir",
+                    str(self.out),
+                    "--verify-replay",
+                    "--final",
+                    "--smoke-cache-db",
+                    str(missing),
+                ]
+            )
             self.assertEqual(status, 1)
             loader.assert_not_called()
         self.assertFalse(missing.parent.exists())
 
     def test_own_branch_and_integrated_report_formats(self):
         from citeprobe.infra.llm import BudgetExceededError
-        from citeprobe.part_b.pipeline import run_part_b
+        from citeprobe.verification.pipeline import run_part_b
 
         llm = Mock()
         llm.chat_json.side_effect = llm.chat.side_effect = BudgetExceededError("test")
         with patch("httpx.Client.send") as network:
-            outputs = run_part_b(self.config, self.run_dir / "part_a", self.run_dir,
-                                 self.root / "data/fellows_snapshot_seed.json", self.cache, llm)
+            outputs = run_part_b(
+                self.config,
+                self.run_dir / "part_a",
+                self.run_dir,
+                self.root / "data/fellows_snapshot_seed.json",
+                self.cache,
+                llm,
+            )
             network.assert_not_called()
         self.check()
         # Exercise the producer available in this checkout without changing Part B.
@@ -512,9 +678,13 @@ class ReleaseTests(unittest.TestCase):
         self.check("DEL-04", final_delivery=True)
         for name, old, new in (
             ("survey_report.html", "afterprint", "invalid"),
-            ("survey_report.html", '原文支撑理由', '缺失问题'),
+            ("survey_report.html", "原文支撑理由", "缺失问题"),
             ("survey_report.md", "## 证据表", "## 已改动"),
-            ("defense_and_report_pack.json", '"all_funnels_conserved": true', '"all_funnels_conserved": false'),
+            (
+                "defense_and_report_pack.json",
+                '"all_funnels_conserved": true',
+                '"all_funnels_conserved": false',
+            ),
             ("evidence_table.csv", "W1-E01", "W1-E99"),
         ):
             with self.subTest(name=name, old=old):
@@ -528,7 +698,7 @@ class ReleaseTests(unittest.TestCase):
                     path.write_bytes(original)
 
     def test_final_requires_ledger_and_cross_scholar_run(self):
-        from citeprobe.part_a.release_checker import _CSV_HEADER
+        from citeprobe.evaluation.release_checker import _CSV_HEADER
 
         (self.run_dir / "evidence_table.csv").write_text(",".join(_CSV_HEADER), encoding="utf-8")
         final = self.check("DEL-03", "CON-04", "DEL-04", "REP-02", final_delivery=True, verify_replay=True)
@@ -537,13 +707,16 @@ class ReleaseTests(unittest.TestCase):
 
     def test_missing_question_or_print_restore_is_blocking(self):
         cases = [{"evidence_id": "W4-E18"}]
-        page = ('<style>@page {size:A4 portrait} @media print {}</style>'
-                '<div id="paper"></div><a href="#defense-case"></a>'
-                '<script id="citeprobe-state" type="application/json">'
-                + json.dumps({"defense_cases": cases}) + '</script>'
-                '<script>判断依据所在 原文支撑理由 下一步动作的决策依据 缺少该材料时结论如何调整 '
-                'window.addEventListener("beforeprint",start);'
-                'window.addEventListener("afterprint",finish)</script>')
+        page = (
+            "<style>@page {size:A4 portrait} @media print {}</style>"
+            '<div id="paper"></div><a href="#defense-case"></a>'
+            '<script id="citeprobe-state" type="application/json">'
+            + json.dumps({"defense_cases": cases})
+            + "</script>"
+            "<script>判断依据所在 原文支撑理由 下一步动作的决策依据 缺少该材料时结论如何调整 "
+            'window.addEventListener("beforeprint",start);'
+            'window.addEventListener("afterprint",finish)</script>'
+        )
         _dashboard_structure(page, cases)
         for field in ("W4-E18", "原文支撑理由", "paper", "@media print", "afterprint"):
             with self.subTest(field=field), self.assertRaises(_Failure):
@@ -551,22 +724,46 @@ class ReleaseTests(unittest.TestCase):
 
     def _stop(self, fulltext):
         row = dict(SEED["samples"][0]["evidence_record"])
-        row.update(verification_status="Unverified_No_FullText", citation_category="Unknown_No_FullText",
-                   mentions=[], notable_authors=[], included_in_positive_impact=False, linked_trace_ids=["budget"])
+        row.update(
+            verification_status="Unverified_No_FullText",
+            citation_category="Unknown_No_FullText",
+            mentions=[],
+            notable_authors=[],
+            included_in_positive_impact=False,
+            linked_trace_ids=["budget"],
+        )
         if not fulltext:
-            row["version_read"] = dict(source_tier="L4_none", parser_engine="none", version_label="缺全文")
-            self.write("part_a/parsed_citations.json", dict(documents=[dict(
-                citing_work_id=row["citing_work_id"], target_work_id="W1", has_fulltext=False,
-                version_read=row["version_read"])]))
+            row["version_read"] = {
+                "source_tier": "L4_none",
+                "parser_engine": "none",
+                "version_label": "缺全文",
+            }
+            self.write(
+                "part_a/parsed_citations.json",
+                {
+                    "documents": [
+                        {
+                            "citing_work_id": row["citing_work_id"],
+                            "target_work_id": "W1",
+                            "has_fulltext": False,
+                            "version_read": row["version_read"],
+                        }
+                    ]
+                },
+            )
         self.write("evidence_table.json", [row])
         stats = json.loads((self.run_dir / "coverage_stats.json").read_bytes())
         stats["per_work"][0].update(unknown_no_fulltext_count=1, background_filtered_count=0)
         self.write("coverage_stats.json", stats)
         trace = dict(SEED["samples"][0]["linked_traces"][0])
-        trace.update(trace_id="budget", trigger_code="T6_Stop_Unknown_Or_Budget",
-                     target_work_id="W1", citing_work_id=row["citing_work_id"],
-                     observed_gap="无法取得公开全文或调用预算耗尽。",
-                     action_result="LLM 调用预算耗尽，停止继续核查。" if fulltext else "未取得公开全文")
+        trace.update(
+            trace_id="budget",
+            trigger_code="T6_Stop_Unknown_Or_Budget",
+            target_work_id="W1",
+            citing_work_id=row["citing_work_id"],
+            observed_gap="无法取得公开全文或调用预算耗尽。",
+            action_result="LLM 调用预算耗尽，停止继续核查。" if fulltext else "未取得公开全文",
+        )
         self.write("decision_trace.jsonl", trace)
         return trace
 
@@ -581,8 +778,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_unverified_with_text_requires_matching_budget_event(self):
         trace = self._stop(True)
-        for field, value in [("trace_id", "other"), ("target_work_id", "W3"), ("citing_work_id", "W1-C99"),
-                             ("trigger_code", "T1_Disambiguation"), ("action_result", "未取得公开全文")]:
+        for field, value in [
+            ("trace_id", "other"),
+            ("target_work_id", "W3"),
+            ("citing_work_id", "W1-C99"),
+            ("trigger_code", "T1_Disambiguation"),
+            ("action_result", "未取得公开全文"),
+        ]:
             with self.subTest(field=field):
                 self.write("decision_trace.jsonl", {**trace, field: value})
                 self.check("CON-02")
@@ -595,8 +797,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("part_a_http_dblp", report.checks[-1].detail)
 
     def test_replay_compares_work_identity_and_paragraphs(self):
-        original = {k: self.run_dir / "part_a" / (k + ".json")
-                    for k in ("representative_works", "citing_candidates", "parsed_citations")}
+        original = {
+            k: self.run_dir / "part_a" / (k + ".json")
+            for k in ("representative_works", "citing_candidates", "parsed_citations")
+        }
         for key in ("representative_works", "parsed_citations"):
             with self.subTest(key=key):
                 data = json.loads(original[key].read_bytes())
@@ -606,23 +810,34 @@ class ReleaseTests(unittest.TestCase):
                     data["documents"][0]["paragraphs"][0]["text"] = "Different text"
                 self.write("changed.json", data)
                 changed = {**original, key: self.run_dir / "changed.json"}
-                with patch("citeprobe.part_a.release_checker.run_part_a", return_value=changed):
+                with patch("citeprobe.evaluation.release_checker.run_part_a", return_value=changed):
                     self.check("REP-02", verify_replay=True)
 
     def test_replay_uses_disposable_copy_and_checks_smoke(self):
-        classify = self.enterContext(patch("citeprobe.part_b.pipeline.run_part_b", side_effect=self.replay_frozen_evidence))
+        classify = self.enterContext(
+            patch("citeprobe.verification.pipeline.run_part_b", side_effect=self.replay_frozen_evidence)
+        )
+
         def replay(config, out_dir, cache, llm, selection_from=None):
             self.assertIs(cache, llm.cache)
             self.assertTrue(cache.replay_only)
             self.assertNotEqual(cache.db_path, self.cache.db_path)
-            return {k: self.run_dir / "part_a" / (k + ".json")
-                    for k in ("representative_works", "citing_candidates", "parsed_citations")}
+            return {
+                k: self.run_dir / "part_a" / (k + ".json")
+                for k in ("representative_works", "citing_candidates", "parsed_citations")
+            }
+
         smoke = self.root / "runs/smoke"
         shutil.copytree(self.run_dir, smoke)
-        with patch("citeprobe.part_a.release_checker.run_part_a", side_effect=replay) as runner:
+        with patch("citeprobe.evaluation.release_checker.run_part_a", side_effect=replay) as runner:
             controls = [run / "part_a/representative_works.json" for run in (self.run_dir, smoke)]
-            self.check(verify_replay=True, smoke_config=self.config, smoke_run_dir=smoke,
-                       selection_from=controls[0], smoke_selection_from=controls[1])
+            self.check(
+                verify_replay=True,
+                smoke_config=self.config,
+                smoke_run_dir=smoke,
+                selection_from=controls[0],
+                smoke_selection_from=controls[1],
+            )
             self.assertEqual(runner.call_count, 2)
             self.assertEqual(classify.call_count, 2)
             self.assertEqual([call.kwargs["selection_from"] for call in runner.call_args_list], controls)

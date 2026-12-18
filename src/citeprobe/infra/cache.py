@@ -18,7 +18,9 @@ class CacheMissInReplayError(RuntimeError):
 class SQLiteCache:
     """Thread-safe local SQLite cache supporting deterministic offline replay."""
 
-    def __init__(self, db_path: str | Path = ".cache/citeprobe_cache.sqlite3", replay_only: bool = False) -> None:
+    def __init__(
+        self, db_path: str | Path = ".cache/citeprobe_cache.sqlite3", replay_only: bool = False
+    ) -> None:
         self.db_path = Path(db_path)
         self.replay_only = replay_only
         self._lock = threading.Lock()

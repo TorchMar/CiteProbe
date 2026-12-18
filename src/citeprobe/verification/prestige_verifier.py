@@ -46,7 +46,9 @@ _WD_LIMITER = RateLimiter(0.35)
 _ACL_URL = "https://www.aclweb.org/aclwiki/ACL_Fellows"
 _wd_blocked: WeakSet[SQLiteCache] = WeakSet()
 _HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
-_USER_AGENT = "CiteProbe/1.0 (https://www.sjtu.edu.cn/; SJTU CS4314 academic citation verification) python-httpx"
+_USER_AGENT = (
+    "CiteProbe/1.0 (https://www.sjtu.edu.cn/; SJTU CS4314 academic citation verification) python-httpx"
+)
 
 _H_INDEX_THRESHOLD = 35
 _CITED_BY_THRESHOLD = 5000
@@ -239,7 +241,9 @@ def _cached_lookup(cache: SQLiteCache, namespace: str, url: str, fetch):
         except httpx.HTTPStatusError as exc:
             if wikidata and exc.response.status_code in (403, 429):
                 _wd_blocked.add(cache)
-                logging.getLogger(__name__).warning("Wikidata HTTP %s，本次调研停止追加查询。", exc.response.status_code)
+                logging.getLogger(__name__).warning(
+                    "Wikidata HTTP %s，本次调研停止追加查询。", exc.response.status_code
+                )
             return {}
         except (httpx.HTTPError, ValueError):
             return {}
@@ -311,7 +315,9 @@ def _affiliation_matches_org(affiliation: str, org: str) -> bool:
             continue
         for clause in re.split(r"\s+and\s+|[;,/|]", _norm(affiliation)):
             actual = tokens(clause)
-            if actual == target or (actual[:len(target)] == target and actual[len(target)] in {"usa", "uk", "china"}):
+            if actual == target or (
+                actual[: len(target)] == target and actual[len(target)] in {"usa", "uk", "china"}
+            ):
                 return True
     return False
 
@@ -323,22 +329,25 @@ def _match_acl_directory(author: CitingAuthorRaw, directory: dict) -> dict | Non
     name, org, year = entries[0]
     if len(_name_key(name).split()) < 2 or not _affiliation_matches_org(author.affiliation, org):
         return None
-    return dict(honor_title="ACL Fellow", verification_source_type="acl_directory",
-                official_verification_url=f"{_ACL_URL}#{year}_Fellows",
-                verification_note=f"{year} ACL Fellows · {name} · {org}")
+    return {
+        "honor_title": "ACL Fellow",
+        "verification_source_type": "acl_directory",
+        "official_verification_url": f"{_ACL_URL}#{year}_Fellows",
+        "verification_note": f"{year} ACL Fellows · {name} · {org}",
+    }
 
 
 def _extract_qid(value: str | None) -> str:
     if not value or not isinstance(value, str):
         return ""
-    m = re.search(r"\b(Q\d+)\b", value.strip(), re.I)
+    m = re.search(r"\b(Q\d+)\b", value.strip(), re.IGNORECASE)
     return m.group(1).upper() if m else ""
 
 
 def _extract_orcid_digits(value: str | None) -> str:
     if not value or not isinstance(value, str):
         return ""
-    m = re.search(r"((?:\d{4}-){3}\d{3}[\dX])", value, re.I)
+    m = re.search(r"((?:\d{4}-){3}\d{3}[\dX])", value, re.IGNORECASE)
     return m.group(1).upper() if m else ""
 
 
@@ -375,7 +384,7 @@ def _verify_wikidata_prestige(
     oa_short = raw_oa.rsplit("/", 1)[-1].upper() if raw_oa else ""
     if re.fullmatch(r"A\d+", oa_short):
         oa_url = f"https://api.openalex.org/authors/{oa_short}?select=id,ids"
-        oa_ids = (_cached_lookup(cache, "prestige_oa_ids", oa_url, _fetch_oa_author_ids).get("ids") or {})
+        oa_ids = _cached_lookup(cache, "prestige_oa_ids", oa_url, _fetch_oa_author_ids).get("ids") or {}
         qid = _extract_qid(oa_ids.get("wikidata"))
         orcid = _extract_orcid_digits(oa_ids.get("orcid"))
 
@@ -399,9 +408,12 @@ def _verify_wikidata_prestige(
         "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels|descriptions|claims"
         "&languages=en|zh&ids=" + "|".join(candidate_qids[:4])
     )
-    entities = (_cached_lookup(cache, "prestige_wd_entities", ent_url, _fetch_wikidata_json).get("entities") or {})
+    entities = (
+        _cached_lookup(cache, "prestige_wd_entities", ent_url, _fetch_wikidata_json).get("entities") or {}
+    )
     author_affil_tokens = {
-        tok for tok in re.findall(r"[a-z0-9]{4,}", _norm(author.affiliation))
+        tok
+        for tok in re.findall(r"[a-z0-9]{4,}", _norm(author.affiliation))
         if tok not in {"university", "institute", "department", "school", "college", "laboratory", "center"}
     }
 
@@ -417,9 +429,8 @@ def _verify_wikidata_prestige(
         if "Q5" not in _claim_entity_ids(claims, "P31"):
             continue
         label_en = ((entity.get("labels") or {}).get("en") or {}).get("value", "")
-        if label_en and _name_key(label_en) != _name_key(author.name):
-            if not linked_from_oa:
-                continue
+        if label_en and _name_key(label_en) != _name_key(author.name) and not linked_from_oa:
+            continue
         wd_orcids = {_extract_orcid_digits(v) for v in _claim_string_values(claims, "P496")}
         wd_orcids.discard("")
         if orcid and wd_orcids and orcid not in wd_orcids:
@@ -439,7 +450,12 @@ def _verify_wikidata_prestige(
                         "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels"
                         "&languages=en&ids=" + "|".join(emp_qids)
                     )
-                    emp_ents = (_cached_lookup(cache, "prestige_wd_labels", emp_url, _fetch_wikidata_json).get("entities") or {})
+                    emp_ents = (
+                        _cached_lookup(cache, "prestige_wd_labels", emp_url, _fetch_wikidata_json).get(
+                            "entities"
+                        )
+                        or {}
+                    )
                     emp_text += " " + " ".join(
                         (((e.get("labels") or {}).get("en") or {}).get("value", "")).lower()
                         for e in emp_ents.values()
@@ -466,7 +482,9 @@ def _verify_wikidata_prestige(
         "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=labels"
         "&languages=en|zh&ids=" + "|".join(lookup_ids)
     )
-    lbl_entities = (_cached_lookup(cache, "prestige_wd_labels", lbl_url, _fetch_wikidata_json).get("entities") or {})
+    lbl_entities = (
+        _cached_lookup(cache, "prestige_wd_labels", lbl_url, _fetch_wikidata_json).get("entities") or {}
+    )
 
     honors: list[str] = []
     for aid in award_qids:
@@ -617,12 +635,13 @@ def _resolve_abbreviated_variants(
         # cannot establish an individual's employer.
         for line in byline:
             for full_name in [*expanded_names, author.name]:
-                match = re.match(_name_pattern(full_name) + r"\s+([^,;@\d]{4,90})", line, re.I)
+                match = re.match(_name_pattern(full_name) + r"\s+([^,;@\d]{4,90})", line, re.IGNORECASE)
                 if not match:
                     continue
                 institution = re.match(
                     r"((?:[\w.ÖÄÜöäüß'-]+ ){1,6}(?:University|Institute of Technology|Research Center))\b",
-                    match[1], re.I,
+                    match[1],
+                    re.IGNORECASE,
                 )
                 if institution:
                     affil = institution[1]
@@ -703,8 +722,8 @@ def _verify_official_homepage(
         parts = [p for p in author.name.replace(".", " ").split() if not p.isdecimal()]
         last_name = parts[-1] if parts else ""
         surname_mentions = re.findall(rf"\b[A-Z][\w-]+(?:\s+[A-Z]\.)?\s+{re.escape(last_name)}\b", text)
-        ambiguous = any(not re.fullmatch(author_pattern, n, re.I) for n in surname_mentions)
-        if len(last_name) >= 2 and not ambiguous and re.match(r"\s*" + author_pattern, text, re.I):
+        ambiguous = any(not re.fullmatch(author_pattern, n, re.IGNORECASE) for n in surname_mentions)
+        if len(last_name) >= 2 and not ambiguous and re.match(r"\s*" + author_pattern, text, re.IGNORECASE):
             honorific_bio = re.search(
                 rf"\b(?:Dr\.?|Prof\.?|Professor)\s+{re.escape(last_name)}\b"
                 + relationship
@@ -720,9 +739,7 @@ def _verify_official_homepage(
                     re.sub(r"\s+", " ", honorific_bio.group()).strip(),
                 )
         header_bio = re.search(
-            author_pattern
-            + r"(?:\s+[A-Z][A-Za-z.-]*){0,6}\s+(?:Professor|Chair)\s+"
-            + multi_title,
+            author_pattern + r"(?:\s+[A-Z][A-Za-z.-]*){0,6}\s+(?:Professor|Chair)\s+" + multi_title,
             text,
         )
         if header_bio:
@@ -797,18 +814,27 @@ def verify_notable_authors(
                     )
                     if expanded_names:
                         probe_authors = [
-                            author.model_copy(update={"name": full_name, "affiliation": resolved_affil or author.affiliation})
+                            author.model_copy(
+                                update={
+                                    "name": full_name,
+                                    "affiliation": resolved_affil or author.affiliation,
+                                }
+                            )
                             for full_name in expanded_names
                         ]
                         # Check ACL directory and static snapshot again once abbreviated name is expanded
                         for probe in probe_authors:
-                            matched_exp = _match_acl_directory(probe, acl_directory or {}) or _match_scholar(probe, scholars)
+                            matched_exp = _match_acl_directory(probe, acl_directory or {}) or _match_scholar(
+                                probe, scholars
+                            )
                             if matched_exp is not None and not matched_exp.get("_needs_affiliation_review"):
                                 honor = matched_exp.get("honor_title", "领域会士")
                                 url = matched_exp.get("official_verification_url", "")
                                 if not url.startswith(("http://", "https://")):
                                     url = "https://www.aclweb.org/aclwiki/ACL_Fellows"
-                                snippet = matched_exp.get("verification_note", "Listed in the official fellows directory.")
+                                snippet = matched_exp.get(
+                                    "verification_note", "Listed in the official fellows directory."
+                                )
                                 snippet += f"（缩写署名 {author.name} 对应作者档案 {probe.name}）"
                                 if byline_match:
                                     snippet += "（机构由本人署名行佐证。）"

@@ -10,37 +10,35 @@ from pathlib import Path
 
 from citeprobe.contracts import (
     AuditReport,
-    EvidenceRecord,
-    load_scholar_config,
     CandidatePoolResult,
     CitationAnchorSlice,
     CitationCategory,
     DecisionTraceEvent,
     DocParagraph,
+    EvidenceRecord,
     ParsedCitationDoc,
     ParsedCorpusResult,
-    TriggerCode,
     VersionReadInfo,
-    WorkSelectionResult,
     WorkFunnelInit,
+    load_scholar_config,
 )
-from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
+from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.part_b import run_part_b
-from citeprobe.part_b.auditor_and_reporter import (
+from citeprobe.reporting.auditor_and_reporter import (
     RestraintAuditor,
     _actor_phrase,
     _compute_coverage_stats,
     _deterministic_section,
     _llm_report_section,
 )
-from citeprobe.part_b.dashboard import (
+from citeprobe.reporting.dashboard import (
     build_report_reconciliation_pack,
     select_defense_cases,
 )
-from citeprobe.part_b.pipeline import write_evidence_csv
-from citeprobe.part_b.verification_agent import (
+from citeprobe.verification.pipeline import write_evidence_csv
+from citeprobe.verification.verification_agent import (
     _build_classify_messages,
     _build_mentions,
     _call_classifier,
@@ -50,9 +48,9 @@ from citeprobe.part_b.verification_agent import (
 
 try:
     from part_b.test_part_b_unit import (
-        BudgetExhaustedLLM,
         FELLOWS,
         MOCK_DIR,
+        BudgetExhaustedLLM,
         FakeLLM,
         _load_context,
         _make_classify_map,
@@ -60,9 +58,9 @@ try:
     )
 except ModuleNotFoundError:
     from test_part_b_unit import (
-        BudgetExhaustedLLM,
         FELLOWS,
         MOCK_DIR,
+        BudgetExhaustedLLM,
         FakeLLM,
         _load_context,
         _make_classify_map,
@@ -91,7 +89,11 @@ class StageFourPartBTests(unittest.TestCase):
 
         replay_llm = ReplayLLM()
         _call_classifier(
-            replay_llm, work, candidate, "[Para 1] citation context", "fast",
+            replay_llm,
+            work,
+            candidate,
+            "[Para 1] citation context",
+            "fast",
             legacy_frozen=config.legacy_frozen_replay,
         )
         legacy_system = replay_llm.last_messages[0]["content"]
@@ -100,19 +102,29 @@ class StageFourPartBTests(unittest.TestCase):
         online = ReplayLLM()
         online.cache = SimpleNamespace(replay_only=False)
         _call_classifier(
-            online, work, candidate, "[Para 1] citation context", "fast",
+            online,
+            work,
+            candidate,
+            "[Para 1] citation context",
+            "fast",
             legacy_frozen=config.legacy_frozen_replay,
         )
         self.assertEqual(online.last_messages, initial)
         # When legacy_frozen is False (autonomous mode), even the same DOI uses the general prompt.
         general_llm = ReplayLLM()
         _call_classifier(
-            general_llm, work, candidate, "[Para 1] citation context", "fast",
+            general_llm,
+            work,
+            candidate,
+            "[Para 1] citation context",
+            "fast",
             legacy_frozen=False,
         )
         self.assertIn("资源锚点仅用于检索", general_llm.last_messages[0]["content"])
         self.assertNotIn("SG-Net", general_llm.last_messages[0]["content"])
-        verdict = _llm_boundary_check(replay_llm, work, candidate, "context", CitationCategory.Method_Adoption)
+        verdict = _llm_boundary_check(
+            replay_llm, work, candidate, "context", CitationCategory.Method_Adoption
+        )
         self.assertIn("tentative_category", verdict)
         self.assertIn("implements_core_method", replay_llm.last_messages[1]["content"])
         records, _ = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
@@ -150,15 +162,23 @@ class StageFourPartBTests(unittest.TestCase):
 
             for tier in ("fast", "reason"):
                 messages = _build_classify_messages(
-                    work, candidate, "[Para 1] citation context", expanded=tier == "reason",
+                    work,
+                    candidate,
+                    "[Para 1] citation context",
+                    expanded=tier == "reason",
                     legacy_frozen_prompt=True,
                 )
                 model = llm_options["fast_model" if tier == "fast" else "reason_model"]
                 max_tokens = 8192 if tier == "reason" else 2048
-                key = SQLiteCache.make_key({
-                    "base_url": llm_options["base_url"], "model": model, "messages": messages,
-                    "temperature": 0.1, "max_tokens": max_tokens,
-                })
+                key = SQLiteCache.make_key(
+                    {
+                        "base_url": llm_options["base_url"],
+                        "model": model,
+                        "messages": messages,
+                        "temperature": 0.1,
+                        "max_tokens": max_tokens,
+                    }
+                )
                 response = {"tentative_category": "Background_Mention", "mentions": []}
                 writable_cache.set("llm_chat", key, {"content": json.dumps(response), "model": model})
 
@@ -166,7 +186,11 @@ class StageFourPartBTests(unittest.TestCase):
             for tier in ("fast", "reason"):
                 self.assertEqual(
                     _call_classifier(
-                        replay_client, work, candidate, "[Para 1] citation context", tier,
+                        replay_client,
+                        work,
+                        candidate,
+                        "[Para 1] citation context",
+                        tier,
                         legacy_frozen=True,
                     )["tentative_category"],
                     "Background_Mention",
@@ -181,49 +205,85 @@ class StageFourPartBTests(unittest.TestCase):
 
             capture = LegacyReportCapture()
             _llm_report_section(capture, work, breakdown, records, config, pool)
-            report_key = SQLiteCache.make_key({
-                "base_url": llm_options["base_url"], "model": llm_options["reason_model"],
-                "messages": capture.messages, "temperature": 0.1, "max_tokens": 8192,
-            })
+            report_key = SQLiteCache.make_key(
+                {
+                    "base_url": llm_options["base_url"],
+                    "model": llm_options["reason_model"],
+                    "messages": capture.messages,
+                    "temperature": 0.1,
+                    "max_tokens": 8192,
+                }
+            )
             writable_cache.set(
-                "llm_chat", report_key,
-                {"content": "A cached report section response long enough for the deterministic wrapper to accept as report text.",
-                 "model": llm_options["reason_model"]},
+                "llm_chat",
+                report_key,
+                {
+                    "content": "A cached report section response long enough for the deterministic wrapper to accept as report text.",
+                    "model": llm_options["reason_model"],
+                },
             )
             replay_section = _llm_report_section(replay_client, work, breakdown, records, config, pool)
             self.assertIn("cached report section response", replay_section)
 
     def test_non_lead_author_surnames_and_numbered_citation_mention(self) -> None:
-        config, selection, pool, corpus, _ = _load_context()
-        work = selection.representative_works[0].model_copy(
-            update={"first_author_surname": "Cao", "doi": ""}
-        )
+        _config, selection, _pool, _corpus, _ = _load_context()
+        work = selection.representative_works[0].model_copy(update={"first_author_surname": "Cao", "doi": ""})
         text = "Following Cao et al. [14], we adopt the line graph encoder."
         paragraph = DocParagraph(para_idx=5, section_title="Method", text=text)
         citation_slice = CitationAnchorSlice(
-            slice_id="s1", para_idx=5, section_title="Method", anchor_text="[14]",
+            slice_id="s1",
+            para_idx=5,
+            section_title="Method",
+            anchor_text="[14]",
             bib_entry_matched="Ruisheng Cao, Lu Chen, and Kai Yu. 2021. LGESQL",
             initial_text=text,
         )
         doc = ParsedCitationDoc(
-            citing_work_id="W1-C99", target_work_id="W1", has_fulltext=True,
-            version_read=VersionReadInfo(source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"),
-            paragraphs=[paragraph], initial_slices=[],
+            citing_work_id="W1-C99",
+            target_work_id="W1",
+            has_fulltext=True,
+            version_read=VersionReadInfo(
+                source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"
+            ),
+            paragraphs=[paragraph],
+            initial_slices=[],
         )
         self.assertEqual(_target_surnames(work, [citation_slice], "Lu Chen 0002"), ["Cao", "Chen"])
         self.assertIn("Chen", _target_surnames(None, [citation_slice], "Lu Chen 0002"))
-        self.assertEqual(_target_surnames(None, [citation_slice.model_copy(update={"bib_entry_matched": ""}).model_copy(update={"anchor_text": "[Zhang et al., 2020]"})], ""), ["Zhang"])
+        self.assertEqual(
+            _target_surnames(
+                None,
+                [
+                    citation_slice.model_copy(update={"bib_entry_matched": ""}).model_copy(
+                        update={"anchor_text": "[Zhang et al., 2020]"}
+                    )
+                ],
+                "",
+            ),
+            ["Zhang"],
+        )
         mentions = _build_mentions(
             {"mentions": [{"para_idx": 5, "section_title": "Method", "verbatim_quote": text}]},
-            [citation_slice], doc, CorpusStore(ParsedCorpusResult(documents=[doc])), work, "Lu Chen 0002", [],
+            [citation_slice],
+            doc,
+            CorpusStore(ParsedCorpusResult(documents=[doc])),
+            work,
+            "Lu Chen 0002",
+            [],
         )
         self.assertEqual(len(mentions), 1)
         self.assertEqual(mentions[0].verbatim_quote, text)
         self.assertTrue(mentions[0].was_expanded)
 
-        mixed_year_slice = citation_slice.model_copy(update={"anchor_text": "(2021)", "bib_entry_matched": "R. Cao, L. Chen, and K. Yu. 2021."})
-        numbered_slice = citation_slice.model_copy(update={"anchor_text": "[14]", "bib_entry_matched": "R. Cao, L. Chen, and K. Yu. 2021."})
-        self.assertEqual(_target_surnames(None, [mixed_year_slice, numbered_slice], "Lu Chen 0002"), ["Cao", "Chen"])
+        mixed_year_slice = citation_slice.model_copy(
+            update={"anchor_text": "(2021)", "bib_entry_matched": "R. Cao, L. Chen, and K. Yu. 2021."}
+        )
+        numbered_slice = citation_slice.model_copy(
+            update={"anchor_text": "[14]", "bib_entry_matched": "R. Cao, L. Chen, and K. Yu. 2021."}
+        )
+        self.assertEqual(
+            _target_surnames(None, [mixed_year_slice, numbered_slice], "Lu Chen 0002"), ["Cao", "Chen"]
+        )
 
     def test_coauthor_continuation_wording_and_audit(self) -> None:
         config, selection, pool, corpus, _ = _load_context()
@@ -239,7 +299,9 @@ class StageFourPartBTests(unittest.TestCase):
         self.assertNotIn("Rui Wang参与署名", section)
         auditor = RestraintAuditor(corpus)
         self.assertFalse(auditor.audit(section, records, config=config, pool=pool))
-        bad_report = section.replace("核心合作者参与的合作团队", f"{notable_name} 所在团队").replace("延续相关研究并", "")
+        bad_report = section.replace("核心合作者参与的合作团队", f"{notable_name} 所在团队").replace(
+            "延续相关研究并", ""
+        )
         violations = auditor.audit(bad_report, records, config=config, pool=pool)
         self.assertIn("AUD-INDEPENDENCE", [item.rule_id for item in violations])
         contradictory = section.replace(
@@ -256,8 +318,17 @@ class StageFourPartBTests(unittest.TestCase):
         record = next(r for r in records if r.evidence_id == "W1-E01")
         author = pool.candidates[0].authors[0]
         candidate = next(c for c in pool.candidates if c.citing_work_id == record.citing_work_id)
-        candidate = candidate.model_copy(update={"authors": [*candidate.authors, author.model_copy(update={"name": config.core_coauthors[0]})]})
-        pool = CandidatePoolResult(funnels=pool.funnels, candidates=[candidate if c.citing_work_id == candidate.citing_work_id else c for c in pool.candidates])
+        candidate = candidate.model_copy(
+            update={
+                "authors": [*candidate.authors, author.model_copy(update={"name": config.core_coauthors[0]})]
+            }
+        )
+        pool = CandidatePoolResult(
+            funnels=pool.funnels,
+            candidates=[
+                candidate if c.citing_work_id == candidate.citing_work_id else c for c in pool.candidates
+            ],
+        )
         auditor = RestraintAuditor(corpus)
         duplicated = (
             "### W1 测试\n#### 正向实质学术影响核查结论\n"
@@ -276,8 +347,15 @@ class StageFourPartBTests(unittest.TestCase):
         funnels = []
         for work_id in sorted({r.target_work_id for r in records}):
             n = sum(r.target_work_id == work_id for r in records)
-            funnels.append(WorkFunnelInit(target_work_id=work_id, raw_citation_records=n,
-                                          deduplicated_total=n, selected_for_fulltext=n, skipped_by_budget=0))
+            funnels.append(
+                WorkFunnelInit(
+                    target_work_id=work_id,
+                    raw_citation_records=n,
+                    deduplicated_total=n,
+                    selected_for_fulltext=n,
+                    skipped_by_budget=0,
+                )
+            )
         pool = CandidatePoolResult(funnels=funnels, candidates=[x["citing_candidate"] for x in samples])
         cases = select_defense_cases(records, traces, config, pool)
         self.assertEqual([c["evidence_id"] for c in cases], ["W3-E11", "W3-E18", "W3-E13"])
@@ -306,12 +384,27 @@ class StageFourPartBTests(unittest.TestCase):
             with old_path.open(encoding="utf-8-sig", newline="") as stream:
                 old_rows = list(csv.reader(stream))
             self.assertEqual(len(old_rows[0]), 20)
-            self.assertEqual(old_rows[0][:16], [
-                "evidence_id", "target_work_id", "citing_work_id", "citing_title", "citing_year",
-                "citing_venue", "verification_status", "citation_category", "secondary_positive_evaluation",
-                "included_in_positive_impact", "version_read_label", "version_read_url", "notable_authors",
-                "verbatim_quotes", "decision_rationale", "linked_trace_ids",
-            ])
+            self.assertEqual(
+                old_rows[0][:16],
+                [
+                    "evidence_id",
+                    "target_work_id",
+                    "citing_work_id",
+                    "citing_title",
+                    "citing_year",
+                    "citing_venue",
+                    "verification_status",
+                    "citation_category",
+                    "secondary_positive_evaluation",
+                    "included_in_positive_impact",
+                    "version_read_label",
+                    "version_read_url",
+                    "notable_authors",
+                    "verbatim_quotes",
+                    "decision_rationale",
+                    "linked_trace_ids",
+                ],
+            )
             self.assertEqual(old_rows[0][16], "version_read_tier")
             self.assertEqual(old_rows[0][17], "source_independence")
             self.assertTrue(all(row[17] == "待核验" for row in old_rows[1:]))
@@ -324,15 +417,24 @@ class StageFourPartBTests(unittest.TestCase):
             self.assertIn(first["source_independence"], {"独立第三方", "含目标学者或合作团队"})
             self.assertEqual(first["version_read_tier"], "L1_arxiv_html")
             quote = next(r for r in records if r.evidence_id == "W1-E01").mentions[0].verbatim_quote
-            self.assertEqual(first["verbatim_quotes"], " || ".join(m.verbatim_quote for m in next(r for r in records if r.evidence_id == "W1-E01").mentions))
+            self.assertEqual(
+                first["verbatim_quotes"],
+                " || ".join(
+                    m.verbatim_quote for m in next(r for r in records if r.evidence_id == "W1-E01").mentions
+                ),
+            )
             self.assertIn(quote, first["verbatim_quotes"])
 
     def test_defense_cases_reconciliation_and_all_t6_fallback(self) -> None:
-        config, selection, pool, corpus, prior = _load_context()
+        config, selection, pool, corpus, _prior = _load_context()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = run_part_b(
-                config, MOCK_DIR, root / "normal", FELLOWS, SQLiteCache(root / "normal.sqlite3"),
+                config,
+                MOCK_DIR,
+                root / "normal",
+                FELLOWS,
+                SQLiteCache(root / "normal.sqlite3"),
                 FakeLLM(classify_map=_make_classify_map()),
             )
             page = paths["survey_report_html"].read_text(encoding="utf-8")
@@ -340,49 +442,93 @@ class StageFourPartBTests(unittest.TestCase):
             pack = json.loads(paths["defense_and_report_pack"].read_text(encoding="utf-8"))
             self.assertIn('href="#defense-case"', page)
             self.assertIn("取得全文 | 核查完成 | 预算止损 | 无全文", report_md)
-            for question in ("判断依据所在", "原文支撑理由", "下一步动作的决策依据", "缺少该材料时结论如何调整"):
+            for question in (
+                "判断依据所在",
+                "原文支撑理由",
+                "下一步动作的决策依据",
+                "缺少该材料时结论如何调整",
+            ):
                 self.assertIn(question, page)
             self.assertTrue(all(pack["conservation_checks"].values()), pack["conservation_checks"])
             normal_records, normal_traces = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
             cases = select_defense_cases(normal_records, normal_traces, config, pool)
             self.assertGreaterEqual(len(cases), 2)
             self.assertIn("W1-E01", [case["evidence_id"] for case in cases if case["slot"] == "正向标杆"])
-            self.assertEqual(next(case["evidence_id"] for case in cases if case["slot"] == "资源边界对照"), "W1-E03")
+            self.assertEqual(
+                next(case["evidence_id"] for case in cases if case["slot"] == "资源边界对照"), "W1-E03"
+            )
             self.assertTrue(cases[0]["evidence_quotes"])
 
             no_corpus_pack = build_report_reconciliation_pack(
-                config, selection, pool, _compute_coverage_stats(selection, pool, normal_records),
-                normal_records, normal_traces, AuditReport(passed=True), cases, None,
+                config,
+                selection,
+                pool,
+                _compute_coverage_stats(selection, pool, normal_records),
+                normal_records,
+                normal_traces,
+                AuditReport(passed=True),
+                cases,
+                None,
             )
             self.assertFalse(no_corpus_pack["conservation_checks"]["all_quotes_grounded_in_corpus"])
-            self.assertEqual(no_corpus_pack["funnel_and_categories"]["citation_categories"]["Positive_Evaluation"], 0)
-            self.assertIn("T6_Stop_Unknown_Or_Budget", no_corpus_pack["funnel_and_categories"]["trigger_counts"])
+            self.assertEqual(
+                no_corpus_pack["funnel_and_categories"]["citation_categories"]["Positive_Evaluation"], 0
+            )
+            self.assertIn(
+                "T6_Stop_Unknown_Or_Budget", no_corpus_pack["funnel_and_categories"]["trigger_counts"]
+            )
 
             bad_quote_record = next(record for record in normal_records if record.mentions)
-            bad_mention = bad_quote_record.mentions[0].model_copy(update={"verbatim_quote": "fabricated citation quote"})
+            bad_mention = bad_quote_record.mentions[0].model_copy(
+                update={"verbatim_quote": "fabricated citation quote"}
+            )
             bad_records = [
                 record.model_copy(update={"mentions": [bad_mention, *record.mentions[1:]]})
-                if record.evidence_id == bad_quote_record.evidence_id else record
+                if record.evidence_id == bad_quote_record.evidence_id
+                else record
                 for record in normal_records
             ]
             bad_quote_pack = build_report_reconciliation_pack(
-                config, selection, pool, _compute_coverage_stats(selection, pool, bad_records),
-                bad_records, normal_traces, AuditReport(passed=True), cases, corpus,
+                config,
+                selection,
+                pool,
+                _compute_coverage_stats(selection, pool, bad_records),
+                bad_records,
+                normal_traces,
+                AuditReport(passed=True),
+                cases,
+                corpus,
             )
             self.assertFalse(bad_quote_pack["conservation_checks"]["all_quotes_grounded_in_corpus"])
             mismatched_pool = pool.model_copy(update={"candidates": pool.candidates[:-1]})
             mismatch_pack = build_report_reconciliation_pack(
-                config, selection, mismatched_pool, _compute_coverage_stats(selection, pool, normal_records),
-                normal_records, normal_traces, AuditReport(passed=True), cases, corpus,
+                config,
+                selection,
+                mismatched_pool,
+                _compute_coverage_stats(selection, pool, normal_records),
+                normal_records,
+                normal_traces,
+                AuditReport(passed=True),
+                cases,
+                corpus,
             )
             self.assertFalse(mismatch_pack["conservation_checks"]["all_funnels_conserved"])
             mismatched_stats = _compute_coverage_stats(selection, pool, normal_records)
             mismatched_stats.per_work[0] = mismatched_stats.per_work[0].model_copy(
-                update={"background_filtered_count": mismatched_stats.per_work[0].background_filtered_count + 1}
+                update={
+                    "background_filtered_count": mismatched_stats.per_work[0].background_filtered_count + 1
+                }
             )
             category_mismatch_pack = build_report_reconciliation_pack(
-                config, selection, pool, mismatched_stats, normal_records, normal_traces,
-                AuditReport(passed=True), cases, corpus,
+                config,
+                selection,
+                pool,
+                mismatched_stats,
+                normal_records,
+                normal_traces,
+                AuditReport(passed=True),
+                cases,
+                corpus,
             )
             self.assertFalse(category_mismatch_pack["conservation_checks"]["all_funnels_conserved"])
 
@@ -395,12 +541,21 @@ class StageFourPartBTests(unittest.TestCase):
                         raise BudgetExceededError("LLM call budget exhausted after one completed call.")
                     return super().chat_json(messages, tier=tier, **kwargs)
 
-            partial_records, partial_traces = _run_m4(PartialBudgetLLM(classify_map=_make_classify_map()), corpus)
+            partial_records, partial_traces = _run_m4(
+                PartialBudgetLLM(classify_map=_make_classify_map()), corpus
+            )
             partial_stats = _compute_coverage_stats(selection, pool, partial_records)
             partial_cases = select_defense_cases(partial_records, partial_traces, config, pool)
             partial_pack = build_report_reconciliation_pack(
-                config, selection, pool, partial_stats, partial_records, partial_traces,
-                AuditReport(passed=True), partial_cases, corpus,
+                config,
+                selection,
+                pool,
+                partial_stats,
+                partial_records,
+                partial_traces,
+                AuditReport(passed=True),
+                partial_cases,
+                corpus,
             )
             status_counts = partial_pack["funnel_and_categories"]["fulltext_status_total"]
             self.assertGreater(status_counts["budget_stopped"], 0)
@@ -410,11 +565,17 @@ class StageFourPartBTests(unittest.TestCase):
             t6_records, t6_traces = _run_m4(BudgetExhaustedLLM(), corpus)
             t6_cases = select_defense_cases(t6_records, t6_traces, config, pool)
             self.assertEqual(t6_cases[0]["slot"], "T6 止损回退")
-            self.assertEqual([trace["trigger_code"] for trace in t6_cases[0]["trace_chain"]], ["T6_Stop_Unknown_Or_Budget"])
+            self.assertEqual(
+                [trace["trigger_code"] for trace in t6_cases[0]["trace_chain"]], ["T6_Stop_Unknown_Or_Budget"]
+            )
             self.assertEqual(t6_cases[0]["conclusion_delta"], t6_cases[0]["trace"]["conclusion_delta"])
             self.assertNotIn("预印本", t6_cases[0]["conclusion_delta"])
             t6_paths = run_part_b(
-                config, MOCK_DIR, root / "t6", FELLOWS, SQLiteCache(root / "t6.sqlite3"),
+                config,
+                MOCK_DIR,
+                root / "t6",
+                FELLOWS,
+                SQLiteCache(root / "t6.sqlite3"),
                 BudgetExhaustedLLM(),
             )
             t6_page = t6_paths["survey_report_html"].read_text(encoding="utf-8")
@@ -422,7 +583,9 @@ class StageFourPartBTests(unittest.TestCase):
             self.assertIn("T6 止损回退", t6_page)
             t6_pack = json.loads(t6_paths["defense_and_report_pack"].read_text(encoding="utf-8"))
             self.assertEqual(t6_pack["defense_cases"][0]["slot"], "T6 止损回退")
-            state = json.loads(t6_page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0])
+            state = json.loads(
+                t6_page.split('id="citeprobe-state" type="application/json">', 1)[1].split("</script>", 1)[0]
+            )
             self.assertEqual(state["defense_cases"], t6_pack["defense_cases"])
             status = t6_pack["funnel_and_categories"]["fulltext_status_total"]
             self.assertGreater(status["no_fulltext"], 0)
@@ -432,30 +595,47 @@ class StageFourPartBTests(unittest.TestCase):
             stats = _compute_coverage_stats(selection, pool, t6_records)
             dummy_audit = AuditReport(passed=True)
             fallback_pack = build_report_reconciliation_pack(
-                config, selection, pool, stats, t6_records, t6_traces, dummy_audit,
-                t6_cases, corpus,
+                config,
+                selection,
+                pool,
+                stats,
+                t6_records,
+                t6_traces,
+                dummy_audit,
+                t6_cases,
+                corpus,
             )
             self.assertEqual(fallback_pack["defense_cases"][0]["slot"], "T6 止损回退")
             self.assertEqual(fallback_pack["funnel_and_categories"]["total"]["positive_impact_count"], 0)
 
     def test_print_rules_and_report_text_audits(self) -> None:
-        css = (Path(__file__).parents[2] / "src" / "citeprobe" / "part_b" / "dashboard.css").read_text(encoding="utf-8")
+        css = (Path(__file__).parents[2] / "src" / "citeprobe" / "reporting" / "dashboard.css").read_text(
+            encoding="utf-8"
+        )
         print_css = css.split("@media print", 1)[1]
         self.assertIn("print-color-adjust:exact", print_css)
         self.assertIn("#paper{display:block", print_css)
         self.assertIn("table-layout:fixed", print_css)
         self.assertIn("white-space:normal!important", print_css)
-        script = (Path(__file__).parents[2] / "src" / "citeprobe" / "part_b" / "dashboard.js").read_text(encoding="utf-8")
+        script = (Path(__file__).parents[2] / "src" / "citeprobe" / "reporting" / "dashboard.js").read_text(
+            encoding="utf-8"
+        )
         self.assertIn('window.addEventListener("beforeprint"', script)
         self.assertIn('window.addEventListener("afterprint"', script)
-        config, _, pool, corpus, _ = _load_context()
-        records, traces = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
+        config, _, _pool, corpus, _ = _load_context()
+        records, _traces = _run_m4(FakeLLM(classify_map=_make_classify_map()), corpus)
         auditor = RestraintAuditor(corpus)
         violations = auditor.audit("\n".join(r.decision_rationale for r in records), records)
-        self.assertEqual([item.rule_id for item in violations if item.rule_id in {"AUD-CNFORMAT", "AUD-HYPE"}], [])
+        self.assertEqual(
+            [item.rule_id for item in violations if item.rule_id in {"AUD-CNFORMAT", "AUD-HYPE"}], []
+        )
         with tempfile.TemporaryDirectory() as tmp:
             paths = run_part_b(
-                config, MOCK_DIR, Path(tmp) / "output", FELLOWS, SQLiteCache(Path(tmp) / "cache.sqlite3"),
+                config,
+                MOCK_DIR,
+                Path(tmp) / "output",
+                FELLOWS,
+                SQLiteCache(Path(tmp) / "cache.sqlite3"),
                 FakeLLM(classify_map=_make_classify_map()),
             )
             report = paths["survey_report_md"].read_text(encoding="utf-8")

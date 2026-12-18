@@ -1,6 +1,6 @@
 """Part B — Module 4: Evidence-Driven Verification State Machine Agent (Task 2).
 
-Assigned to DeepSeek. Drives an explicit, auditable state machine across every
+Drives an explicit, auditable state machine across every
 citing candidate:
 
   State 1  missing fulltext  -> T6_Stop_Unknown_Or_Budget (no LLM speculation)
@@ -40,7 +40,7 @@ from citeprobe.contracts import (
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import BudgetExceededError, LLMClient
-from citeprobe.part_b.prestige_verifier import load_acl_directory, verify_notable_authors
+from citeprobe.verification.prestige_verifier import load_acl_directory, verify_notable_authors
 
 logger = logging.getLogger(__name__)
 
@@ -152,22 +152,19 @@ _AMBIGUITY_SECTION_HINTS = ["introduction", "overview"]
 _SENT_SPLIT_RE = re.compile(r"(?<!(?i:et al\.))(?<=[.!?])\s+(?=[A-Z])")
 _METHOD_VERB_RE = re.compile(r"\b(?:" + "|".join(_METHOD_VERBS) + r")\b", re.IGNORECASE)
 _FIRST_PERSON_RE = re.compile(r"\b(?:we|our)\b", re.IGNORECASE)
-_NUMERIC_CITATION_RE = re.compile(
-    r"\[\s*(\d+(?:\s*[,;–—−-]\s*\d+)*)\s*\]|\(\s*(\d+(?:\s*,\s*\d+)+)\s*\)"
-)
-_LATIN_LETTERS = "".join(
-    char for char in map(chr, range(0x00C0, 0x0250)) if char.isalpha()
-)
+_NUMERIC_CITATION_RE = re.compile(r"\[\s*(\d+(?:\s*[,;–—−-]\s*\d+)*)\s*\]|\(\s*(\d+(?:\s*,\s*\d+)+)\s*\)")
+_LATIN_LETTERS = "".join(char for char in map(chr, range(0x00C0, 0x0250)) if char.isalpha())
 _SURNAME_RE = (
     rf"[A-Z{''.join(c for c in _LATIN_LETTERS if c.isupper())}]"
     rf"[A-Za-z{_LATIN_LETTERS}-]*[a-z{''.join(c for c in _LATIN_LETTERS if c.islower())}]"
 )
 _CITATION_RE = re.compile(
-    r"(?i:\bet\s+al\b)|" + _NUMERIC_CITATION_RE.pattern +
-    rf"|\b{_SURNAME_RE}\s+(?:and|&)\s+{_SURNAME_RE}"
+    r"(?i:\bet\s+al\b)|" + _NUMERIC_CITATION_RE.pattern + rf"|\b{_SURNAME_RE}\s+(?:and|&)\s+{_SURNAME_RE}"
     r"(?:\s*,\s*|\s+|\s*\(\s*)(?:19|20)\d{2}[a-z]?\b"
 )
-_RESULT_SECTION_RE = re.compile(r"\b(?:results?|rq\d*|findings?|analysis|evaluation|discussion)\b", re.IGNORECASE)
+_RESULT_SECTION_RE = re.compile(
+    r"\b(?:results?|rq\d*|findings?|analysis|evaluation|discussion)\b", re.IGNORECASE
+)
 _MULTI_BASELINE_COMPARE_RE = re.compile(
     r"\b(?:we\s+(?:compare|evaluate|benchmark|assess|select)\b|baselines?\b|compared\s+(?:with|against|to)\b)",
     re.IGNORECASE,
@@ -217,7 +214,7 @@ def _explicit_resource_only(text: str, *, legacy_frozen: bool = False, resources
         if resources is not None and not _matches_any(sentence, resources):
             continue
         if _has_resource_noun(sentence) and any(
-            re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", sentence, re.I)
+            re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", sentence, re.IGNORECASE)
             for term in _NEGATION_PHRASES
         ):
             return True
@@ -291,11 +288,15 @@ def _detect_ambiguity(slices, text: str, tentative_category=None, work=None) -> 
     has_result_slice = any(_RESULT_SECTION_RE.search(s.section_title or "") for s in slices)
     has_comparison_anchor = any(
         _matches_anchor(sent, s.anchor_text) and _MULTI_BASELINE_COMPARE_RE.search(sent)
-        for s in slices for sent in _split_sentences(s.initial_text)
+        for s in slices
+        for sent in _split_sentences(s.initial_text)
     )
-    if (slices and not has_result_slice
-            and category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension)
-            and (author_uses_method or has_comparison_anchor)):
+    if (
+        slices
+        and not has_result_slice
+        and category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension)
+        and (author_uses_method or has_comparison_anchor)
+    ):
         return True
     if intro_only and background:
         return author_uses_method or any(
@@ -306,8 +307,10 @@ def _detect_ambiguity(slices, text: str, tentative_category=None, work=None) -> 
         )
     if _detect_ambiguity_text(text):
         return True
-    return (background and author_uses_method) or (intro_only and not background) or (
-        len(text.strip()) < 180 and _method_verb_signal(text)
+    return (
+        (background and author_uses_method)
+        or (intro_only and not background)
+        or (len(text.strip()) < 180 and _method_verb_signal(text))
     )
 
 
@@ -338,6 +341,7 @@ def _matches_anchor(text: str, anchor: str) -> bool:
                     return True
         return False
     if re.fullmatch(r"\d+(?:\s*[,;–—−-]\s*\d+)+", cleaned):
+
         def normalize(marker: str) -> str:
             return re.sub(r"[–—−]", "-", re.sub(r"\s+", "", marker))
 
@@ -347,18 +351,21 @@ def _matches_anchor(text: str, anchor: str) -> bool:
             for match in _NUMERIC_CITATION_RE.finditer(text)
         )
     author_year = re.fullmatch(
-        r"(.+?et\s+al\.?)[,\s(]+((?:19|20)\d{2}[a-z]?)\)?", cleaned, re.I,
+        r"(.+?et\s+al\.?)[,\s(]+((?:19|20)\d{2}[a-z]?)\)?",
+        cleaned,
+        re.IGNORECASE,
     ) or re.fullmatch(
         r"([A-Za-z][\w-]*(?:\s+(?:and|&)\s+[A-Za-z][\w-]*)?)[,\s(]+((?:19|20)\d{2}[a-z]?)\)?",
-        cleaned, re.I,
+        cleaned,
+        re.IGNORECASE,
     )
     if author_year:
         name, year = author_year.groups()
         pattern = re.escape(name.rstrip(".")) + r"\.?[,\s(]+" + re.escape(year)
-        return bool(re.search(r"(?<!\w)" + pattern + r"(?!\w)", text, re.I))
+        return bool(re.search(r"(?<!\w)" + pattern + r"(?!\w)", text, re.IGNORECASE))
     left = r"(?<!\w)" if re.match(r"\w", cleaned[0]) else ""
     right = r"(?!\w)" if re.match(r"\w", cleaned[-1]) else ""
-    return bool(re.search(left + re.escape(cleaned) + right, text, re.I))
+    return bool(re.search(left + re.escape(cleaned) + right, text, re.IGNORECASE))
 
 
 def _matches_any(text: str, anchors: list[str]) -> bool:
@@ -376,11 +383,15 @@ def _target_surnames(work, slices, scholar_name: str, *, legacy_frozen: bool = F
     for citation_slice in slices:
         entry = (getattr(citation_slice, "bib_entry_matched", "") or "").strip()
         anchor = _strip_outer_brackets(getattr(citation_slice, "anchor_text", "") or "")
-        has_author_year_anchor = bool(re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", anchor, re.I))
+        has_author_year_anchor = bool(
+            re.search(r"\bet\s+al\b|\b(?:19|20)\d{2}[a-z]?\b", anchor, re.IGNORECASE)
+        )
         if entry and not has_author_year_anchor and re.search(r",|\band\b|&", entry, re.IGNORECASE):
             first_author = re.split(r",|\band\b", entry, maxsplit=1, flags=re.IGNORECASE)[0]
             words = re.findall(r"[A-Za-z][A-Za-z'-]*", first_author)
-            words = [word for word in words if not word.isdecimal() and not re.fullmatch(r"(?:19|20)\d{2}", word)]
+            words = [
+                word for word in words if not word.isdecimal() and not re.fullmatch(r"(?:19|20)\d{2}", word)
+            ]
             if 1 <= len(words) <= 3:
                 names.append(words[0] if len(words) == 1 else words[-1])
     scholar_tokens = [token for token in (scholar_name or "").split() if not token.isdecimal()]
@@ -388,8 +399,10 @@ def _target_surnames(work, slices, scholar_name: str, *, legacy_frozen: bool = F
         names.append(scholar_tokens[-1])
     for s in slices:
         anchor = _strip_outer_brackets(getattr(s, "anchor_text", "") or "")
-        names.extend(match.group(1) for match in re.finditer(r"\b([\w-]+)\s+et\s+al\b", anchor, re.I))
-        pair = re.search(r"\b([\w-]+)\s+(?:and|&)\s+([\w-]+)", anchor, re.I)
+        names.extend(
+            match.group(1) for match in re.finditer(r"\b([\w-]+)\s+et\s+al\b", anchor, re.IGNORECASE)
+        )
+        pair = re.search(r"\b([\w-]+)\s+(?:and|&)\s+([\w-]+)", anchor, re.IGNORECASE)
         if pair:
             names.extend(pair.groups())
     return list(dict.fromkeys(name for name in names if name.strip()))
@@ -418,9 +431,7 @@ def _real_sentence_for(
 # ---------------------------------------------------------------------------
 
 
-def _deterministic_classify(
-    work: RepresentativeWork, candidate, context_text: str
-) -> dict:
+def _deterministic_classify(work: RepresentativeWork, candidate, context_text: str) -> dict:
     """Best-effort rule-based classification used when the LLM is unavailable."""
     t = _lower(context_text)
     if _explicit_resource_only(context_text, resources=work.resource_anchors):
@@ -439,12 +450,8 @@ def _deterministic_classify(
         "secondary_positive_evaluation": _positive_eval_signal(context_text),
         "is_ambiguous": _detect_ambiguity_text(context_text),
         "ambiguity_reason": "",
-        "matched_method_anchors": [
-            a for a in work.core_method_anchors if a.lower() in t
-        ],
-        "matched_resource_anchors": [
-            a for a in work.resource_anchors if a.lower() in t
-        ],
+        "matched_method_anchors": [a for a in work.core_method_anchors if a.lower() in t],
+        "matched_resource_anchors": [a for a in work.resource_anchors if a.lower() in t],
         "mentions": [],
         "decision_rationale": "由确定性规则在无大模型条件下作出的初步分类。",
     }
@@ -490,7 +497,11 @@ def uses_frozen_prompt(work: RepresentativeWork, config: ScholarConfig | None = 
 
 
 def _build_classify_messages(
-    work: RepresentativeWork, candidate, context_text: str, *, expanded: bool = False,
+    work: RepresentativeWork,
+    candidate,
+    context_text: str,
+    *,
+    expanded: bool = False,
     legacy_frozen_prompt: bool = False,
 ) -> list[dict[str, str]]:
     guidance = _LEGACY_BOUNDARY_GUIDANCE if legacy_frozen_prompt else _GENERAL_BOUNDARY_GUIDANCE
@@ -501,8 +512,7 @@ def _build_classify_messages(
         "仅复用数据集或评测基准(Resource_Reuse_Only)、负面或局限对比(Negative_Or_Limitation)、"
         "泛泛背景提及(Background_Mention)。只输出合法 JSON，不要输出其它任何文字。"
         "mentions 的 para_idx 必须使用片段中 [Para N] 标明的原始段落编号。"
-        "解释结果表的简称与目标方法的关系。单句背景枚举无须标记为模糊。"
-        + guidance
+        "解释结果表的简称与目标方法的关系。单句背景枚举无须标记为模糊。" + guidance
     )
     if not legacy_frozen_prompt and (work.resource_anchors or work.core_method_anchors):
         system += _DATASET_RESOURCE_GUIDANCE
@@ -559,7 +569,10 @@ def _call_classifier(
 ) -> dict:
     use_legacy = legacy_frozen and (work.doi or "").lower() in FROZEN_FIRST_SURNAMES
     messages = _build_classify_messages(
-        work, candidate, context_text, expanded=tier == "reason",
+        work,
+        candidate,
+        context_text,
+        expanded=tier == "reason",
         legacy_frozen_prompt=use_legacy,
     )
     try:
@@ -732,11 +745,22 @@ def _make_t5_trace(
 def _slice_priority(slice_) -> int:
     section = slice_.section_title.lower()
     if _explicit_method_use(slice_.initial_text, slice_.anchor_text) or (
-        "related" not in section and (
+        "related" not in section
+        and (
             _MULTI_BASELINE_COMPARE_RE.search(slice_.initial_text)
-            or any(term in section for term in (
-                "method", "experiment", "setup", "evaluation", "result", "rq", "analysis", "discussion",
-            ))
+            or any(
+                term in section
+                for term in (
+                    "method",
+                    "experiment",
+                    "setup",
+                    "evaluation",
+                    "result",
+                    "rq",
+                    "analysis",
+                    "discussion",
+                )
+            )
         )
     ):
         return 0
@@ -762,18 +786,32 @@ def _method_followups(doc, work) -> list:
     names.update(a for a in getattr(work, "resource_anchors", ()) if " " not in a and len(a) >= 4)
     if not names:
         return []
-    linked = [s for s in doc.initial_slices
-              if (_CITATION_RE.search(s.anchor_text) or s.anchor_text.isdecimal())
-              and _matches_anchor(s.initial_text, s.anchor_text)]
+    linked = [
+        s
+        for s in doc.initial_slices
+        if (_CITATION_RE.search(s.anchor_text) or s.anchor_text.isdecimal())
+        and _matches_anchor(s.initial_text, s.anchor_text)
+    ]
     names = {name for name in names if any(_matches_anchor(s.initial_text, name) for s in linked)}
     if not names:
         return []
     # Case-sensitive outside the citation: e.g. an acronym can also be an English verb.
     pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(names))) + r")(?!\w)")
     initial = {s.para_idx for s in doc.initial_slices}
-    matches = [p for p in doc.paragraphs if p.para_idx not in initial and pattern.search(p.text)
-               and len(p.text.split()) >= 8]
-    active = [p for p in matches if re.search(r"\b(?:we|our|using|used|adopt|extend|propose|sample|modify|apply|integrate)\b", p.text, re.I)]
+    matches = [
+        p
+        for p in doc.paragraphs
+        if p.para_idx not in initial and pattern.search(p.text) and len(p.text.split()) >= 8
+    ]
+    active = [
+        p
+        for p in matches
+        if re.search(
+            r"\b(?:we|our|using|used|adopt|extend|propose|sample|modify|apply|integrate)\b",
+            p.text,
+            re.IGNORECASE,
+        )
+    ]
     if not active:
         return []
     # A method definition in a list often depends on the preceding lead-in.
@@ -783,21 +821,28 @@ def _method_followups(doc, work) -> list:
 
 
 def _expand_context(
-    corpus_store: CorpusStore, citing_work_id: str, slices, work=None, scholar_name: str = "",
-    *, legacy_frozen: bool = False,
+    corpus_store: CorpusStore,
+    citing_work_id: str,
+    slices,
+    work=None,
+    scholar_name: str = "",
+    *,
+    legacy_frozen: bool = False,
 ) -> list:
-    anchors = _work_anchors(work) + _target_surnames(
-        work, slices, scholar_name, legacy_frozen=legacy_frozen
-    ) + [
-        s.anchor_text for s in slices if s.anchor_text
-    ]
+    anchors = (
+        _work_anchors(work)
+        + _target_surnames(work, slices, scholar_name, legacy_frozen=legacy_frozen)
+        + [s.anchor_text for s in slices if s.anchor_text]
+    )
     if work and any("chain-of-thought" in a.lower() for a in work.core_method_anchors):
         anchors.append("CoT")
     results = ["result", "rq", "finding", "analysis", "discussion"]
 
     paras: dict[int, object] = {}
     multi_slice = len(slices) > 2
-    local_slices = sorted(slices, key=lambda s: (_slice_priority(s), s.para_idx))[:4] if multi_slice else slices
+    local_slices = (
+        sorted(slices, key=lambda s: (_slice_priority(s), s.para_idx))[:4] if multi_slice else slices
+    )
     for i, s in enumerate(local_slices):
         window = 2
         if multi_slice:
@@ -805,19 +850,25 @@ def _expand_context(
         for p in corpus_store.expand_context(citing_work_id, s.para_idx, window=window):
             paras[p.para_idx] = p
     candidates = [
-        p for p in corpus_store.search_sections(
-            citing_work_id, results + ["method", "adaptation", "experiment", "setup", "evaluation"],
+        p
+        for p in corpus_store.search_sections(
+            citing_work_id,
+            results + ["method", "adaptation", "experiment", "setup", "evaluation"],
             max_paras=len(corpus_store.get_doc(citing_work_id).paragraphs),
         )
         if p.para_idx not in paras
     ]
-    candidates.sort(key=lambda p: (
-        not _matches_any(p.text, anchors),
-        not any(section in p.section_title.lower() for section in results),
-        p.para_idx,
-    ))
+    candidates.sort(
+        key=lambda p: (
+            not _matches_any(p.text, anchors),
+            not any(section in p.section_title.lower() for section in results),
+            p.para_idx,
+        )
+    )
     if multi_slice:
-        result_added = sum(any(section in p.section_title.lower() for section in results) for p in paras.values())
+        result_added = sum(
+            any(section in p.section_title.lower() for section in results) for p in paras.values()
+        )
         total_chars = sum(len(p.text) for p in paras.values())
         for p in candidates[:8]:
             is_result = any(section in p.section_title.lower() for section in results)
@@ -831,9 +882,7 @@ def _expand_context(
     return [paras[k] for k in sorted(paras)]
 
 
-def _anchor_local_paras(
-    corpus_store: CorpusStore, citing_work_id: str, slices, window: int = 1
-) -> list:
+def _anchor_local_paras(corpus_store: CorpusStore, citing_work_id: str, slices, window: int = 1) -> list:
     """Narrow local context around citation anchors, without cross-section global expansion.
 
     Used for the T5 boundary guard so that "dataset" and an unrelated "do not use"
@@ -862,8 +911,10 @@ def _build_mentions(
     initial_paras = {s.para_idx for s in doc.initial_slices}
     expanded_indices = {p.para_idx for p in expanded_paras}
     citation_anchors = [s.anchor_text for s in slices]
-    keywords = citation_anchors + _work_anchors(work) + _target_surnames(
-        work, slices, scholar_name, legacy_frozen=legacy_frozen
+    keywords = (
+        citation_anchors
+        + _work_anchors(work)
+        + _target_surnames(work, slices, scholar_name, legacy_frozen=legacy_frozen)
     )
 
     def allowed(quote, para):
@@ -872,13 +923,18 @@ def _build_mentions(
             return _matches_any(quote, _work_anchors(work))
         if not legacy_frozen and _CITATION_RE.search(quote):
             # A shared surname does not bind a different paper to the target.
-            if not _matches_any(quote, citation_anchors + _work_anchors(work) + list(method_names(work.core_method_anchors))):
+            if not _matches_any(
+                quote, citation_anchors + _work_anchors(work) + list(method_names(work.core_method_anchors))
+            ):
                 return False
         mentions_target = _matches_any(quote, keywords)
         if _CITATION_RE.search(quote) and not mentions_target:
             return False
-        return mentions_target or para.para_idx in expanded_indices or _matches_any(para.text, keywords) or any(
-            abs(para.para_idx - s.para_idx) <= 2 for s in slices
+        return (
+            mentions_target
+            or para.para_idx in expanded_indices
+            or _matches_any(para.text, keywords)
+            or any(abs(para.para_idx - s.para_idx) <= 2 for s in slices)
         )
 
     raw_mentions = classification.get("mentions") or []
@@ -895,16 +951,19 @@ def _build_mentions(
             continue
         normalized_quote = re.sub(r"\s+", " ", quote).strip().casefold()
         matches = [
-            p for p in doc.paragraphs
-            if normalized_quote in re.sub(r"\s+", " ", p.text).strip().casefold()
-            and normalized_quote
+            p
+            for p in doc.paragraphs
+            if normalized_quote in re.sub(r"\s+", " ", p.text).strip().casefold() and normalized_quote
         ]
         para = next((p for p in matches if p.para_idx == para_idx), None)
         if para is None and matches:
-            para = min(matches, key=lambda p: (
-                min((abs(p.para_idx - s.para_idx) for s in slices), default=0),
-                p.para_idx,
-            ))
+            para = min(
+                matches,
+                key=lambda p: (
+                    min((abs(p.para_idx - s.para_idx) for s in slices), default=0),
+                    p.para_idx,
+                ),
+            )
         if para is None:
             para = next((p for p in doc.paragraphs if p.para_idx == para_idx), None)
         if para is None:
@@ -920,18 +979,27 @@ def _build_mentions(
             # Keep the PDF's actual characters, including ligatures. Prefer the matching
             # sentence when fold-equivalence found the quote despite those characters.
             quote = next(
-                (sent for sent in _split_sentences(para.text)
-                 if normalized_quote in " ".join(sent.split()).casefold()),
+                (
+                    sent
+                    for sent in _split_sentences(para.text)
+                    if normalized_quote in " ".join(sent.split()).casefold()
+                ),
                 "",
             ) or _real_sentence_for(
-                doc, para_idx, work,
+                doc,
+                para_idx,
+                work,
                 next((anchor for anchor in citation_anchors if _matches_anchor(para.text, anchor)), ""),
             )
         sentences = _split_sentences(quote)
         if any(_CITATION_RE.search(sent) and not _matches_any(sent, keywords) for sent in sentences):
             quote = next((sent for sent in sentences if _matches_any(sent, keywords)), "")
-        if (len(quote) < 5 or quote.isdecimal() or not allowed(quote, para)
-                or not corpus_store.verify_substring(doc.citing_work_id, quote)):
+        if (
+            len(quote) < 5
+            or quote.isdecimal()
+            or not allowed(quote, para)
+            or not corpus_store.verify_substring(doc.citing_work_id, quote)
+        ):
             continue
         key = (para_idx, " ".join(quote.split()).lower())
         if key in seen:
@@ -970,7 +1038,10 @@ def _build_mentions(
 
 
 def _method_boundary(
-    title: str, mentions: list[MentionItem], anchors: list[str], local_paras,
+    title: str,
+    mentions: list[MentionItem],
+    anchors: list[str],
+    local_paras,
 ) -> tuple[CitationCategory, str] | None:
     """Require target-linked implementation evidence in reviews and comparisons."""
     comparison = False
@@ -978,63 +1049,104 @@ def _method_boundary(
     for mention in mentions:
         paragraph = sections.get(mention.para_idx)
         text = paragraph.text if paragraph else mention.verbatim_quote
-        in_comparison = re.search(r"\b(?:comparisons?|compared methods|baselines?)\b", mention.section_title, re.I)
+        in_comparison = re.search(
+            r"\b(?:comparisons?|compared methods|baselines?)\b", mention.section_title, re.IGNORECASE
+        )
         for sentence in _split_sentences(text):
             if not _matches_any(sentence, anchors):
                 continue
-            if re.search(r"\b(?:our (?:[\w-]+ )?(?:approach|method|model) improves|we (?:adapt|modify|extend)|"
-                         r"our modification|we (?:introduce|inject|add) .{0,90} (?:into|to))\b", sentence, re.I):
+            if re.search(
+                r"\b(?:our (?:[\w-]+ )?(?:approach|method|model) improves|we (?:adapt|modify|extend)|"
+                r"our modification|we (?:introduce|inject|add) .{0,90} (?:into|to))\b",
+                sentence,
+                re.IGNORECASE,
+            ):
                 return None
-            if re.search(r"\b(?:we (?:draw|visuali[sz]e|plot) .{0,130} and our|"
-                         r"alternatively,? we could|as an alternative to)\b", sentence, re.I):
+            if re.search(
+                r"\b(?:we (?:draw|visuali[sz]e|plot) .{0,130} and our|"
+                r"alternatively,? we could|as an alternative to)\b",
+                sentence,
+                re.IGNORECASE,
+            ):
                 comparison = True
                 continue
-            if re.search(r"\btraces based on .+\b(?:gains?|improvements?) .+\bwith\b", sentence, re.I):
+            if re.search(
+                r"\btraces based on .+\b(?:gains?|improvements?) .+\bwith\b", sentence, re.IGNORECASE
+            ):
                 return None
             baseline = re.search(
                 r"\b(?:as (?:an? |the )?(?:comparison |strong )?baseline|we (?:also )?compare|"
-                r"compared (?:with|against|to)|outperforms?|baseline models?)\b", sentence, re.I,
+                r"compared (?:with|against|to)|outperforms?|baseline models?)\b",
+                sentence,
+                re.IGNORECASE,
             )
             comparison |= bool(in_comparison or baseline)
-            if in_comparison or baseline or re.search(
-                r"\b(?:evaluation metrics?|we (?:use|adopt|follow) (?:the |automatic )?(?:metrics?|evaluation protocol))\b",
-                sentence, re.I,
+            if (
+                in_comparison
+                or baseline
+                or re.search(
+                    r"\b(?:evaluation metrics?|we (?:use|adopt|follow) (?:the |automatic )?(?:metrics?|evaluation protocol))\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
             ):
                 continue
             if re.search(
                 r"\b(?:we (?:also |further )?(?:use|adopt|adapt|implement|incorporate|integrate|extend|"
                 r"build (?:on|upon)|employ|apply|modify|follow|leverage|utilize)|"
                 r"our (?:model|approach|method|system) (?:uses|extends|adopts|integrates|builds on))\b",
-                sentence, re.I,
+                sentence,
+                re.IGNORECASE,
             ):
                 return None
-    if re.search(r"\b(?:survey|systematic review|literature review|meta-analysis|scoping review)\b", title, re.I):
-        return CitationCategory.Background_Mention, "综述介绍了目标工作，所引段落未证明施引作者实际采用或扩展其方法。"
+    if re.search(
+        r"\b(?:survey|systematic review|literature review|meta-analysis|scoping review)\b",
+        title,
+        re.IGNORECASE,
+    ):
+        return (
+            CitationCategory.Background_Mention,
+            "综述介绍了目标工作，所引段落未证明施引作者实际采用或扩展其方法。",
+        )
     if comparison:
-        return CitationCategory.Negative_Or_Limitation, "引句将目标方法列为比较对象，未见施引方法沿用或扩展该方法的直接证据。"
+        return (
+            CitationCategory.Negative_Or_Limitation,
+            "引句将目标方法列为比较对象，未见施引方法沿用或扩展该方法的直接证据。",
+        )
     return None
 
 
 def _model_extension(paras, para, name, model):
     """Check follow-up paragraphs once per model linked to a citation."""
     for use in paras.values():
-        if re.search(rf"\bwe use {model} as the base (?:\w+ )?model to implement\b", use.text, re.I):
+        if re.search(rf"\bwe use {model} as the base (?:\w+ )?model to implement\b", use.text, re.IGNORECASE):
             return CitationCategory.Method_Extension, [para, use], f"明确使用 {name} 作为基础模型实现新模块。"
     # Require a paired ablation and an explicit integration statement.
     pair = re.compile(rf"(?<![\w-])({model}(?:\+[\w-]+)*)\s+(?:\d+(?:\.\d+)?\s+)+\1\+[\w-]+\s+\d")
     for table in paras.values():
         explanation = paras.get(table.para_idx + 1)
-        if (explanation and pair.search(table.text)
-                and re.search(r"\bwe (?:have )?integrated our (?:framework|method) with\b", explanation.text, re.I)):
-            return CitationCategory.Method_Extension, [para, table, explanation], f"原表列出 {name} 所在组合加装模块前后的结果，下一段明确说明集成实验。"
+        if (
+            explanation
+            and pair.search(table.text)
+            and re.search(
+                r"\bwe (?:have )?integrated our (?:framework|method) with\b", explanation.text, re.IGNORECASE
+            )
+        ):
+            return (
+                CitationCategory.Method_Extension,
+                [para, table, explanation],
+                f"原表列出 {name} 所在组合加装模块前后的结果，下一段明确说明集成实验。",
+            )
     return None
 
 
 def _operation_evidence(doc, work):
     """Recover explicit operations missed by a baseline or resource-only reading."""
     paras = {p.para_idx: p for p in doc.paragraphs}
-    models = {name: r"\b" + re.escape(name).replace(r"\-", "-?") + r"\b"
-              for name in sorted(method_names(work.core_method_anchors))}
+    models = {
+        name: r"\b" + re.escape(name).replace(r"\-", "-?") + r"\b"
+        for name in sorted(method_names(work.core_method_anchors))
+    }
     scanned = set()
     for item in doc.initial_slices:
         para = paras.get(item.para_idx)
@@ -1043,44 +1155,108 @@ def _operation_evidence(doc, work):
         marker = re.escape(item.anchor_text)
         if item.anchor_text.isdecimal():
             marker = rf"\[{marker}\]"
-        if not (_CITATION_RE.search(item.anchor_text) or item.anchor_text.isdecimal()) or not re.search(marker, para.text, re.I):
+        if not (_CITATION_RE.search(item.anchor_text) or item.anchor_text.isdecimal()) or not re.search(
+            marker, para.text, re.IGNORECASE
+        ):
             continue
         for name, model in models.items():
-            if not re.search(model, para.text, re.I):
+            if not re.search(model, para.text, re.IGNORECASE):
                 continue
             following = paras.get(para.para_idx + 1)
-            if (following and re.search(r"\b(?:modular upgrade|plug-and-play wrapper)\b", para.text, re.I)
-                    and re.search(model + r" (?:remains|is) the weakest (?:backbone|model)\b", following.text, re.I)):
-                return CitationCategory.Negative_Or_Limitation, [para, following], f"虽将组件接入 {name}，但实验明确报告其表现最弱及机制局限，不计正向。"
-            if (re.search(rf"\bwe (?:adopt|use) {model}[^.]* as (?:our |the )?base models?\b", para.text, re.I)
-                    or re.search(rf"\bour (?:[\w-]+ )?(?:method|approach|model) improves {model}", para.text, re.I)
-                    or re.search(rf"\bafter adding [^.]+\.\s*As for {model}\s*{marker}, our method (?:even )?improves", para.text, re.I)):
-                return CitationCategory.Method_Extension, [para], f"以 {name} 为基础加入施引方法或报告改造后的增益，超出单纯横向比较。"
-            if re.search(rf"\bwe integrate [^.]+ into [^.]+ frameworks, including [^.]*{model}\s*{marker}", para.text, re.I):
-                return CitationCategory.Method_Adoption, [para], f"将新组件接入 {name} 框架进行实验，仅确认框架层面的使用。"
-            if name not in scanned and re.search(model + rf"\s*(?:\+\s*[\w-]+\s*)?\(?{marker}", para.text, re.I):
+            if (
+                following
+                and re.search(r"\b(?:modular upgrade|plug-and-play wrapper)\b", para.text, re.IGNORECASE)
+                and re.search(
+                    model + r" (?:remains|is) the weakest (?:backbone|model)\b", following.text, re.IGNORECASE
+                )
+            ):
+                return (
+                    CitationCategory.Negative_Or_Limitation,
+                    [para, following],
+                    f"虽将组件接入 {name}，但实验明确报告其表现最弱及机制局限，不计正向。",
+                )
+            if (
+                re.search(
+                    rf"\bwe (?:adopt|use) {model}[^.]* as (?:our |the )?base models?\b",
+                    para.text,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    rf"\bour (?:[\w-]+ )?(?:method|approach|model) improves {model}", para.text, re.IGNORECASE
+                )
+                or re.search(
+                    rf"\bafter adding [^.]+\.\s*As for {model}\s*{marker}, our method (?:even )?improves",
+                    para.text,
+                    re.IGNORECASE,
+                )
+            ):
+                return (
+                    CitationCategory.Method_Extension,
+                    [para],
+                    f"以 {name} 为基础加入施引方法或报告改造后的增益，超出单纯横向比较。",
+                )
+            if re.search(
+                rf"\bwe integrate [^.]+ into [^.]+ frameworks, including [^.]*{model}\s*{marker}",
+                para.text,
+                re.IGNORECASE,
+            ):
+                return (
+                    CitationCategory.Method_Adoption,
+                    [para],
+                    f"将新组件接入 {name} 框架进行实验，仅确认框架层面的使用。",
+                )
+            if name not in scanned and re.search(
+                model + rf"\s*(?:\+\s*[\w-]+\s*)?\(?{marker}", para.text, re.IGNORECASE
+            ):
                 scanned.add(name)
                 extension = _model_extension(paras, para, name, model)
                 if extension:
                     return extension
         # A layout interruption may separate the two halves of a joint citation.
-        if re.search(rf"As described in {marker} and\s*$", para.text, re.I):
+        if re.search(rf"As described in {marker} and\s*$", para.text, re.IGNORECASE):
             for offset in range(1, 7):
                 rest = paras.get(para.para_idx + offset)
-                if rest and re.match(r"[\w-]+ et al\. \(\d{4}\), .{1,180}\. [\w-]+ follows them to (?:construct|build|encode)\b", rest.text):
-                    return CitationCategory.Method_Adoption, [para, rest], "跨段共引，明确沿用多篇前作的构造步骤，不能归功于单篇或推断完整复现。"
-        if re.search(rf"\bFollowing {marker}, we (?:randomly )?(?:shuffle|reorder|initialize|encode)\b", para.text, re.I):
-            return CitationCategory.Method_Adoption, [para], "明确沿用所引论文的数据处理或初始化步骤，未证明复现完整方法。"
+                if rest and re.match(
+                    r"[\w-]+ et al\. \(\d{4}\), .{1,180}\. [\w-]+ follows them to (?:construct|build|encode)\b",
+                    rest.text,
+                ):
+                    return (
+                        CitationCategory.Method_Adoption,
+                        [para, rest],
+                        "跨段共引，明确沿用多篇前作的构造步骤，不能归功于单篇或推断完整复现。",
+                    )
+        if re.search(
+            rf"\bFollowing {marker}, we (?:randomly )?(?:shuffle|reorder|initialize|encode)\b",
+            para.text,
+            re.IGNORECASE,
+        ):
+            return (
+                CitationCategory.Method_Adoption,
+                [para],
+                "明确沿用所引论文的数据处理或初始化步骤，未证明复现完整方法。",
+            )
         for resource in work.resource_anchors:
             if " " in resource or len(resource) < 5:
                 continue
             alias = re.sub(r"-\d+[KMB]$", "", resource)
             if len(alias) < 5:
                 continue
-            if re.search(rf"\bwe followed the [\w -]+ approach of {re.escape(resource)}\s*\(?{marker}", para.text, re.I):
+            if re.search(
+                rf"\bwe followed the [\w -]+ approach of {re.escape(resource)}\s*\(?{marker}",
+                para.text,
+                re.IGNORECASE,
+            ):
                 return CitationCategory.Method_Adoption, [para], "沿用目标论文的设计步骤，有具体方法依据。"
-            if re.search(rf"\b(?:reasoning on|evaluated on|(?:aggregating|combining) [^.]*datasets and benchmarks, including .{{0,400}}?\b)\s*{re.escape(alias)}\s*\(?{marker}", para.text, re.I):
-                return CitationCategory.Resource_Reuse_Only, [para], f"引文明示使用 {alias} 题集或基准，未证实采用目标算法。"
+            if re.search(
+                rf"\b(?:reasoning on|evaluated on|(?:aggregating|combining) [^.]*datasets and benchmarks, including .{{0,400}}?\b)\s*{re.escape(alias)}\s*\(?{marker}",
+                para.text,
+                re.IGNORECASE,
+            ):
+                return (
+                    CitationCategory.Resource_Reuse_Only,
+                    [para],
+                    f"引文明示使用 {alias} 题集或基准，未证实采用目标算法。",
+                )
     return None
 
 
@@ -1177,7 +1353,8 @@ def _process_candidate(
     # Do not displace an explicit adoption or extension with weaker name matches.
     followups = []
     if not legacy_frozen and _parse_category(classification.get("tentative_category")) in (
-        CitationCategory.Background_Mention, CitationCategory.Negative_Or_Limitation,
+        CitationCategory.Background_Mention,
+        CitationCategory.Negative_Or_Limitation,
     ):
         followups = _method_followups(doc, work)
 
@@ -1207,8 +1384,11 @@ def _process_candidate(
         t2 = _make_t2_trace(
             candidate,
             work,
-            ("正文其他段落再次出现目标方法名和操作线索，需区分实际使用与对照"
-             if followups else str(classification.get("ambiguity_reason", ""))),
+            (
+                "正文其他段落再次出现目标方法名和操作线索，需区分实际使用与对照"
+                if followups
+                else str(classification.get("ambiguity_reason", ""))
+            ),
             before_category,
             expanded_sections,
             after_category,
@@ -1231,7 +1411,9 @@ def _process_candidate(
         before = category
         matched_resources = classification.get("matched_resource_anchors") or []
         evidence = ""
-        linked_resources = [a for a in work.resource_anchors if _matches_anchor(boundary_text + "\n" + local_text, a)]
+        linked_resources = [
+            a for a in work.resource_anchors if _matches_anchor(boundary_text + "\n" + local_text, a)
+        ]
         if _explicit_resource_only(local_text, legacy_frozen=legacy_frozen, resources=linked_resources):
             # Clear-cut deterministic signal confined to the anchor-local window.
             category = CitationCategory.Resource_Reuse_Only
@@ -1272,7 +1454,13 @@ def _process_candidate(
     traces.extend(t4s)
 
     mentions = _build_mentions(
-        classification, slices, doc, corpus_store, work, scholar_name, expanded_paras,
+        classification,
+        slices,
+        doc,
+        corpus_store,
+        work,
+        scholar_name,
+        expanded_paras,
         legacy_frozen=legacy_frozen,
     )
 
@@ -1284,42 +1472,70 @@ def _process_candidate(
         category = CitationCategory.Background_Mention
         secondary_positive = False
         rationale = "已获取全文，未定位到支持实质判断的有效引句，按背景项过滤。"
-    elif not legacy_frozen and category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension):
-        anchors = [s.anchor_text for s in slices] + work.core_method_anchors + list(method_names(work.core_method_anchors))
+    elif not legacy_frozen and category in (
+        CitationCategory.Method_Adoption,
+        CitationCategory.Method_Extension,
+    ):
+        anchors = (
+            [s.anchor_text for s in slices]
+            + work.core_method_anchors
+            + list(method_names(work.core_method_anchors))
+        )
         correction = _method_boundary(candidate.canonical_title, mentions, anchors, local_paras)
         if correction:
             before = category
             category, rationale = correction
             secondary_positive = False
-            traces.append(_make_trace(
-                "B2-ROLE", TriggerCode.T2_Context_Expansion, candidate, work,
-                gap=f"初判为 {before.value}，需核对施引作者是否实际使用目标方法。",
-                action="从逐字引句回查所在段落、章节标题和施引论文题名，区分综述转述、基线比较与实际使用。",
-                result=f"由 {before.value} 修正为 {category.value}。{rationale}",
-                delta="避免把介绍他人成果或对照实验计为施引作者的方法贡献。",
-            ))
+            traces.append(
+                _make_trace(
+                    "B2-ROLE",
+                    TriggerCode.T2_Context_Expansion,
+                    candidate,
+                    work,
+                    gap=f"初判为 {before.value}，需核对施引作者是否实际使用目标方法。",
+                    action="从逐字引句回查所在段落、章节标题和施引论文题名，区分综述转述、基线比较与实际使用。",
+                    result=f"由 {before.value} 修正为 {category.value}。{rationale}",
+                    delta="避免把介绍他人成果或对照实验计为施引作者的方法贡献。",
+                )
+            )
     operation = None if legacy_frozen else _operation_evidence(doc, work)
-    if (operation and operation[0] != category
-            and (category not in POSITIVE_IMPACT_CATEGORIES or operation[0] == CitationCategory.Negative_Or_Limitation)):
+    if (
+        operation
+        and operation[0] != category
+        and (
+            category not in POSITIVE_IMPACT_CATEGORIES
+            or operation[0] == CitationCategory.Negative_Or_Limitation
+        )
+    ):
         before = category
         category, support, rationale = operation
         secondary_positive = False
-        mentions = [MentionItem(
-            section_title=p.section_title, location_label=f"Para {p.para_idx}",
-            para_idx=p.para_idx, verbatim_quote=p.text,
-            was_expanded=all(s.para_idx != p.para_idx for s in doc.initial_slices),
-        ) for p in support]
+        mentions = [
+            MentionItem(
+                section_title=p.section_title,
+                location_label=f"Para {p.para_idx}",
+                para_idx=p.para_idx,
+                verbatim_quote=p.text,
+                was_expanded=all(s.para_idx != p.para_idx for s in doc.initial_slices),
+            )
+            for p in support
+        ]
         traces = [t for t in traces if t.trigger_code != TriggerCode.T5_Resource_Downgrade]
         if category == CitationCategory.Resource_Reuse_Only:
             traces.append(_make_t5_trace(candidate, work, before, evidence=rationale))
         else:
-            traces.append(_make_trace(
-                "B2-USE", TriggerCode.T2_Context_Expansion, candidate, work,
-                gap="需结合目标引文核对实验操作和实际效果。",
-                action="回查目标引文、实验操作与模型名称。",
-                result=f"由 {before.value} 修正为 {category.value}。{rationale}",
-                delta="区分单纯比较与实际操作。",
-            ))
+            traces.append(
+                _make_trace(
+                    "B2-USE",
+                    TriggerCode.T2_Context_Expansion,
+                    candidate,
+                    work,
+                    gap="需结合目标引文核对实验操作和实际效果。",
+                    action="回查目标引文、实验操作与模型名称。",
+                    result=f"由 {before.value} 修正为 {category.value}。{rationale}",
+                    delta="区分单纯比较与实际操作。",
+                )
+            )
     trace_ids = [t.trace_id for t in traces]
 
     record = _make_record(
@@ -1396,11 +1612,20 @@ def run_part_b_m4(
             records.append(record)
             continue
         try:
-            if (acl_directory is None and not config.legacy_frozen_replay
-                    and corpus_store.get_doc(candidate.citing_work_id).has_fulltext):
+            if (
+                acl_directory is None
+                and not config.legacy_frozen_replay
+                and corpus_store.get_doc(candidate.citing_work_id).has_fulltext
+            ):
                 acl_directory = load_acl_directory(cache)
             record, traces = _process_candidate(
-                candidate, work, corpus_store, fellows_snapshot_path, cache, llm, counters,
+                candidate,
+                work,
+                corpus_store,
+                fellows_snapshot_path,
+                cache,
+                llm,
+                counters,
                 config.scholar_name_en,
                 legacy_frozen=config.legacy_frozen_replay,
                 watchlist_scholars=config.watchlist_scholars,

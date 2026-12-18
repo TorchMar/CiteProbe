@@ -3,7 +3,6 @@ contribution extraction, Wikidata prestige verification, and unified CLI survey 
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,25 +10,25 @@ from unittest.mock import Mock, patch
 
 import httpx
 
-from citeprobe.cli import build_parser, build_scholar_config_from_survey_args, main as cli_main
+from citeprobe.cli import build_parser, build_scholar_config_from_survey_args
+from citeprobe.cli import main as cli_main
 from citeprobe.contracts import (
     AuthorRole,
     CandidatePoolResult,
     CitingAuthorRaw,
     CitingCandidate,
-    ParsedCorpusResult,
     ScholarConfig,
     VersionRef,
     WorkSelectionResult,
     load_scholar_config,
 )
+from citeprobe.discovery.scholar_profiler import run_part_a_m1
 from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
-from citeprobe.part_a.citation_collector import _RESOURCES, _resource_pattern_for_work
-from citeprobe.part_a.fulltext_slicer import run_part_a_m3
-from citeprobe.part_a.scholar_profiler import run_part_a_m1
-from citeprobe.part_b.pipeline import run_part_b
-from citeprobe.part_b.prestige_verifier import verify_notable_authors
+from citeprobe.retrieval.citation_collector import _RESOURCES, _resource_pattern_for_work
+from citeprobe.retrieval.fulltext_slicer import run_part_a_m3
+from citeprobe.verification.pipeline import run_part_b
+from citeprobe.verification.prestige_verifier import verify_notable_authors
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FELLOWS_PATH = REPO_ROOT / "data" / "fellows_snapshot_seed.json"
@@ -38,7 +37,7 @@ MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
 
 class AutonomousGeneralizationTests(unittest.TestCase):
     def test_selection_uses_verified_byline_positions_only(self) -> None:
-        from citeprobe.part_a.scholar_profiler import Publication, _scholar_authorship
+        from citeprobe.discovery.scholar_profiler import Publication, _scholar_authorship
 
         for authors, expected in [
             (("A Li", "Bo Lin"), "末位作者"),
@@ -121,7 +120,9 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                                 "id": "https://openalex.org/A5100605093",
                                 "display_name": "Lu Chen",
                                 "orcid": "https://orcid.org/0000-0001-8687-4806",
-                                "last_known_institutions": [{"display_name": "Shanghai Jiao Tong University"}],
+                                "last_known_institutions": [
+                                    {"display_name": "Shanghai Jiao Tong University"}
+                                ],
                             },
                             {
                                 "id": "https://openalex.org/A9999999999",
@@ -139,9 +140,18 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                     "publication_year": 2021,
                     "cited_by_count": 195,
                     "authorships": [
-                        {"author_position": "first", "author": {"id": "https://openalex.org/A1", "display_name": "Ruisheng Cao"}},
-                        {"author_position": "middle", "author": {"id": "https://openalex.org/A5100605093", "display_name": "Lu Chen"}},
-                        {"author_position": "last", "author": {"id": "https://openalex.org/A2", "display_name": "Kai Yu"}},
+                        {
+                            "author_position": "first",
+                            "author": {"id": "https://openalex.org/A1", "display_name": "Ruisheng Cao"},
+                        },
+                        {
+                            "author_position": "middle",
+                            "author": {"id": "https://openalex.org/A5100605093", "display_name": "Lu Chen"},
+                        },
+                        {
+                            "author_position": "last",
+                            "author": {"id": "https://openalex.org/A2", "display_name": "Kai Yu"},
+                        },
                     ],
                 }
                 chemdfm = {
@@ -150,8 +160,14 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                     "publication_year": 2024,
                     "cited_by_count": 88,
                     "authorships": [
-                        {"author_position": "first", "author": {"id": "https://openalex.org/A3", "display_name": "Zihan Zhao"}},
-                        {"author_position": "last", "author": {"id": "https://openalex.org/A5100605093", "display_name": "Lu Chen"}},
+                        {
+                            "author_position": "first",
+                            "author": {"id": "https://openalex.org/A3", "display_name": "Zihan Zhao"},
+                        },
+                        {
+                            "author_position": "last",
+                            "author": {"id": "https://openalex.org/A5100605093", "display_name": "Lu Chen"},
+                        },
                     ],
                 }
                 if "10.18653" in url.path:
@@ -169,7 +185,10 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                             "citationCount": 210,
                             "abstract": "",  # Force abstract recovery from arXiv!
                             "externalIds": {"DOI": "10.18653/v1/2021.acl-long.198", "ArXiv": "2106.01093"},
-                            "authors": [{"authorId": "s2_cao", "name": "Ruisheng Cao"}, {"authorId": "s2_chen", "name": "Lu Chen"}],
+                            "authors": [
+                                {"authorId": "s2_cao", "name": "Ruisheng Cao"},
+                                {"authorId": "s2_chen", "name": "Lu Chen"},
+                            ],
                         },
                     )
                 if "2401.14818" in url.path:
@@ -183,7 +202,10 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                             "citationCount": 95,
                             "abstract": "We introduce ChemDFM and open-source ChemDFM-13B model weights and evaluation benchmark.",
                             "externalIds": {"ArXiv": "2401.14818"},
-                            "authors": [{"authorId": "s2_zhao", "name": "Zihan Zhao"}, {"authorId": "s2_chen", "name": "Lu Chen"}],
+                            "authors": [
+                                {"authorId": "s2_zhao", "name": "Zihan Zhao"},
+                                {"authorId": "s2_chen", "name": "Lu Chen"},
+                            ],
                         },
                     )
                 return httpx.Response(200, json={"data": []})
@@ -214,10 +236,18 @@ class AutonomousGeneralizationTests(unittest.TestCase):
 
         real_client = httpx.Client
         transport = httpx.MockTransport(respond)
-        with patch("citeprobe.part_a._http.httpx.Client", side_effect=lambda **kw: real_client(transport=transport)), \
-             patch("citeprobe.part_a._http._document_client", side_effect=lambda *a, **kw: real_client(transport=transport)), \
-             patch("citeprobe.part_a._http._public_destination", side_effect=lambda u: u), \
-             patch("citeprobe.part_a._http.RateLimiter.wait"):
+        with (
+            patch(
+                "citeprobe.infra._http.httpx.Client",
+                side_effect=lambda **kw: real_client(transport=transport),
+            ),
+            patch(
+                "citeprobe.infra._http._document_client",
+                side_effect=lambda *a, **kw: real_client(transport=transport),
+            ),
+            patch("citeprobe.infra._http._public_destination", side_effect=lambda u: u),
+            patch("citeprobe.infra._http.RateLimiter.wait"),
+        ):
             selection, traces = run_part_a_m1(cfg, self.cache, llm)
 
         self.assertEqual(selection.resolved_author_ids["dblp"], ["69/157-2"])
@@ -248,7 +278,9 @@ class AutonomousGeneralizationTests(unittest.TestCase):
             update={"resource_anchors": ["ElementSum-Eval"], "contribution_summary": "提出要素感知摘要方法。"}
         )
         # General resource pattern includes work.resource_anchors rather than frozen _RESOURCES
-        pat = _resource_pattern_for_work(work, auto_cfg.scholar_name_en, legacy_frozen=auto_cfg.legacy_frozen_replay)
+        pat = _resource_pattern_for_work(
+            work, auto_cfg.scholar_name_en, legacy_frozen=auto_cfg.legacy_frozen_replay
+        )
         self.assertIsNot(pat, _RESOURCES)
         self.assertRegex("Evaluated on ElementSum-Eval.", pat)
 
@@ -261,26 +293,33 @@ class AutonomousGeneralizationTests(unittest.TestCase):
             canonical_title="Downstream Paper",
             year=2024,
             arxiv_id="2405.00001",
-            merged_versions=[VersionRef(source="arxiv", url="https://arxiv.org/abs/2405.00001", arxiv_id="2405.00001")],
+            merged_versions=[
+                VersionRef(source="arxiv", url="https://arxiv.org/abs/2405.00001", arxiv_id="2405.00001")
+            ],
             authors=[CitingAuthorRaw(name="Alice Smith", author_position=1)],
         )
         pool = CandidatePoolResult(
-            funnels=[{
-                "target_work_id": "W1",
-                "raw_citation_records": 1,
-                "deduplicated_total": 1,
-                "selected_for_fulltext": 1,
-                "skipped_by_budget": 0,
-            }],
+            funnels=[
+                {
+                    "target_work_id": "W1",
+                    "raw_citation_records": 1,
+                    "deduplicated_total": 1,
+                    "selected_for_fulltext": 1,
+                    "skipped_by_budget": 0,
+                }
+            ],
             candidates=[cand],
         )
         html_bytes = (
             b"<article><section><h2>Experiments</h2>"
             b"<p>We evaluate our summarizer on the ElementSum-Eval split.</p></section></article>"
         )
-        from citeprobe.part_a._http import Download
-        with patch("citeprobe.part_a.fulltext_slicer.http_for") as factory, \
-             patch("citeprobe.part_a.fulltext_slicer._grobid_endpoint", return_value=""):
+        from citeprobe.infra._http import Download
+
+        with (
+            patch("citeprobe.retrieval.fulltext_slicer.http_for") as factory,
+            patch("citeprobe.retrieval.fulltext_slicer._grobid_endpoint", return_value=""),
+        ):
             factory.return_value.get.side_effect = lambda _, url: Download(url, 200, "text/html", html_bytes)
             corpus, _ = run_part_a_m3(auto_cfg, sel, pool, self.cache)
         self.assertEqual(corpus.documents[0].initial_slices[0].anchor_text, "ElementSum-Eval")
@@ -357,9 +396,11 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 )
             return httpx.Response(404, request=req)
 
-        with patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=fake_get), \
-             patch("citeprobe.part_b.prestige_verifier._OA_LIMITER.wait"), \
-             patch("citeprobe.part_b.prestige_verifier._WD_LIMITER.wait"):
+        with (
+            patch("citeprobe.verification.prestige_verifier.httpx.get", side_effect=fake_get),
+            patch("citeprobe.verification.prestige_verifier._OA_LIMITER.wait"),
+            patch("citeprobe.verification.prestige_verifier._WD_LIMITER.wait"),
+        ):
             notable, traces = verify_notable_authors(candidate, FELLOWS_PATH, self.cache, legacy_frozen=False)
 
         self.assertEqual(len(notable), 1)
@@ -433,7 +474,9 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         custom_part_a.mkdir()
         for fname in ("citing_candidates.json", "parsed_citations.json", "part_a_traces.jsonl"):
             (custom_part_a / fname).write_bytes((MOCK_DIR / fname).read_bytes())
-        sel = WorkSelectionResult.model_validate_json((MOCK_DIR / "representative_works.json").read_text("utf-8"))
+        sel = WorkSelectionResult.model_validate_json(
+            (MOCK_DIR / "representative_works.json").read_text("utf-8")
+        )
         sel.scholar_name_zh = "陈露"
         sel.scholar_name_en = "Lu Chen"
         sel.representative_works[0] = sel.representative_works[0].model_copy(
@@ -447,13 +490,17 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 "resource_anchors": ["LGESQL codebase"],
             }
         )
-        (custom_part_a / "representative_works.json").write_text(sel.model_dump_json(indent=2), encoding="utf-8")
+        (custom_part_a / "representative_works.json").write_text(
+            sel.model_dump_json(indent=2), encoding="utf-8"
+        )
 
         fake_llm = Mock()
         fake_llm.chat_json.return_value = {"tentative_category": "Background_Mention", "mentions": []}
         fake_llm.chat.return_value = ""
         out_dir = self.tmp_dir / "dashboard_out"
-        with patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=httpx.ConnectError("offline")):
+        with patch(
+            "citeprobe.verification.prestige_verifier.httpx.get", side_effect=httpx.ConnectError("offline")
+        ):
             paths = run_part_b(cfg, custom_part_a, out_dir, FELLOWS_PATH, self.cache, fake_llm)
         html = paths["survey_report_html"].read_text(encoding="utf-8")
         self.assertNotIn("const illustrations=", html)
@@ -461,7 +508,7 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.assertIn("提出线图增强的文本转结构化查询关系编码模型。", html)
 
     def test_pdf_structure_merges_split_section_numbers_and_unnumbered_headings(self) -> None:
-        from citeprobe.part_a._text import _pdf_structure
+        from citeprobe.retrieval._text import _pdf_structure
 
         blocks = [
             "Paper Title\nAlice Lee, Bob Smith",
@@ -484,7 +531,7 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.assertTrue(all(p.section_title in ("", "Abstract") for p in legacy_paras))
 
     def test_shortlist_batch_s2_cite_hints_and_lab_coauthor_scoring(self) -> None:
-        from citeprobe.part_a.scholar_profiler import (
+        from citeprobe.discovery.scholar_profiler import (
             Publication,
             _automatic_shortlist,
             _scholar_authorship,
@@ -494,8 +541,15 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.assertEqual(_venue_weight("Trans. Assoc. Comput. Linguistics"), 30)
         self.assertEqual(_venue_weight("IEEE Trans. Pattern Anal. Mach. Intell."), 30)
 
-        eight_authors = tuple(
-            ["Xingyu Chen", "Zihan Zhao", "Lu Chen", "Jiabao Ji", "Danyang Zhang", "Zining Luo", "Su Zhu", "Kai Yu"]
+        eight_authors = (
+            "Xingyu Chen",
+            "Zihan Zhao",
+            "Lu Chen",
+            "Jiabao Ji",
+            "Danyang Zhang",
+            "Zining Luo",
+            "Su Zhu",
+            "Kai Yu",
         )
         role_8, _, pts_8 = _scholar_authorship(
             Publication("WebSRC", 2021, "EMNLP", eight_authors), {}, {}, "Lu Chen"
@@ -549,9 +603,9 @@ class AutonomousGeneralizationTests(unittest.TestCase):
 
     def test_discovery_oa_abstract_coauthor_prestige_filter_and_dynamic_quotas(self) -> None:
         from citeprobe.contracts import RepresentativeWork
-        from citeprobe.part_a.citation_collector import (
-            _Citation,
+        from citeprobe.retrieval.citation_collector import (
             _allocate_discovery_quotas,
+            _Citation,
             _discover,
             _discovery_signals,
             _oa_record,
@@ -565,7 +619,12 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 "doi": "https://doi.org/10.18653/v1/2024.emnlp-main.10",
                 "cited_by_count": 5,
                 "primary_location": {"source": {"display_name": "EMNLP"}, "version": "publishedVersion"},
-                "authorships": [{"author": {"display_name": "Alice Kim", "id": "https://openalex.org/A1"}, "institutions": []}],
+                "authorships": [
+                    {
+                        "author": {"display_name": "Alice Kim", "id": "https://openalex.org/A1"},
+                        "institutions": [],
+                    }
+                ],
                 "abstract_inverted_index": {
                     "Following": [0],
                     "LGESQL,": [1],
@@ -596,14 +655,20 @@ class AutonomousGeneralizationTests(unittest.TestCase):
             2023,
             "ACL",
             doi="10.18653/v1/2023.acl-long.1",
-            authors=[CitingAuthorRaw(name="Kai Yu", author_position=1, role_hint=AuthorRole.first, h_index=66)],
+            authors=[
+                CitingAuthorRaw(name="Kai Yu", author_position=1, role_hint=AuthorRole.first, h_index=66)
+            ],
         )
         external_row = _Citation(
             "External Prestigious Citation",
             2023,
             "ACL",
             doi="10.18653/v1/2023.acl-long.2",
-            authors=[CitingAuthorRaw(name="External Fellow", author_position=1, role_hint=AuthorRole.first, h_index=55)],
+            authors=[
+                CitingAuthorRaw(
+                    name="External Fellow", author_position=1, role_hint=AuthorRole.first, h_index=55
+                )
+            ],
         )
         internal_keys = {_person_key("Lu Chen"), _person_key("Kai Yu")}
         sampled = _discover(
@@ -622,8 +687,10 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 f"Lead {i}",
                 2024,
                 "ACL",
-                doi=f"10.18653/v1/2024.acl-long.{100+i}",
-                authors=[CitingAuthorRaw(name=f"Ext Author {i}", author_position=1, role_hint=AuthorRole.sole)],
+                doi=f"10.18653/v1/2024.acl-long.{100 + i}",
+                authors=[
+                    CitingAuthorRaw(name=f"Ext Author {i}", author_position=1, role_hint=AuthorRole.sole)
+                ],
                 contexts=["We extend LGESQL to multi-turn dialogue."],
             )
             for i in range(24)
@@ -633,8 +700,10 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 f"Bg {i}",
                 2024,
                 "ACL",
-                doi=f"10.18653/v1/2024.acl-long.{200+i}",
-                authors=[CitingAuthorRaw(name=f"Bg Author {i}", author_position=1, role_hint=AuthorRole.sole)],
+                doi=f"10.18653/v1/2024.acl-long.{200 + i}",
+                authors=[
+                    CitingAuthorRaw(name=f"Bg Author {i}", author_position=1, role_hint=AuthorRole.sole)
+                ],
             )
             for i in range(24)
         ]
@@ -644,14 +713,20 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.assertGreaterEqual(quotas[1], 6)
 
     def test_acl_directory_matches_compound_and_preposition_institutions(self) -> None:
-        from citeprobe.part_b.prestige_verifier import _match_acl_directory
+        from citeprobe.verification.prestige_verifier import _match_acl_directory
 
         directory = {
             "heng ji": [["Heng Ji", "University of Illinois at Urbana-Champaign", "2025"]],
-            "hanna hajishirzi": [["Hanna Hajishirzi", "University of Washington and Allen Institute for AI", "2025"]],
+            "hanna hajishirzi": [
+                ["Hanna Hajishirzi", "University of Washington and Allen Institute for AI", "2025"]
+            ],
         }
-        a1 = CitingAuthorRaw(name="Heng Ji", author_position=1, affiliation="University of Illinois Urbana-Champaign")
-        a2 = CitingAuthorRaw(name="Hanna Hajishirzi", author_position=1, affiliation="University of Washington")
+        a1 = CitingAuthorRaw(
+            name="Heng Ji", author_position=1, affiliation="University of Illinois Urbana-Champaign"
+        )
+        a2 = CitingAuthorRaw(
+            name="Hanna Hajishirzi", author_position=1, affiliation="University of Washington"
+        )
         a3 = CitingAuthorRaw(name="Heng Ji", author_position=1, affiliation="Wuhan University")
         self.assertIsNotNone(_match_acl_directory(a1, directory))
         self.assertIsNotNone(_match_acl_directory(a2, directory))
@@ -665,11 +740,30 @@ class AutonomousGeneralizationTests(unittest.TestCase):
             canonical_title="Supervised Adaptation of Sequence-to-Sequence Speech Recognition Systems",
             year=2020,
             venue="LIFELONGNLP",
-            merged_versions=[VersionRef(source="acl_anthology", url="https://aclanthology.org/2020.lifelongnlp-1.2/")],
+            merged_versions=[
+                VersionRef(source="acl_anthology", url="https://aclanthology.org/2020.lifelongnlp-1.2/")
+            ],
             authors=[
-                CitingAuthorRaw(name="Christian Huber", author_position=1, role_hint=AuthorRole.first, affiliation="Karlsruhe Institute of Technology"),
-                CitingAuthorRaw(name="Juan Hussain", author_position=2, role_hint=AuthorRole.coauthor, affiliation="Karlsruhe Institute of Technology"),
-                CitingAuthorRaw(name="A. Waibel", author_position=3, role_hint=AuthorRole.last, affiliation="", s2_author_id="1724972", h_index=70),
+                CitingAuthorRaw(
+                    name="Christian Huber",
+                    author_position=1,
+                    role_hint=AuthorRole.first,
+                    affiliation="Karlsruhe Institute of Technology",
+                ),
+                CitingAuthorRaw(
+                    name="Juan Hussain",
+                    author_position=2,
+                    role_hint=AuthorRole.coauthor,
+                    affiliation="Karlsruhe Institute of Technology",
+                ),
+                CitingAuthorRaw(
+                    name="A. Waibel",
+                    author_position=3,
+                    role_hint=AuthorRole.last,
+                    affiliation="",
+                    s2_author_id="1724972",
+                    h_index=70,
+                ),
             ],
         )
 
@@ -715,19 +809,29 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 return httpx.Response(
                     200,
                     request=req,
-                    json={"entities": {"Q309988": {"labels": {"en": {"value": "Karlsruhe Institute of Technology"}}}}},
+                    json={
+                        "entities": {
+                            "Q309988": {"labels": {"en": {"value": "Karlsruhe Institute of Technology"}}}
+                        }
+                    },
                 )
             if "wbgetentities" in url and "Q543804" in url:
                 return httpx.Response(
                     200,
                     request=req,
-                    json={"entities": {"Q543804": {"labels": {"en": {"value": "German Academy of Sciences Leopoldina"}}}}},
+                    json={
+                        "entities": {
+                            "Q543804": {"labels": {"en": {"value": "German Academy of Sciences Leopoldina"}}}
+                        }
+                    },
                 )
             return httpx.Response(404, request=req)
 
-        with patch("citeprobe.part_b.prestige_verifier.httpx.get", side_effect=fake_get), \
-             patch("citeprobe.part_b.prestige_verifier._S2_LIMITER.wait"), \
-             patch("citeprobe.part_b.prestige_verifier._WD_LIMITER.wait"):
+        with (
+            patch("citeprobe.verification.prestige_verifier.httpx.get", side_effect=fake_get),
+            patch("citeprobe.verification.prestige_verifier._S2_LIMITER.wait"),
+            patch("citeprobe.verification.prestige_verifier._WD_LIMITER.wait"),
+        ):
             notable, _ = verify_notable_authors(candidate, FELLOWS_PATH, self.cache, legacy_frozen=False)
 
         self.assertEqual(len(notable), 1)
@@ -738,10 +842,18 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.assertTrue(any("https://" in ua for ua in seen_user_agents))
 
     def test_homepage_dr_surname_bio_and_discovered_coauthors_in_deterministic_report(self) -> None:
-        from citeprobe.contracts import CitationCategory, EvidenceRecord, MentionItem, NotableAuthor, VerificationStatus, VersionReadInfo, WorkCoverageBreakdown
-        from citeprobe.part_b.auditor_and_reporter import RestraintAuditor, _deterministic_section
-        from citeprobe.part_b.dashboard import detect_coauthor_overlap
-        from citeprobe.part_b.prestige_verifier import _verify_official_homepage
+        from citeprobe.contracts import (
+            CitationCategory,
+            EvidenceRecord,
+            MentionItem,
+            NotableAuthor,
+            VerificationStatus,
+            VersionReadInfo,
+            WorkCoverageBreakdown,
+        )
+        from citeprobe.reporting.auditor_and_reporter import RestraintAuditor, _deterministic_section
+        from citeprobe.reporting.dashboard import detect_coauthor_overlap
+        from citeprobe.verification.prestige_verifier import _verify_official_homepage
 
         author = CitingAuthorRaw(
             name="Jiebo Luo",
@@ -752,14 +864,19 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         self.cache.set(
             "official_homepage",
             self.cache.make_key("https://www.cs.rochester.edu/u/jluo/"),
-            {"url": "https://www.cs.rochester.edu/u/jluo/", "text": "Jiebo Luo | University of Rochester. Dr. Luo is a Fellow of ACM , AAAI , IEEE ."},
+            {
+                "url": "https://www.cs.rochester.edu/u/jluo/",
+                "text": "Jiebo Luo | University of Rochester. Dr. Luo is a Fellow of ACM , AAAI , IEEE .",
+            },
         )
         hp_res = _verify_official_homepage(author, self.cache, legacy_frozen=False)
         self.assertIsNotNone(hp_res)
         self.assertIn("Fellow of ACM", hp_res[1])
 
         cfg = load_scholar_config(REPO_ROOT / "configs" / "chen_lu_auto.yaml")
-        pool = CandidatePoolResult.model_validate_json((MOCK_DIR / "citing_candidates.json").read_text("utf-8"))
+        pool = CandidatePoolResult.model_validate_json(
+            (MOCK_DIR / "citing_candidates.json").read_text("utf-8")
+        )
         pool.discovered_coauthors = ["Kai Yu"]
         pool.candidates[0].authors = [
             CitingAuthorRaw(name="Kai Yu", author_position=1, role_hint=AuthorRole.first, h_index=66)
@@ -767,7 +884,9 @@ class AutonomousGeneralizationTests(unittest.TestCase):
         overlap = detect_coauthor_overlap(cfg, pool)
         self.assertEqual(overlap.get(pool.candidates[0].citing_work_id), ["Kai Yu"])
 
-        sel = WorkSelectionResult.model_validate_json((MOCK_DIR / "representative_works.json").read_text("utf-8"))
+        sel = WorkSelectionResult.model_validate_json(
+            (MOCK_DIR / "representative_works.json").read_text("utf-8")
+        )
         work = sel.representative_works[0]
         corpus = CorpusStore.from_json(MOCK_DIR / "parsed_citations.json")
         doc = corpus.get_doc(pool.candidates[1].citing_work_id)
@@ -780,11 +899,22 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 citing_title=pool.candidates[0].canonical_title,
                 citing_year=pool.candidates[0].year,
                 merged_versions=pool.candidates[0].merged_versions,
-                version_read=VersionReadInfo(source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"),
+                version_read=VersionReadInfo(
+                    source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"
+                ),
                 verification_status=VerificationStatus.Verified_FullText,
                 citation_category=CitationCategory.Method_Extension,
                 included_in_positive_impact=True,
-                mentions=[MentionItem(section_title="Method", location_label="Para 0", para_idx=0, verbatim_quote=corpus.get_doc(pool.candidates[0].citing_work_id).paragraphs[0].text[:60])],
+                mentions=[
+                    MentionItem(
+                        section_title="Method",
+                        location_label="Para 0",
+                        para_idx=0,
+                        verbatim_quote=corpus.get_doc(pool.candidates[0].citing_work_id)
+                        .paragraphs[0]
+                        .text[:60],
+                    )
+                ],
                 decision_rationale="合作团队延续扩展。",
             ),
             EvidenceRecord(
@@ -794,11 +924,17 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 citing_title=pool.candidates[1].canonical_title,
                 citing_year=pool.candidates[1].year,
                 merged_versions=pool.candidates[1].merged_versions,
-                version_read=VersionReadInfo(source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"),
+                version_read=VersionReadInfo(
+                    source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"
+                ),
                 verification_status=VerificationStatus.Verified_FullText,
                 citation_category=CitationCategory.Method_Extension,
                 included_in_positive_impact=True,
-                mentions=[MentionItem(section_title="Method", location_label="Para 0", para_idx=0, verbatim_quote=quote)],
+                mentions=[
+                    MentionItem(
+                        section_title="Method", location_label="Para 0", para_idx=0, verbatim_quote=quote
+                    )
+                ],
                 notable_authors=[
                     NotableAuthor(
                         name="A. Waibel",
@@ -819,11 +955,22 @@ class AutonomousGeneralizationTests(unittest.TestCase):
                 citing_title=pool.candidates[2].canonical_title,
                 citing_year=pool.candidates[2].year,
                 merged_versions=pool.candidates[2].merged_versions,
-                version_read=VersionReadInfo(source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"),
+                version_read=VersionReadInfo(
+                    source_tier="L1_arxiv_html", parser_engine="arxiv_html", version_label="HTML"
+                ),
                 verification_status=VerificationStatus.Verified_FullText,
                 citation_category=CitationCategory.Negative_Or_Limitation,
                 included_in_positive_impact=False,
-                mentions=[MentionItem(section_title="Experiments", location_label="Para 0", para_idx=0, verbatim_quote=corpus.get_doc(pool.candidates[2].citing_work_id).paragraphs[0].text[:60])],
+                mentions=[
+                    MentionItem(
+                        section_title="Experiments",
+                        location_label="Para 0",
+                        para_idx=0,
+                        verbatim_quote=corpus.get_doc(pool.candidates[2].citing_work_id)
+                        .paragraphs[0]
+                        .text[:60],
+                    )
+                ],
                 decision_rationale="引句将目标模型（Baseline）列为对比基线。",
                 linked_trace_ids=["TR-B2-ROLE-W1-C03"],
             ),

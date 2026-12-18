@@ -24,20 +24,16 @@ class CorpusStore:
     """Provides deterministic paragraph expansion, section lookup, and quote substring checks."""
 
     def __init__(self, corpus: ParsedCorpusResult) -> None:
-        self._docs: dict[str, ParsedCitationDoc] = {
-            doc.citing_work_id: doc for doc in corpus.documents
-        }
+        self._docs: dict[str, ParsedCitationDoc] = {doc.citing_work_id: doc for doc in corpus.documents}
         self._para_maps: dict[str, dict[int, DocParagraph]] = {
-            doc.citing_work_id: {p.para_idx: p for p in doc.paragraphs}
-            for doc in corpus.documents
+            doc.citing_work_id: {p.para_idx: p for p in doc.paragraphs} for doc in corpus.documents
         }
         self._ordered_indices: dict[str, list[int]] = {
-            doc.citing_work_id: sorted(p.para_idx for p in doc.paragraphs)
-            for doc in corpus.documents
+            doc.citing_work_id: sorted(p.para_idx for p in doc.paragraphs) for doc in corpus.documents
         }
 
     @classmethod
-    def from_json(cls, path: str | Path) -> "CorpusStore":
+    def from_json(cls, path: str | Path) -> CorpusStore:
         return cls(read_json_model(path, ParsedCorpusResult))
 
     def list_doc_ids(self) -> list[str]:
