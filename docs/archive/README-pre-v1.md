@@ -1,6 +1,6 @@
 # CiteProbe
 
-> 2026 年 12 月 18 日更新。最新五组实验见[主动发现复核](docs/ACTIVE_DISCOVERY.md)，本机逐条记录为 `runs/v3_final/review.md`。旧自主结果仅供历史对照。40 条人工样本和消融指标仅适用于冻结基线，不能用于评价本轮分类。
+> 2026 年 12 月 18 日更新。最新五组实验见[主动发现复核](../ACTIVE_DISCOVERY.md)，本机逐条记录为 `runs/v3_final/review.md`。旧自主结果仅供历史对照。40 条人工样本和消融指标仅适用于冻结基线，不能用于评价本轮分类。
 
 面向 CS4314 自然语言处理课程大作业的**自主学术影响力调研智能体系统**。系统以指定学者的基础身份线索与调查范围为输入，自主完成同名学者消歧、代表作发现与遴选理由阐释、核心方法与配套资源贡献提取、后续施引文献多源检索、高声望学者四级身份核验、引用语境状态机核查以及证据驱动的报告生成。实验层面以本课程授课教师**王瑞老师**为主要研究对象（同时提供四篇固定代表作 `72` 条精查基线与零预设论文自主调研对照），以**陈露老师**为跨学者泛化验证对象；底层大模型主通道接入上海交通大学**致远一号**开放接口。
 
@@ -80,7 +80,7 @@ Get-FileHash "runs/${id}_raw/evidence_table.json"
 
 王瑞 v3 自主组应有 36 条记录、34 篇全文、66 条引句、1 条采用和 2 条扩展。若保留了原始目录，可将上述哈希与 `runs/v3_final/wang_rui_auto_v3_raw/evidence_table.json` 比较。重放会重现采集时的分页截断、连接失败和 404 提示。重新联网时检索结果可能变化。
 
-[五组复跑与封版检查](docs/ACTIVE_DISCOVERY.md#五组复跑命令)列出固定三篇对照、两组自主调研及林洲汉组的输入和 `check-release` 命令。证据编号仅在各组内有效。固定三篇组使用 `--selection-from` 锁定选文，仍重新执行施引检索和核查。
+[五组复跑与封版检查](ACTIVE_DISCOVERY.md#五组复跑命令)列出固定三篇对照、两组自主调研及林洲汉组的输入和 `check-release` 命令。证据编号仅在各组内有效。固定三篇组使用 `--selection-from` 锁定选文，仍重新执行施引检索和核查。
 
 ### 4. 历史四篇基线与分阶段调试
 
@@ -123,16 +123,16 @@ $env:PYTHONPATH="src"; python -B -m citeprobe check-release --run-dir runs/final
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md) | 历史开发规划与分阶段验收要求 |
-| [docs/LAB_STAGE4_PART_A_GPT.md](docs/LAB_STAGE4_PART_A_GPT.md) | 阶段四交给 GPT-A 的 Part A 实验指导书，涵盖跨学者一作姓氏泛化、同名学者消歧增强与只读封版自检器 |
-| [docs/LAB_STAGE4_PART_B_GPT.md](docs/LAB_STAGE4_PART_B_GPT.md) | 阶段四交给 GPT-B 的 Part B 实验指导书，涵盖跨学者引句归属、合著会士独立性审计、出版级打印样式与答辩四问走查卡 |
-| [docs/STAGE4_REPORT_AND_DEFENSE_GUIDE.md](docs/STAGE4_REPORT_AND_DEFENSE_GUIDE.md) | 阶段四课程设计报告七章真值对账账本、课堂汇报答辩四问标准脚本与封版四件套清单 |
-| [docs/LAB_STAGE3_PART_A_GPT.md](docs/LAB_STAGE3_PART_A_GPT.md) | 阶段三 Part A 实验指导书，已完成归档 |
-| [docs/LAB_STAGE3_PART_B_GPT.md](docs/LAB_STAGE3_PART_B_GPT.md) | 阶段三 Part B 实验指导书，已完成归档 |
-| [docs/LAB_STAGE2_PART_A_GPT.md](docs/LAB_STAGE2_PART_A_GPT.md) | 阶段二 Part A 调优与四篇全量指导书，已完成归档 |
-| [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](docs/LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二 Part B 调优与四篇全量指导书，已完成归档 |
-| [docs/LAB_PART_A_GPT.md](docs/LAB_PART_A_GPT.md) | 阶段一 Part A 实验指导书（已完成归档） |
-| [docs/LAB_PART_B_DEEPSEEK.md](docs/LAB_PART_B_DEEPSEEK.md) | 阶段一 Part B 实验指导书（已完成归档） |
+| [docs/MASTER_PLAN.md](MASTER_PLAN.md) | 历史开发规划与分阶段验收要求 |
+| [docs/LAB_STAGE4_PART_A_GPT.md](LAB_STAGE4_PART_A_GPT.md) | 阶段四交给 GPT-A 的 Part A 实验指导书，涵盖跨学者一作姓氏泛化、同名学者消歧增强与只读封版自检器 |
+| [docs/LAB_STAGE4_PART_B_GPT.md](LAB_STAGE4_PART_B_GPT.md) | 阶段四交给 GPT-B 的 Part B 实验指导书，涵盖跨学者引句归属、合著会士独立性审计、出版级打印样式与答辩四问走查卡 |
+| [docs/STAGE4_REPORT_AND_DEFENSE_GUIDE.md](STAGE4_REPORT_AND_DEFENSE_GUIDE.md) | 阶段四课程设计报告七章真值对账账本、课堂汇报答辩四问标准脚本与封版四件套清单 |
+| [docs/LAB_STAGE3_PART_A_GPT.md](LAB_STAGE3_PART_A_GPT.md) | 阶段三 Part A 实验指导书，已完成归档 |
+| [docs/LAB_STAGE3_PART_B_GPT.md](LAB_STAGE3_PART_B_GPT.md) | 阶段三 Part B 实验指导书，已完成归档 |
+| [docs/LAB_STAGE2_PART_A_GPT.md](LAB_STAGE2_PART_A_GPT.md) | 阶段二 Part A 调优与四篇全量指导书，已完成归档 |
+| [docs/LAB_STAGE2_PART_B_DEEPSEEK.md](LAB_STAGE2_PART_B_DEEPSEEK.md) | 阶段二 Part B 调优与四篇全量指导书，已完成归档 |
+| [docs/LAB_PART_A_GPT.md](LAB_PART_A_GPT.md) | 阶段一 Part A 实验指导书（已完成归档） |
+| [docs/LAB_PART_B_DEEPSEEK.md](LAB_PART_B_DEEPSEEK.md) | 阶段一 Part B 实验指导书（已完成归档） |
 | `src/citeprobe/contracts.py` | 已冻结的 Pydantic v2 全链路数据契约与硬约束校验器 |
 | `src/citeprobe/infra/` | 共享底座：`SQLiteCache`、`LLMClient` 与 `CorpusStore` |
 | `src/citeprobe/part_a/` | Part A 独占实现目录，由 GPT-A 维护 |
