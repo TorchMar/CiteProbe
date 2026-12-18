@@ -2,9 +2,15 @@
 
 CS4314 自然语言处理课程项目。系统从学者身份线索出发，选择代表作，检索施引论文，定位引用原文，核查引用类别与作者身份，最后输出带有逐条证据的报告。
 
+## 从这里开始
+
+- **直接查看原始结果**　[下载四组实验输出包](https://github.com/TorchMar/CiteProbe/releases/download/v1.0.1/CiteProbe-Results-v1.0.1.zip)，解压后打开 HTML 看板。[提交材料索引](docs/SUBMISSION.md) · [完整判断案例](docs/CASE_STUDY.md)
+- **重新联网调查**　按[联网指南](docs/ONLINE.md)配置个人密钥，选择王瑞、陈露或输入新的学者。两个模型角色默认均为 `deepseek-chat`。无需下载论文缓存。
+- **离线核对冻结结果**　按下文安装并下载授权快照，不需要模型服务。
+
 ## 三人协作与离线演示
 
-先安装 Git、GitHub CLI、uv 和 Python 3.13。三个账号均需对私有仓库有读取权限。在新机器上联网执行一次：
+先安装 Git、GitHub CLI、uv 和 Python 3.13。首次获取缓存需要对私有 Release 有读取权限。在新机器上联网执行一次：
 
 ```sh
 gh auth login

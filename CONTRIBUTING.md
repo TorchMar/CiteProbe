@@ -17,11 +17,4 @@ Ruff 检查源码和测试。mypy 严格模式当前覆盖复现模块。变更�
 
 ## 联网开发
 
-复制 .env.example 为 .env，按模板配置个人密钥和模型。下列命令会访问外部服务并消耗模型额度，请单独使用开发数据库。
-
-```sh
-uv run citeprobe check-env
-uv run citeprobe run --config configs/wang_rui_auto.yaml --part all --cache-db .cache/local.sqlite3
-```
-
-通过 `uv run citeprobe survey --help` 查看新学者输入。配置与锁文件一同提交，禁止在旧版冻结缓存中追加新请求。
+请按[联网运行指南](docs/ONLINE.md)配置凭证、试跑小样本和执行完整调查。检查模型选择时同时核对环境变量与现有 .env。不要改写冻结缓存或将个人密钥提交到仓库。
