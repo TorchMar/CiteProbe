@@ -92,6 +92,20 @@ class StageTwoTests(unittest.TestCase):
         directory["jane scholar"] *= 2
         self.assertIsNone(_match_acl_directory(author, directory))
 
+    def test_only_frozen_replay_preserves_cached_rationale_without_quotes(self):
+        corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
+        work = read_json_model(FIXTURES / "representative_works.json", WorkSelectionResult).representative_works[0]
+        candidate = read_json_model(FIXTURES / "citing_candidates.json", CandidatePoolResult).candidates[0]
+        verdict = {"tentative_category": "Background_Mention", "decision_rationale": "历史证据卡原文"}
+        with (patch("citeprobe.part_b.verification_agent._call_classifier", return_value=verdict),
+              patch("citeprobe.part_b.verification_agent._build_mentions", return_value=[]),
+              patch("citeprobe.part_b.verification_agent.verify_notable_authors", return_value=([], []))):
+            for frozen in (True, False):
+                record, _ = _process_candidate(candidate, work, CorpusStore(corpus), Path(), None, None, {},
+                                               legacy_frozen=frozen)
+                self.assertEqual(record.decision_rationale == verdict["decision_rationale"], frozen)
+                self.assertFalse(record.included_in_positive_impact)
+
     def test_verified_quotes_separate_exposition_comparison_and_new_use(self):
         for title, section, quote, expected in [
             ("A Survey of Prompting", "Techniques", "Lee et al. (2023) report gains across 11 languages.", CitationCategory.Background_Mention),

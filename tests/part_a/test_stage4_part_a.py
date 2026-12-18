@@ -403,7 +403,13 @@ class ReleaseTests(unittest.TestCase):
             "<link href='https://example.org/site.css' rel='stylesheet'>", encoding="utf-8")
         self.check("CON-03", "DEL-01", "DEL-02")
 
+    def replay_frozen_evidence(self, config, part_a, output, seed, cache, llm):
+        self.assertIs(cache, llm.cache)
+        self.assertTrue(cache.replay_only)
+        shutil.copyfile(self.run_dir / "evidence_table.json", output / "evidence_table.json")
+
     def test_warm_and_cold_replay_never_loads_dotenv(self):
+        self.enterContext(patch("citeprobe.part_b.pipeline.run_part_b", side_effect=self.replay_frozen_evidence))
         smoke = self.root / "runs/smoke"
         shutil.copytree(self.run_dir, smoke)
         self.cache.set("part_a_http_dblp", "test", True)
@@ -415,7 +421,7 @@ class ReleaseTests(unittest.TestCase):
         def digest():
             return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (hot, cold.db_path)}
 
-        def replay(config, out_dir, cache, llm):
+        def replay(config, out_dir, cache, llm, selection_from=None):
             self.assertIs(cache, llm.cache)
             self.assertTrue(cache.replay_only)
             self.assertNotIn(cache.db_path, (hot, cold.db_path))
@@ -604,7 +610,8 @@ class ReleaseTests(unittest.TestCase):
                     self.check("REP-02", verify_replay=True)
 
     def test_replay_uses_disposable_copy_and_checks_smoke(self):
-        def replay(config, out_dir, cache, llm):
+        classify = self.enterContext(patch("citeprobe.part_b.pipeline.run_part_b", side_effect=self.replay_frozen_evidence))
+        def replay(config, out_dir, cache, llm, selection_from=None):
             self.assertIs(cache, llm.cache)
             self.assertTrue(cache.replay_only)
             self.assertNotEqual(cache.db_path, self.cache.db_path)
@@ -613,7 +620,11 @@ class ReleaseTests(unittest.TestCase):
         smoke = self.root / "runs/smoke"
         shutil.copytree(self.run_dir, smoke)
         with patch("citeprobe.part_a.release_checker.run_part_a", side_effect=replay) as runner:
-            self.check(verify_replay=True, smoke_config=self.config, smoke_run_dir=smoke)
+            controls = [run / "part_a/representative_works.json" for run in (self.run_dir, smoke)]
+            self.check(verify_replay=True, smoke_config=self.config, smoke_run_dir=smoke,
+                       selection_from=controls[0], smoke_selection_from=controls[1])
             self.assertEqual(runner.call_count, 2)
+            self.assertEqual(classify.call_count, 2)
+            self.assertEqual([call.kwargs["selection_from"] for call in runner.call_args_list], controls)
             for call in runner.call_args_list:
                 self.assertFalse(call.kwargs["cache"].db_path.exists())

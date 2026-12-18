@@ -209,13 +209,19 @@ def _lower(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _explicit_resource_only(text: str, *, legacy_frozen: bool = False) -> bool:
+def _explicit_resource_only(text: str, *, legacy_frozen: bool = False, resources=None) -> bool:
     t = _lower(text)
-    # A restriction on an unrelated model ("only use its encoder") cannot
-    # qualify a benchmark mentioned elsewhere. Mixed cases go to T5 review.
-    sentences = [t] if legacy_frozen else _split_sentences(text)
-    return any(_has_resource_noun(s) and any(p in _lower(s) for p in _NEGATION_PHRASES)
-               for s in sentences)
+    if legacy_frozen:
+        return _has_resource_noun(t) and any(p in t for p in _NEGATION_PHRASES)
+    for sentence in _split_sentences(text):
+        if resources is not None and not _matches_any(sentence, resources):
+            continue
+        if _has_resource_noun(sentence) and any(
+            re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", sentence, re.I)
+            for term in _NEGATION_PHRASES
+        ):
+            return True
+    return False
 
 
 def _has_resource_noun(text: str) -> bool:
@@ -417,7 +423,7 @@ def _deterministic_classify(
 ) -> dict:
     """Best-effort rule-based classification used when the LLM is unavailable."""
     t = _lower(context_text)
-    if _explicit_resource_only(context_text):
+    if _explicit_resource_only(context_text, resources=work.resource_anchors):
         category = "Resource_Reuse_Only"
     elif _negative_signal(context_text):
         category = "Negative_Or_Limitation"
@@ -500,6 +506,16 @@ def _build_classify_messages(
     )
     if not legacy_frozen_prompt and (work.resource_anchors or work.core_method_anchors):
         system += _DATASET_RESOURCE_GUIDANCE
+    if not legacy_frozen_prompt:
+        system += (
+            "仅以目标论文为基线、绘图比较或列作替代方案不算扩展。若作者明确改动其模块、加入组件并报告实验，"
+            "即使文中也称其为基线，仍按扩展。使用目标模型处理新任务并修改解码器属于方法适配。"
+            "明确采用归属于目标作的具体步骤、提示设计或训练配方可以计入方法，须引出操作句及其来源；"
+            "不能仅凭通用技术名或一组并列文献归功于目标作者。"
+            "从目标数据集抽题、筛选或改写样本也算资源使用。配套资源列表为空时不得把别人的数据计作目标作资源。"
+            "按目标作品题名、第一作者和年份消歧，禁止把同姓不同年份的其他论文技术归给目标作。"
+            "并列出处不足以确定归属时请明确限度。正向结论必须提供包含实际操作的逐字引句。"
+        )
     if expanded:
         system += _EXPANDED_GUIDANCE
     user_payload = {
@@ -521,6 +537,10 @@ def _build_classify_messages(
             "decision_rationale": "一句话中文客观理由",
         },
     }
+    if not legacy_frozen_prompt:
+        user_payload.pop("施引论文编号")
+        user_payload["目标第一作者姓氏"] = work.first_author_surname
+        user_payload["目标发表年份"] = work.year
     user = json.dumps(user_payload, ensure_ascii=False)
     return [
         {"role": "system", "content": system},
@@ -591,6 +611,9 @@ def _llm_boundary_check(
             "evidence": "一句话中文：支持判断的原文对比证据",
         },
     }
+    if not use_legacy:
+        payload.pop("施引论文编号")
+        payload.update({"目标论文": work.title, "施引论文": candidate.canonical_title})
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -735,7 +758,8 @@ def _paras_text(paras) -> str:
 
 def _method_followups(doc, work) -> list:
     """Find distant uses of a named method already linked to an actual citation."""
-    names = method_names(work.core_method_anchors)
+    names = set(method_names(work.core_method_anchors))
+    names.update(a for a in getattr(work, "resource_anchors", ()) if " " not in a and len(a) >= 4)
     if not names:
         return []
     linked = [s for s in doc.initial_slices
@@ -749,7 +773,7 @@ def _method_followups(doc, work) -> list:
     initial = {s.para_idx for s in doc.initial_slices}
     matches = [p for p in doc.paragraphs if p.para_idx not in initial and pattern.search(p.text)
                and len(p.text.split()) >= 8]
-    active = [p for p in matches if re.search(r"\b(?:we|our|using|used|adopt|extend|propose)\b", p.text, re.I)]
+    active = [p for p in matches if re.search(r"\b(?:we|our|using|used|adopt|extend|propose|sample|modify|apply|integrate)\b", p.text, re.I)]
     if not active:
         return []
     # A method definition in a list often depends on the preceding lead-in.
@@ -846,6 +870,10 @@ def _build_mentions(
         # A section retrieved without a citation anchor is not itself evidence.
         if not any(citation_anchors) and not legacy_frozen:
             return _matches_any(quote, _work_anchors(work))
+        if not legacy_frozen and _CITATION_RE.search(quote):
+            # A shared surname does not bind a different paper to the target.
+            if not _matches_any(quote, citation_anchors + _work_anchors(work) + list(method_names(work.core_method_anchors))):
+                return False
         mentions_target = _matches_any(quote, keywords)
         if _CITATION_RE.search(quote) and not mentions_target:
             return False
@@ -954,6 +982,15 @@ def _method_boundary(
         for sentence in _split_sentences(text):
             if not _matches_any(sentence, anchors):
                 continue
+            if re.search(r"\b(?:our (?:[\w-]+ )?(?:approach|method|model) improves|we (?:adapt|modify|extend)|"
+                         r"our modification|we (?:introduce|inject|add) .{0,90} (?:into|to))\b", sentence, re.I):
+                return None
+            if re.search(r"\b(?:we (?:draw|visuali[sz]e|plot) .{0,130} and our|"
+                         r"alternatively,? we could|as an alternative to)\b", sentence, re.I):
+                comparison = True
+                continue
+            if re.search(r"\btraces based on .+\b(?:gains?|improvements?) .+\bwith\b", sentence, re.I):
+                return None
             baseline = re.search(
                 r"\b(?:as (?:an? |the )?(?:comparison |strong )?baseline|we (?:also )?compare|"
                 r"compared (?:with|against|to)|outperforms?|baseline models?)\b", sentence, re.I,
@@ -975,6 +1012,75 @@ def _method_boundary(
         return CitationCategory.Background_Mention, "综述介绍了目标工作，所引段落未证明施引作者实际采用或扩展其方法。"
     if comparison:
         return CitationCategory.Negative_Or_Limitation, "引句将目标方法列为比较对象，未见施引方法沿用或扩展该方法的直接证据。"
+    return None
+
+
+def _model_extension(paras, para, name, model):
+    """Check follow-up paragraphs once per model linked to a citation."""
+    for use in paras.values():
+        if re.search(rf"\bwe use {model} as the base (?:\w+ )?model to implement\b", use.text, re.I):
+            return CitationCategory.Method_Extension, [para, use], f"明确使用 {name} 作为基础模型实现新模块。"
+    # Require a paired ablation and an explicit integration statement.
+    pair = re.compile(rf"(?<![\w-])({model}(?:\+[\w-]+)*)\s+(?:\d+(?:\.\d+)?\s+)+\1\+[\w-]+\s+\d")
+    for table in paras.values():
+        explanation = paras.get(table.para_idx + 1)
+        if (explanation and pair.search(table.text)
+                and re.search(r"\bwe (?:have )?integrated our (?:framework|method) with\b", explanation.text, re.I)):
+            return CitationCategory.Method_Extension, [para, table, explanation], f"原表列出 {name} 所在组合加装模块前后的结果，下一段明确说明集成实验。"
+    return None
+
+
+def _operation_evidence(doc, work):
+    """Recover explicit operations missed by a baseline or resource-only reading."""
+    paras = {p.para_idx: p for p in doc.paragraphs}
+    models = {name: r"\b" + re.escape(name).replace(r"\-", "-?") + r"\b"
+              for name in sorted(method_names(work.core_method_anchors))}
+    scanned = set()
+    for item in doc.initial_slices:
+        para = paras.get(item.para_idx)
+        if not para or not item.anchor_text:
+            continue
+        marker = re.escape(item.anchor_text)
+        if item.anchor_text.isdecimal():
+            marker = rf"\[{marker}\]"
+        if not (_CITATION_RE.search(item.anchor_text) or item.anchor_text.isdecimal()) or not re.search(marker, para.text, re.I):
+            continue
+        for name, model in models.items():
+            if not re.search(model, para.text, re.I):
+                continue
+            following = paras.get(para.para_idx + 1)
+            if (following and re.search(r"\b(?:modular upgrade|plug-and-play wrapper)\b", para.text, re.I)
+                    and re.search(model + r" (?:remains|is) the weakest (?:backbone|model)\b", following.text, re.I)):
+                return CitationCategory.Negative_Or_Limitation, [para, following], f"虽将组件接入 {name}，但实验明确报告其表现最弱及机制局限，不计正向。"
+            if (re.search(rf"\bwe (?:adopt|use) {model}[^.]* as (?:our |the )?base models?\b", para.text, re.I)
+                    or re.search(rf"\bour (?:[\w-]+ )?(?:method|approach|model) improves {model}", para.text, re.I)
+                    or re.search(rf"\bafter adding [^.]+\.\s*As for {model}\s*{marker}, our method (?:even )?improves", para.text, re.I)):
+                return CitationCategory.Method_Extension, [para], f"以 {name} 为基础加入施引方法或报告改造后的增益，超出单纯横向比较。"
+            if re.search(rf"\bwe integrate [^.]+ into [^.]+ frameworks, including [^.]*{model}\s*{marker}", para.text, re.I):
+                return CitationCategory.Method_Adoption, [para], f"将新组件接入 {name} 框架进行实验，仅确认框架层面的使用。"
+            if name not in scanned and re.search(model + rf"\s*(?:\+\s*[\w-]+\s*)?\(?{marker}", para.text, re.I):
+                scanned.add(name)
+                extension = _model_extension(paras, para, name, model)
+                if extension:
+                    return extension
+        # A layout interruption may separate the two halves of a joint citation.
+        if re.search(rf"As described in {marker} and\s*$", para.text, re.I):
+            for offset in range(1, 7):
+                rest = paras.get(para.para_idx + offset)
+                if rest and re.match(r"[\w-]+ et al\. \(\d{4}\), .{1,180}\. [\w-]+ follows them to (?:construct|build|encode)\b", rest.text):
+                    return CitationCategory.Method_Adoption, [para, rest], "跨段共引，明确沿用多篇前作的构造步骤，不能归功于单篇或推断完整复现。"
+        if re.search(rf"\bFollowing {marker}, we (?:randomly )?(?:shuffle|reorder|initialize|encode)\b", para.text, re.I):
+            return CitationCategory.Method_Adoption, [para], "明确沿用所引论文的数据处理或初始化步骤，未证明复现完整方法。"
+        for resource in work.resource_anchors:
+            if " " in resource or len(resource) < 5:
+                continue
+            alias = re.sub(r"-\d+[KMB]$", "", resource)
+            if len(alias) < 5:
+                continue
+            if re.search(rf"\bwe followed the [\w -]+ approach of {re.escape(resource)}\s*\(?{marker}", para.text, re.I):
+                return CitationCategory.Method_Adoption, [para], "沿用目标论文的设计步骤，有具体方法依据。"
+            if re.search(rf"\b(?:reasoning on|evaluated on|(?:aggregating|combining) [^.]*datasets and benchmarks, including .{{0,400}}?\b)\s*{re.escape(alias)}\s*\(?{marker}", para.text, re.I):
+                return CitationCategory.Resource_Reuse_Only, [para], f"引文明示使用 {alias} 题集或基准，未证实采用目标算法。"
     return None
 
 
@@ -1070,7 +1176,9 @@ def _process_candidate(
     # A background-only first citation can hide an implementation elsewhere.
     # Do not displace an explicit adoption or extension with weaker name matches.
     followups = []
-    if not legacy_frozen and _parse_category(classification.get("tentative_category")) == CitationCategory.Background_Mention:
+    if not legacy_frozen and _parse_category(classification.get("tentative_category")) in (
+        CitationCategory.Background_Mention, CitationCategory.Negative_Or_Limitation,
+    ):
         followups = _method_followups(doc, work)
 
     expanded_text = context_text
@@ -1123,16 +1231,21 @@ def _process_candidate(
         before = category
         matched_resources = classification.get("matched_resource_anchors") or []
         evidence = ""
-        if _explicit_resource_only(local_text, legacy_frozen=legacy_frozen):
+        linked_resources = [a for a in work.resource_anchors if _matches_anchor(boundary_text + "\n" + local_text, a)]
+        if _explicit_resource_only(local_text, legacy_frozen=legacy_frozen, resources=linked_resources):
             # Clear-cut deterministic signal confined to the anchor-local window.
             category = CitationCategory.Resource_Reuse_Only
             evidence = "锚点邻近上下文明确声明仅复用评测资源而未实现核心方法。"
+        elif category == CitationCategory.Resource_Reuse_Only and not (legacy_frozen or linked_resources):
+            category = CitationCategory.Background_Mention
+            classification["decision_rationale"] = "未找到与目标论文资源对应的用例，暂不认定资源复用。"
+            secondary_positive = False
         elif category == CitationCategory.Resource_Reuse_Only:
             if matched_resources:
                 evidence = "命中配套资源锚点：" + "、".join(matched_resources)
             else:
                 evidence = str(classification.get("decision_rationale", "")).strip()
-        elif _has_resource_noun(local_text) or matched_resources:
+        elif (legacy_frozen or linked_resources) and (_has_resource_noun(local_text) or matched_resources):
             # Ambiguous boundary: reason-tier re-check against both anchor sets.
             verdict = _llm_boundary_check(
                 llm, work, candidate, boundary_text, category, legacy_frozen=legacy_frozen
@@ -1154,6 +1267,7 @@ def _process_candidate(
         legacy_frozen=legacy_frozen,
         watchlist_scholars=watchlist_scholars,
         acl_directory=acl_directory,
+        byline=tuple(p.text for p in doc.paragraphs[:5]),
     )
     traces.extend(t4s)
 
@@ -1166,12 +1280,12 @@ def _process_candidate(
         classification.get("decision_rationale", "")
         or f"经{'扩读复核' if expansion_used else '初始切片研判'}判为 {category.value}。"
     )
-    if not mentions:
+    if not legacy_frozen and not mentions:
         category = CitationCategory.Background_Mention
         secondary_positive = False
         rationale = "已获取全文，未定位到支持实质判断的有效引句，按背景项过滤。"
     elif not legacy_frozen and category in (CitationCategory.Method_Adoption, CitationCategory.Method_Extension):
-        anchors = [s.anchor_text for s in slices] + work.core_method_anchors
+        anchors = [s.anchor_text for s in slices] + work.core_method_anchors + list(method_names(work.core_method_anchors))
         correction = _method_boundary(candidate.canonical_title, mentions, anchors, local_paras)
         if correction:
             before = category
@@ -1183,6 +1297,28 @@ def _process_candidate(
                 action="从逐字引句回查所在段落、章节标题和施引论文题名，区分综述转述、基线比较与实际使用。",
                 result=f"由 {before.value} 修正为 {category.value}。{rationale}",
                 delta="避免把介绍他人成果或对照实验计为施引作者的方法贡献。",
+            ))
+    operation = None if legacy_frozen else _operation_evidence(doc, work)
+    if (operation and operation[0] != category
+            and (category not in POSITIVE_IMPACT_CATEGORIES or operation[0] == CitationCategory.Negative_Or_Limitation)):
+        before = category
+        category, support, rationale = operation
+        secondary_positive = False
+        mentions = [MentionItem(
+            section_title=p.section_title, location_label=f"Para {p.para_idx}",
+            para_idx=p.para_idx, verbatim_quote=p.text,
+            was_expanded=all(s.para_idx != p.para_idx for s in doc.initial_slices),
+        ) for p in support]
+        traces = [t for t in traces if t.trigger_code != TriggerCode.T5_Resource_Downgrade]
+        if category == CitationCategory.Resource_Reuse_Only:
+            traces.append(_make_t5_trace(candidate, work, before, evidence=rationale))
+        else:
+            traces.append(_make_trace(
+                "B2-USE", TriggerCode.T2_Context_Expansion, candidate, work,
+                gap="需结合目标引文核对实验操作和实际效果。",
+                action="回查目标引文、实验操作与模型名称。",
+                result=f"由 {before.value} 修正为 {category.value}。{rationale}",
+                delta="区分单纯比较与实际操作。",
             ))
     trace_ids = [t.trace_id for t in traces]
 

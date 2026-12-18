@@ -66,6 +66,23 @@ class _Citation:
     contexts: list[str] = field(default_factory=list)
     cited_by: int = 0
     published: bool = False
+    abstract: str = ""
+
+
+def _decode_oa_abstract(inverted: dict | None) -> str:
+    if not inverted or not isinstance(inverted, dict):
+        return ""
+    pairs = [
+        (pos, word)
+        for word, positions in inverted.items()
+        if isinstance(word, str) and isinstance(positions, list)
+        for pos in positions
+        if isinstance(pos, int)
+    ]
+    if not pairs:
+        return ""
+    pairs.sort(key=lambda item: item[0])
+    return " ".join(word for _, word in pairs)
 
 
 def _position_authors(rows: list[tuple[str, str, str]]) -> list[CitingAuthorRaw]:
@@ -156,8 +173,11 @@ def _oa_record(paper: dict) -> _Citation | None:
             if not preprint and not pdf:
                 pdf = copy_pdf
 
-    return _Citation(title, year, venue, doi, id_arxiv, pdf, paper.get("publication_date") or "",
-                     refs, authors, cited_by=paper.get("cited_by_count") or 0, published=published)
+    return _Citation(
+        title, year, venue, doi, id_arxiv, pdf, paper.get("publication_date") or "",
+        refs, authors, cited_by=paper.get("cited_by_count") or 0, published=published,
+        abstract=_decode_oa_abstract(paper.get("abstract_inverted_index")),
+    )
 
 
 def _s2_rows(http: PublicHTTP, paper_id: str):
@@ -172,16 +192,21 @@ def _s2_rows(http: PublicHTTP, paper_id: str):
         if not rows or not isinstance(following, int) or following <= offset:
             return
         offset = following
-    _LOG.warning("Semantic Scholar citation paging reached %d pages for %s", _PAGE_CAP, paper_id)
+    raise FetchError(f"Semantic Scholar 已达 {_PAGE_CAP} 页上限，结果截断")
 
 
-def _oa_rows(http: PublicHTTP, work_id: str):
+def _oa_rows(http: PublicHTTP, work_id: str, *, include_abstract: bool = False):
     cursor, seen = "*", set()
     number, basic_paging = 1, False
+    select_fields = (
+        "id,doi,title,publication_year,publication_date,type,cited_by_count,"
+        "primary_location,best_oa_location,locations,authorships"
+    )
+    if include_abstract:
+        select_fields += ",abstract_inverted_index"
     params = {
         "filter": f"cites:{work_id}", "per-page": 100,
-        "select": "id,doi,title,publication_year,publication_date,type,cited_by_count,"
-                  "primary_location,best_oa_location,locations,authorships",
+        "select": select_fields,
     }
     while number <= _PAGE_CAP:
         try:
@@ -207,10 +232,12 @@ def _oa_rows(http: PublicHTTP, work_id: str):
         else:
             seen.add(cursor)
             cursor = meta.get("next_cursor")
-            if not cursor or cursor in seen:
+            if cursor in seen:
+                raise FetchError("OpenAlex 重复游标，结果截断")
+            if not cursor:
                 return
         number += 1
-    _LOG.warning("OpenAlex citation paging reached %d pages for %s", _PAGE_CAP, work_id)
+    raise FetchError(f"OpenAlex 已达 {_PAGE_CAP} 页上限，结果截断")
 
 
 def _arxiv_month(arxiv: str) -> str:
@@ -331,6 +358,7 @@ def _merge(group: list[_Citation]) -> _Citation:
         sorted({intent for row in group for intent in row.intents if isinstance(intent, str) and intent}),
         list(dict.fromkeys(ctx for row in group for ctx in row.contexts if isinstance(ctx, str) and ctx)),
         max(row.cited_by for row in group), main.published,
+        next((r.abstract for r in ranked if r.abstract), ""),
     )
 
 
@@ -437,6 +465,7 @@ def _add_openalex_work(http: PublicHTTP, row: _Citation) -> None:
         row.versions = _merge_versions([*row.versions, *alternate.versions]) or row.versions
         row.pdf = row.pdf or alternate.pdf
         row.arxiv = row.arxiv or alternate.arxiv
+        row.abstract = row.abstract or alternate.abstract
         if all(author.openalex_author_id for author in row.authors if author.role_hint in _KEY_ROLES):
             break
 
@@ -571,10 +600,45 @@ _USE_CUE = re.compile(
 _COMPARISON = re.compile(r"\b(?:baselines?|compar(?:e[ds]?|ison)|outperform\w*|survey|review)\b", re.I)
 
 
+def _person_key(name: str) -> tuple[str, str]:
+    if name.count(",") == 1:
+        last, first = name.split(",")
+        name = f"{first} {last}"
+    parts = [p for p in normalized_text(name).split() if not p.isdecimal()]
+    if len(parts) > 2:
+        parts = [parts[0], *(p for p in parts[1:-1] if len(p) > 1), parts[-1]]
+    if len(parts) >= 2:
+        return ("".join(parts[:-1]), parts[-1])
+    return ("", parts[0]) if parts else ("", "")
+
+
+def _matches_person_set(name: str, keys: set[tuple[str, str]]) -> bool:
+    key = _person_key(name)
+    return bool(key[1]) and key in keys
+
+
+def _external_prestige(
+    row: _Citation,
+    internal_keys: set[tuple[str, str]] | None = None,
+) -> tuple[int, int]:
+    blocked = internal_keys or set()
+    authors = [
+        a for a in row.authors
+        if a.role_hint in _KEY_ROLES and not _matches_person_set(a.name, blocked)
+    ]
+    return (
+        max((a.h_index or 0 for a in authors), default=0),
+        max((a.cited_by_count or 0 for a in authors), default=0),
+    )
+
+
 def _discovery_signals(row: _Citation, work: RepresentativeWork) -> tuple[bool, bool]:
     """Retrieval leads only. Neither a snippet nor author metrics establish use."""
     anchors = {normalized_text(a) for a in work.core_method_anchors}
     anchors.update(normalized_text(a) for a in method_names(work.core_method_anchors))
+    anchors.update(
+        normalized_text(a) for a in work.resource_anchors if specific_resource(a)
+    )
     anchors.discard("")
     direct = specific = False
     for context in row.contexts:
@@ -583,34 +647,61 @@ def _discovery_signals(row: _Citation, work: RepresentativeWork) -> tuple[bool, 
         specific |= named
         if _USE_CUE.search(context) and not _COMPARISON.search(context):
             direct = True
+    if row.abstract and anchors:
+        for sentence in re.split(r"(?<=[.!?])\s+", row.abstract):
+            text = f" {normalized_text(sentence)} "
+            named = any(f" {a} " in text for a in anchors)
+            if named:
+                specific = True
+                if _USE_CUE.search(sentence) and not _COMPARISON.search(sentence):
+                    direct = True
     title = normalized_text(row.title)
     topic = any(f" {a} " in f" {title} " for a in anchors)
     return direct, topic or specific
 
 
-def _discovery_priority(row: _Citation, work: RepresentativeWork):
+def _discovery_priority(
+    row: _Citation,
+    work: RepresentativeWork,
+    target_keys: set[tuple[str, str]] | None = None,
+):
     direct, named = _discovery_signals(row, work)
     title = normalized_text(row.title)
     overlap = token_overlap(row.title, work.title)
     overview = bool(re.search(r"\b(?:survey|review|overview|bibliometric)\b", title))
-    # Prefer a retrievable version, especially where only title metadata is available.
+    is_self = bool(target_keys) and any(_matches_person_set(a.name, target_keys) for a in row.authors)
+    # Prefer a retrievable external version, especially where only title/abstract metadata is available.
     accessible = bool(row.arxiv or row.doi.startswith("10.18653/"))
-    return (overview, not _known_open(row), not direct, not named,
+    return (overview, not _known_open(row), is_self, not direct, not named,
             not accessible, not _method(row), -len(row.contexts), -overlap,
             -row.cited_by, -row.year, title, row.doi, row.arxiv)
 
 
-def _discover(rows: list[_Citation], budget: int, work: RepresentativeWork) -> list[tuple[_Citation, str]]:
+def _discover(
+    rows: list[_Citation],
+    budget: int,
+    work: RepresentativeWork,
+    *,
+    internal_keys: set[tuple[str, str]] | None = None,
+    target_keys: set[tuple[str, str]] | None = None,
+    quota_note: str = "",
+) -> list[tuple[_Citation, str]]:
     # The full pool has already been ranked before the author lookups.
-    ranked = sorted(rows, key=lambda row: _discovery_priority(row, work))
+    blocked = internal_keys or set()
+    ranked = sorted(rows, key=lambda row: _discovery_priority(row, work, target_keys))
     chosen = []
     reserved = max(0, budget // 4)
     for row in ranked:
         if len(chosen) == reserved:
             break
-        h_index, cited = _prestige(row)
+        if blocked and any(_matches_person_set(a.name, blocked) for a in row.authors):
+            continue
+        h_index, cited = _external_prestige(row, blocked)
         if _known_open(row) and (h_index >= 35 or cited >= 5000):
-            chosen.append((row, "高声望线索：一作或末作达到指标阈值，按方法线索与可读性排序"))
+            label = "高声望线索：外部一作或末作达到指标阈值，按方法线索与可读性排序"
+            if quota_note:
+                label += f"（{quota_note}）"
+            chosen.append((row, label))
     taken = {id(row) for row, _ in chosen}
     for row in ranked:
         if len(chosen) >= budget:
@@ -618,26 +709,120 @@ def _discover(rows: list[_Citation], budget: int, work: RepresentativeWork) -> l
         if id(row) in taken:
             continue
         direct, named = _discovery_signals(row, work)
-        reason = ("施引片段含采用或扩展线索" if direct else
-                  "题名或施引片段含方法锚点" if named else "按全文来源、施引信号与题名相关性补足")
-        chosen.append((row, "主动发现：" + reason))
+        reason = ("施引片段或摘要含采用与扩展线索" if direct else
+                  "题名、摘要或施引片段含方法锚点" if named else "按全文来源、施引信号与题名相关性补足")
+        label = "主动发现：" + reason
+        if quota_note:
+            label += f"（{quota_note}）"
+        chosen.append((row, label))
     return chosen
+
+
+def _allocate_discovery_quotas(
+    pools: list[tuple[RepresentativeWork, list[_Citation]]],
+    per_work_budget: int,
+    internal_keys: set[tuple[str, str]],
+) -> list[int]:
+    if len(pools) <= 1:
+        return [min(len(rows), per_work_budget) for _, rows in pools]
+    total_budget = min(len(pools) * per_work_budget, sum(len(rows) for _, rows in pools))
+    floor_base = min(per_work_budget, max(4, per_work_budget // 2))
+    cap_base = max(per_work_budget, per_work_budget * 3 // 2)
+    floors = [min(len(rows), floor_base) for _, rows in pools]
+    caps = [min(len(rows), cap_base) for _, rows in pools]
+    total_budget = min(total_budget, sum(caps))
+    if sum(floors) == total_budget:
+        return floors
+
+    lead_scores: list[float] = []
+    for work, rows in pools:
+        direct_cnt = named_cnt = eligible = 0
+        for row in rows:
+            if not _known_open(row) or any(_matches_person_set(a.name, internal_keys) for a in row.authors):
+                continue
+            eligible += 1
+            direct, named = _discovery_signals(row, work)
+            if direct:
+                direct_cnt += 1
+            elif named:
+                named_cnt += 1
+        lead_scores.append((3 * direct_cnt + named_cnt) / max(1, eligible))
+
+    quotas = list(floors)
+    remaining = total_budget - sum(quotas)
+    total_leads = sum(lead_scores)
+    if total_leads > 0 and max(lead_scores) > min(lead_scores):
+        raw_shares = [remaining * score / total_leads for score in lead_scores]
+        for idx, share in enumerate(raw_shares):
+            add = min(caps[idx] - quotas[idx], int(share))
+            quotas[idx] += add
+            remaining -= add
+        order = sorted(
+            range(len(pools)),
+            key=lambda i: (-(raw_shares[i] - int(raw_shares[i])), -lead_scores[i], -len(pools[i][1]), i),
+        )
+    else:
+        for idx in range(len(pools)):
+            target = min(caps[idx], per_work_budget)
+            add = min(max(0, target - quotas[idx]), remaining)
+            quotas[idx] += add
+            remaining -= add
+        order = sorted(range(len(pools)), key=lambda i: (-len(pools[i][1]), i))
+
+    while remaining > 0:
+        progressed = False
+        for idx in order:
+            if remaining <= 0:
+                break
+            if quotas[idx] < caps[idx]:
+                quotas[idx] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+    return quotas
 
 
 def run_part_a_m2(
     config: ScholarConfig, selection: WorkSelectionResult, cache: SQLiteCache,
 ) -> CandidatePoolResult:
     http = http_for(cache, config.api_budget.max_http_requests)
-    funnels, candidates = [], []
+    discover = not config.legacy_frozen_replay and not config.pinned_works
+    discovered_coauthors: list[str] = []
+    seen_coauthor_keys: set[tuple[str, str]] = set()
+    target_key = _person_key(config.scholar_name_en)
+    target_keys = {target_key} - {("", "")}
+    if discover:
+        for group in [selection.historical_coauthors, *(w.coauthors for w in selection.representative_works)]:
+            for person in group:
+                pkey = _person_key(person)
+                if pkey[1] and pkey != target_key and pkey not in seen_coauthor_keys:
+                    seen_coauthor_keys.add(pkey)
+                    discovered_coauthors.append(person)
+    internal_keys = (
+        target_keys
+        | {_person_key(name) for name in config.core_coauthors}
+        | seen_coauthor_keys
+    ) - {("", "")}
+
+    notes: dict[str, list[str]] = {}
+    prepared_pools: list[tuple[RepresentativeWork, int, list[_Citation]]] = []
     for work in selection.representative_works:
         sources = []
         if work.s2_paper_id or work.doi or work.arxiv_id:
             # S2 supports direct work identifiers as citation endpoints as well as graph IDs.
             paper = work.s2_paper_id or (f"ARXIV:{work.arxiv_id}" if work.arxiv_id else f"DOI:{work.doi}")
             sources.append((_s2_rows(http, paper), _s2_record))
-        sources.extend((_oa_rows(http, oa_id), _oa_record) for oa_id in _target_openalex_ids(http, work))
+        sources.extend(
+            (_oa_rows(http, oa_id, include_abstract=discover), _oa_record)
+            for oa_id in _target_openalex_ids(http, work)
+        )
         raw, reached, rows, errors = 0, False, [], []
+        source_notes = []
         for pages, parse in sources:
+            label = "Semantic Scholar" if parse is _s2_record else "OpenAlex"
+            start = raw
+            status = ""
             try:
                 for page in pages:
                     reached = True
@@ -648,25 +833,56 @@ def run_part_a_m2(
                             rows.append(citation)
             except FetchError as exc:
                 errors.append(str(exc))
+                status = "，" + ("分页截断" if "截断" in str(exc) else
+                                  f"HTTP {exc.status}，结果不完整" if exc.status else "检索未完成")
                 _LOG.warning("%s citation retrieval was incomplete: %s", work.work_id, exc)
+            source_notes.append(f"{label} {raw - start} 条{status}")
+        if discover:
+            notes[work.work_id] = source_notes
         if not reached:
             raise FetchError(f"{work.work_id}: no forward citation source responded"
                              + (f" ({'; '.join(errors)})" if errors else " (missing work identifiers)"))
 
         merged = [row for group in _groups(rows) if (row := _merge(group)).authors]
-        discover = not config.legacy_frozen_replay and not config.pinned_works
-        priority = (lambda row: _discovery_priority(row, work)) if discover else _priority
+        priority = (lambda row, w=work: _discovery_priority(row, w, target_keys)) if discover else _priority
         merged.sort(key=priority)
-        sample_cap = config.max_citing_per_work
         for row in merged[:_SHORTLIST_SIZE]:
             _add_openalex_work(http, row)
         merged = [group[0] if len(group) == 1 else _merge(group)
                   for group in _groups(merged, identifiers_only=True)]
         merged.sort(key=priority)
+        prepared_pools.append((work, raw, merged))
+
+    quotas = (
+        _allocate_discovery_quotas(
+            [(work, merged) for work, _, merged in prepared_pools],
+            config.max_citing_per_work,
+            internal_keys,
+        )
+        if discover
+        else [config.max_citing_per_work] * len(prepared_pools)
+    )
+    dynamic_active = discover and any(q != config.max_citing_per_work for q in quotas)
+    total_quota = sum(quotas)
+
+    funnels, candidates = [], []
+    for (work, raw, merged), sample_cap in zip(prepared_pools, quotas):
         shortlist = merged[:max(_SHORTLIST_SIZE, sample_cap)]
         if discover:
             _enrich(http, shortlist)
-            sampled = _discover(shortlist, sample_cap, work)
+            note = (
+                f"探索性线索配额 {sample_cap}/{total_quota}"
+                if dynamic_active
+                else ""
+            )
+            sampled = _discover(
+                shortlist,
+                sample_cap,
+                work,
+                internal_keys=internal_keys,
+                target_keys=target_keys,
+                quota_note=note,
+            )
         else:
             pattern = _resource_pattern_for_work(
                 work, config.scholar_name_en, legacy_frozen=config.legacy_frozen_replay
@@ -686,4 +902,9 @@ def run_part_a_m2(
         funnels.append(WorkFunnelInit(target_work_id=work.work_id, raw_citation_records=raw,
                                       deduplicated_total=len(merged), selected_for_fulltext=len(sampled),
                                       skipped_by_budget=len(merged) - len(sampled)))
-    return CandidatePoolResult(funnels=funnels, candidates=candidates)
+    return CandidatePoolResult(
+        funnels=funnels,
+        candidates=candidates,
+        retrieval_notes=notes,
+        discovered_coauthors=discovered_coauthors,
+    )

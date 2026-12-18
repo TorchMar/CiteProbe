@@ -16,10 +16,19 @@ _STOP = set("a an and as at by for from in into of on or the to using with".spli
 _REFERENCE_HEADING = re.compile(
     r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature cited|参考文献)\s*$", re.I
 )
-_PDF_HEADING = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{2,85}$")
+_PDF_HEADING = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{1,85}$")
+_BARE_NUM_HEADING = re.compile(r"^\d+(?:\.\d+)*\.?$")
+_BARE_ALPHA_HEADING = re.compile(r"^[A-Z](?:\.\d+)*\.?$")
 _STANDARD_HEADING = re.compile(
-    r"^(?:abstract|introduction|related work|methodology|methods|experiments|results|"
-    r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
+    r"^(?:abstract|introduction|background|preliminaries|related works?|methodology|methods|"
+    r"approach|proposed method|problem formulation|experimental setup|experiments?(?:\s+and\s+results)?|"
+    r"results(?:\s+and\s+(?:analysis|discussion))?|analysis|ablation study|discussion|"
+    r"conclusions?(?:\s+and\s+future\s+work)?|limitations|acknowledg(?:e)?ments|"
+    r"ethical considerations|ethics statement|broader impact)$", re.I
+)
+_CAPTION_OR_META_PREFIX = re.compile(
+    r"^(?:figure|fig\.|table|tab\.|algorithm|alg\.|equation|eq\.|theorem|lemma|proposition|definition|proof)\b",
+    re.I,
 )
 _APPENDIX = re.compile(r"^(?:Appendix\b.{0,85}|[A-Z](?:\.\d+)*\.?\s+[A-Z][^.!?]{2,75})$")
 _NUMERIC_MARKERS = re.compile(r"\[\s*\d{1,6}(?:\s*[,;–—−-]\s*\d{1,6})*\s*\]")
@@ -75,8 +84,10 @@ def _matches_reference(text: str, work: RepresentativeWork, *, legacy_frozen: bo
     # Near-identical titles can differ only in the name of the proposed method.
     # Require author corroboration before falling back to fuzzy title matching.
     family = normalized_text(work.first_author_surname)
-    if not legacy_frozen and family and f" {family} " not in f" {found} ":
-        return False
+    if not legacy_frozen and family:
+        lead = _NUMERIC_ENTRY.sub("", text).split(",", 1)[0]
+        if f" {family} " not in f" {normalized_text(lead)} ":
+            return False
     words = [word for word in expected.split() if word not in _STOP and len(word) >= 3]
     if len(set(words)) < 3:
         return False
@@ -94,9 +105,11 @@ def _matches_reference(text: str, work: RepresentativeWork, *, legacy_frozen: bo
                for part in first)
 
 
-def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str):
+def _author_year_pattern(work: RepresentativeWork, bibliography: str, default_surname: str, *, legacy_frozen=False):
     family = citation_surname(work.first_author_surname)
     labels = {str(year) for year in _citation_years(work)}
+    if not bibliography and not legacy_frozen:
+        labels = {str(work.year)}
     if bibliography:
         entry = _NUMERIC_ENTRY.sub("", bibliography)
         if re.match(r"\s*(?:and\b|&)", entry, re.I):
@@ -195,7 +208,7 @@ def parse_grobid_tei(xml: bytes, work: RepresentativeWork, document_id: str,
 
     paragraphs, slices, fallback_paragraphs = [], [], []
     primary_reference = next(iter(bibliography.values()), "")
-    author_year = _author_year_pattern(work, primary_reference, default_surname)
+    author_year = _author_year_pattern(work, primary_reference, default_surname, legacy_frozen=legacy_frozen)
 
     def read(node: ElementTree.Element, section: str) -> None:
         heading = node.find(f"{_TEI}head")
@@ -269,7 +282,7 @@ def parse_arxiv_html(html: bytes, work: RepresentativeWork, document_id: str,
         if _matches_reference(entry_text, work, legacy_frozen=legacy_frozen):
             matched.update({key: entry_text for key in ids if key})
     fallback_bib = next(iter(matched.values()), "")
-    author_year = _author_year_pattern(work, fallback_bib, default_surname)
+    author_year = _author_year_pattern(work, fallback_bib, default_surname, legacy_frozen=legacy_frozen)
 
     paragraphs, slices, fallback_paragraphs = [], [], []
     section = ""
@@ -391,10 +404,41 @@ def _in_margin(block: tuple, height: float) -> bool:
     return block[3] < 0.08 * height or block[1] > 0.94 * height
 
 
-def _pdf_structure(blocks: list[str]) -> tuple[list[DocParagraph], list[str]]:
+def _is_unnumbered_pdf_heading(line: str, *, after_frontmatter: bool) -> bool:
+    if _STANDARD_HEADING.fullmatch(line):
+        return True
+    if not after_frontmatter or not (4 <= len(line) <= 72):
+        return False
+    if re.search(r'[:“”"]|\b(?:for|of|and|with|to|in|from|on|by)$', line, re.I):
+        return False
+    if line.endswith((".", "?", "!", ",", ";", ":")) or _CAPTION_OR_META_PREFIX.match(line):
+        return False
+    if any(tok in line for tok in ("[", "]", "=", "@", "http://", "https://")) or re.search(
+        r"\b(?:19|20)\d\d\b|\bet al\b", line, re.I
+    ):
+        return False
+    words = line.split()
+    if not (2 <= len(words) <= 7) or not words[0][0].isupper():
+        return False
+    lower_words = {w.casefold().strip("()\"'") for w in words}
+    if lower_words & {"we", "our", "is", "are", "was", "were", "can", "may", "have", "has", "show", "shows"}:
+        return False
+    content_words = [w for w in words if w.casefold() not in _STOP and any(c.isalpha() for c in w)]
+    if not content_words:
+        return False
+    cap_ratio = sum(w[0].isupper() for w in content_words) / len(content_words)
+    return cap_ratio >= 0.75
+
+
+def _pdf_structure(blocks: list[str], *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[str]]:
     paragraphs, references = [], []
     section = ""
     in_references = False
+    legacy_standard = re.compile(
+        r"^(?:abstract|introduction|related work|methodology|methods|experiments|results|"
+        r"discussion|conclusions?|limitations|acknowledg(?:e)?ments|ethical considerations)$", re.I
+    )
+    legacy_pdf_heading = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+|[A-Z](?:\.\d+)*\.?\s+)[A-Z].{2,85}$")
     for raw in blocks:
         lines = _WORD_BREAK.sub("", raw).splitlines()
         while lines and not lines[0].strip():
@@ -402,15 +446,72 @@ def _pdf_structure(blocks: list[str]) -> tuple[list[DocParagraph], list[str]]:
         if not lines:
             continue
         first = _clean(lines[0])
+        if not legacy_frozen:
+            first = re.sub(r"[\x00-\x1f]+", "", first).strip()
+        consumed = 1
+        if not legacy_frozen and len(lines) >= 2:
+            second = _clean(lines[1])
+            if second and second[0].isupper() and len(second) <= 80 and not second.endswith((".", "?", "!", ";")):
+                if _BARE_NUM_HEADING.fullmatch(first):
+                    first = f"{first} {second}"
+                    consumed = 2
+                elif _BARE_ALPHA_HEADING.fullmatch(first) and (
+                    in_references
+                    or "." in first
+                    or re.search(
+                        r"\b(?:appendix|details|hyperparameters|prompts?|examples?|supplementary|analysis|ablation|setup)\b",
+                        second,
+                        re.I,
+                    )
+                ):
+                    first = f"{first} {second}"
+                    consumed = 2
+                if (
+                    consumed == 2
+                    and len(lines) >= 3
+                    and re.search(r"\b(?:with|for|of|on|in|to|and|from|via|over|by|under|towards?)$", first, re.I)
+                ):
+                    third = _clean(lines[2])
+                    if (
+                        third
+                        and len(third) <= 45
+                        and len(third.split()) <= 5
+                        and not third.endswith((".", "?", "!", ";"))
+                    ):
+                        first = f"{first} {third}"
+                        consumed = 3
         if _REFERENCE_HEADING.fullmatch(first):
             in_references = True
-            lines = lines[1:]
+            lines = lines[consumed:]
         elif in_references and _APPENDIX.fullmatch(first) and not _NUMERIC_ENTRY.match(first):
             in_references = False
-            section, lines = first, lines[1:]
-        elif not in_references and (_STANDARD_HEADING.fullmatch(first)
-                                    or (_PDF_HEADING.fullmatch(first) and not first.endswith((".", "?", "!")))):
-            section, lines = first, lines[1:]
+            section, lines = first, lines[consumed:]
+        elif not in_references and (
+            (
+                legacy_standard.fullmatch(first)
+                or (legacy_pdf_heading.fullmatch(first) and not first.endswith((".", "?", "!")))
+            )
+            if legacy_frozen
+            else (
+                _is_unnumbered_pdf_heading(
+                    first,
+                    after_frontmatter=(
+                        bool(section)
+                        and (
+                            len(lines) == consumed
+                            or (
+                                len(lines) > consumed
+                                and bool(_clean(lines[consumed]))
+                                and _clean(lines[consumed])[0].isupper()
+                            )
+                        )
+                    ),
+                )
+                or (_PDF_HEADING.fullmatch(first) and not first.endswith((".", "?", "!"))
+                    and not re.search(r"\bPage\s+\d+\s+of\s+\d+", first, re.I))
+            )
+        ):
+            section, lines = first, lines[consumed:]
         if in_references:
             if lines:
                 references.append("\n".join(lines))
@@ -447,8 +548,10 @@ def _numeric_references(blocks: list[str]) -> dict[int, str]:
 
 
 def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
-              default_surname: str = "", *, legacy_frozen: bool = False) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
-    paragraphs, references = _pdf_structure(_pdf_blocks(pdf))
+              default_surname: str = "", *, legacy_frozen: bool = False,
+              legacy_pdf_headings: bool | None = None) -> tuple[list[DocParagraph], list[CitationAnchorSlice]]:
+    use_legacy_headings = legacy_frozen if legacy_pdf_headings is None else legacy_pdf_headings
+    paragraphs, references = _pdf_structure(_pdf_blocks(pdf), legacy_frozen=use_legacy_headings)
     if not paragraphs:
         return [], []
     numeric = {number: ref for number, ref in _numeric_references(references).items()
@@ -465,7 +568,7 @@ def parse_pdf(pdf: bytes, work: RepresentativeWork, document_id: str,
         if slices:
             return paragraphs, slices
 
-    author_year = _author_year_pattern(work, bibliography, default_surname)
+    author_year = _author_year_pattern(work, bibliography, default_surname, legacy_frozen=legacy_frozen)
     if author_year:
         for paragraph in paragraphs:
             for anchor in dict.fromkeys(author_year.findall(paragraph.text)):

@@ -49,6 +49,10 @@ _NON_PAPER_TITLE = re.compile(
     r"^(?:proceedings of\b|preface\b|editorial\b|erratum\b|corrigendum\b|front matter\b|author index\b)",
     re.I,
 )
+_SURVEY_WORK_TITLE = re.compile(
+    r"\b(?:survey|literature review|systematic review|scoping review|bibliometric|tutorial)\b|^an?\s+overview\s+of\b",
+    re.I,
+)
 _RESOURCE_OWNERSHIP_CUE = re.compile(
     r"\b(?:we\s+(?:also\s+)?(?:release|publish|open[- ]source|introduce|construct|build|collect|curate|annotate|present)|"
     r"our\s+(?:new\s+)?(?:source\s+)?(?:code(?:base)?|dataset|benchmark|corpus|test\s+set|annotations?|model)|"
@@ -456,23 +460,31 @@ def _resolve_first_author_surname(
     return family
 
 
+def _historical_coauthors(publications: list[Publication], target: str) -> list[str]:
+    # Count distinct works, not publication/preprint duplicates.
+    names: dict[str, str] = {}
+    titles: dict[str, set[str]] = {}
+    for pub in publications:
+        for author in pub.authors:
+            key = _name_key(author)
+            if key and key != _name_key(target):
+                names.setdefault(key, _clean_person_display(author))
+                titles.setdefault(key, set()).add(normalized_text(pub.title))
+    return [names[k] for k in sorted(names) if len(titles[k]) >= 3]
+
+
 def _resolve_openalex(
     config: ScholarConfig,
     http: PublicHTTP,
     publications: list[Publication],
     known_works: list[dict],
     orcid: str,
+    *, dblp_available: bool = True,
 ) -> tuple[list[str], list[str], list[str], int]:
     target_name = _name_key(config.scholar_name_en)
     names = {_name_key(name) for name in config.core_coauthors if _name_key(name)}
-    if not names and not config.legacy_frozen_replay:
-        coauthor_freq: dict[str, int] = {}
-        for pub in publications:
-            for person in pub.authors:
-                key = _name_key(person)
-                if key and key != target_name:
-                    coauthor_freq[key] = coauthor_freq.get(key, 0) + 1
-        names = {k for k, cnt in coauthor_freq.items() if cnt >= 3}
+    if not config.legacy_frozen_replay and dblp_available:
+        names.update(_name_key(n) for n in _historical_coauthors(publications, config.scholar_name_en))
     orcid = _orcid(orcid)
     supplement = not config.legacy_frozen_replay
     conflicting = set()
@@ -569,14 +581,18 @@ def _resolve_openalex(
             for w in works
             for a in (w.get("authorships") or [])
         } & names
+        if not dblp_available:
+            titles.clear()
         score = 5 * min(len(titles), 4) + 2 * min(len(history_hits), 3) + 2 * min(len(collaborators), 4)
         orcid_match = key in verified or bool(orcid and candidate_orcid == orcid)
         confirmed = orcid_match or bool(
-            known_by_author.get(key) or titles or (history_hits and len(collaborators) >= 2)
+            (dblp_available and (known_by_author.get(key) or titles))
+            or (history_hits and (len(collaborators) >= 2 or (not dblp_available and known_by_author.get(key))))
         )
         overview = (
             f"{key} 分数 {score}，机构 {', '.join(history_hits) or '无匹配'}，"
-            f"DBLP 作品 {len(titles)} 篇，核心合作者 {', '.join(sorted(collaborators)) or '无匹配'}"
+            + (f"DBLP 作品 {len(titles)} 篇，" if dblp_available else "仅有 OpenAlex 署名与机构线索，")
+            + f"核心合作者 {', '.join(sorted(collaborators)) or '无匹配'}"
         )
         if confirmed:
             if supplement and orcid_match:
@@ -837,8 +853,9 @@ def _anchors(
 
 def _venue_weight(venue: str) -> int:
     if re.search(
-        r"\b(?:acl|emnlp|naacl|eacl|tacl|computational linguistics|tpami|neurips|nips|"
-        r"iclr|icml|aaai|ijcai|kdd|sigir|www|cvpr|iccv|eccv|taslp|icassp|interspeech)\b",
+        r"\b(?:acl|emnlp|naacl|eacl|tacl|comput(?:ational|\.?)\s*linguistics|tpami|pattern\s+anal\.?\s+mach\.?\s+intell|"
+        r"neurips|nips|iclr|icml|aaai|ijcai|kdd|sigir|www|cvpr|iccv|eccv|taslp|"
+        r"audio\s+speech\s+lang\.?\s+process|icassp|interspeech)\b",
         venue,
         re.I,
     ):
@@ -881,16 +898,49 @@ def _scholar_authorship(
 
     pos = positions[0]
     if total == 1:
-        return "sole", "目标学者独立署名", 34.0
+        return "sole", "目标学者独立署名", 42.0
     if pos == 1:
-        return "first", "目标学者任第一作者", 32.0
+        return "first", "目标学者任第一作者", 40.0
     if pos == total:
-        return "last", f"目标学者为末位作者，第一作者为 {lead}", 28.0
+        return "last", f"目标学者为末位作者，第一作者为 {lead}", 36.0
     if pos == 2:
-        return "second", f"目标学者为第二作者，第一作者为 {lead}", 20.0
+        return "second", f"目标学者为第二作者，第一作者为 {lead}", 26.0
+    if pos == 3 and total <= 10:
+        return "coauthor", f"目标学者署名第 {pos} 位，第一作者为 {lead}", 10.0
     if total <= 7:
-        return "coauthor", f"目标学者署名第 {pos} 位，第一作者为 {lead}", 6.0
-    return "consortium", f"共 {total} 名作者，目标学者署名第 {pos} 位，第一作者为 {lead}", -18.0
+        return "coauthor", f"目标学者署名第 {pos} 位，第一作者为 {lead}", -4.0
+    return "consortium", f"共 {total} 名作者，目标学者署名第 {pos} 位，第一作者为 {lead}", -26.0
+
+
+def _extract_work_coauthors(
+    pub: Publication,
+    s2: dict,
+    oa: dict,
+    scholar_name_en: str,
+) -> list[str]:
+    target = _name_key(scholar_name_en)
+    raw_names = [_clean_person_display(a) for a in pub.authors if _clean_person_display(a)]
+    if not raw_names:
+        raw_names = [
+            _clean_person_display(a.get("name") or "")
+            for a in (s2.get("authors") or [])
+            if _clean_person_display(a.get("name") or "")
+        ]
+    if not raw_names:
+        raw_names = [
+            _clean_person_display((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "")
+            for a in (oa.get("authorships") or [])
+        ]
+        raw_names = [a for a in raw_names if a]
+    coauthors: list[str] = []
+    seen: set[str] = set()
+    for person in raw_names:
+        key = _name_key(person)
+        if not key or key == target or key in seen:
+            continue
+        seen.add(key)
+        coauthors.append(person)
+    return coauthors
 
 
 def _deduplicate_editions(publications: list[Publication], config: ScholarConfig) -> list[Publication]:
@@ -926,10 +976,113 @@ def _deduplicate_editions(publications: list[Publication], config: ScholarConfig
     ]
 
 
+def _batch_oa_cite_hints(
+    http: PublicHTTP,
+    publications: list[Publication],
+    cite_hints: dict[str, int],
+) -> None:
+    """Recover missing citation counts for DBLP publications via fast OpenAlex DOI batch lookup."""
+    queries: list[str] = []
+    seen_ids: set[str] = set()
+    for pub in publications:
+        has_hint = (pub.doi and f"doi:{pub.doi}" in cite_hints) or (
+            f"title:{normalized_text(pub.title)}" in cite_hints
+        )
+        if has_hint:
+            continue
+        lookup_doi = pub.doi or (f"10.48550/arxiv.{pub.arxiv}" if pub.arxiv else "")
+        if lookup_doi and lookup_doi not in seen_ids:
+            seen_ids.add(lookup_doi)
+            queries.append(lookup_doi)
+    for start in range(0, len(queries), 35):
+        batch = queries[start : start + 35]
+        try:
+            payload = http.json(
+                "openalex",
+                f"{OA}/works",
+                {
+                    "filter": "doi:" + "|".join(f"https://doi.org/{d}" for d in batch),
+                    "per-page": 50,
+                    "select": "id,doi,title,cited_by_count",
+                },
+            )
+        except FetchError as exc:
+            _LOG.warning("OpenAlex DOI 批次未完成：%s", exc)
+            continue
+        rows = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            count = row.get("cited_by_count")
+            if type(count) is not int or count < 0:
+                continue
+            cites = count
+            raw_doi = doi_id(row.get("doi"))
+            if raw_doi:
+                cite_hints[f"doi:{raw_doi}"] = max(cite_hints.get(f"doi:{raw_doi}", 0), cites)
+                if ax := arxiv_id(raw_doi):
+                    cite_hints[f"arxiv:{ax}"] = max(cite_hints.get(f"arxiv:{ax}", 0), cites)
+            if t := normalized_text(row.get("title") or row.get("display_name") or ""):
+                cite_hints[f"title:{t}"] = max(cite_hints.get(f"title:{t}", 0), cites)
+
+
+def _hint(pub: Publication, hints: dict[str, int]) -> int:
+    return max(hints.get(f"doi:{pub.doi}", -1), hints.get(f"arxiv:{pub.arxiv}", -1),
+               hints.get(f"title:{normalized_text(pub.title)}", -1))
+
+
+def _recover_missing_hints(http: PublicHTTP, pubs: list[Publication], hints: dict[str, int]) -> None:
+    # A missing record is not a measured zero. Batch stable identifiers first.
+    missing = [p for p in pubs if _hint(p, hints) < 0]
+    identified = [p for p in missing if p.doi or p.arxiv]
+    for offset in range(0, len(identified), 100):
+        batch = identified[offset:offset + 100]
+        ids = [f"DOI:{p.doi}" if p.doi else f"ARXIV:{p.arxiv}" for p in batch]
+        try:
+            rows = http.post_json("s2", f"{S2}/paper/batch",
+                                  {"fields": "title,year,externalIds,citationCount"}, {"ids": ids})
+        except FetchError:
+            continue
+        if isinstance(rows, list):
+            for pub, row in zip(batch, rows):
+                if not isinstance(row, dict) or not _s2_matches(row, pub):
+                    continue
+                count = row.get("citationCount")
+                if type(count) is int and count >= 0:
+                    hints[f"title:{normalized_text(pub.title)}"] = count
+
+    # Bound supplementary requests so that discovery retains its HTTP budget.
+    for pub in [p for p in missing if _hint(p, hints) < 0][:12]:
+        matches = _json_or_empty(http, "openalex", f"{OA}/works",
+                                 {"filter": "title.search:" + normalized_text(pub.title), "per-page": 10})
+        for row in matches.get("results") or []:
+            count = row.get("cited_by_count")
+            authors = {_name_key((a.get("author") or {}).get("display_name") or "")
+                       for a in row.get("authorships") or []}
+            if (type(count) is int and count >= 0
+                    and normalized_text(row.get("title") or "") == normalized_text(pub.title)
+                    and (not pub.authors or any(_name_key(a) in authors for a in pub.authors))
+                    and _paper_matches(row, pub, doi_id(row.get("doi")), arxiv_id(row.get("doi") or ""))):
+                hints[f"title:{normalized_text(pub.title)}"] = count
+                break
+        if _hint(pub, hints) < 0:
+            # Exact title/year or stable identifier check, using the same
+            # cache keys as the final metadata pass.
+            s2, oa = _metadata(http, pub)
+            valid = [v for v in (s2.get("citationCount"), oa.get("cited_by_count"))
+                     if type(v) is int and v >= 0]
+            if valid:
+                hints[f"title:{normalized_text(pub.title)}"] = max(valid)
+
+
 def _automatic_shortlist(
     publications: list[Publication],
     config: ScholarConfig,
     oa_prefetched: list[dict] | None = None,
+    http: PublicHTTP | None = None,
+    coverage: list[str] | None = None,
 ) -> list[Publication]:
     deduped = _deduplicate_editions(publications, config)
     if not deduped:
@@ -937,23 +1090,32 @@ def _automatic_shortlist(
 
     cite_hints: dict[str, int] = {}
     for row in oa_prefetched or []:
-        cites = int(row.get("cited_by_count") or 0)
+        cites = row.get("cited_by_count")
+        if type(cites) is not int or cites < 0:
+            continue
         if d := doi_id(row.get("doi")):
             cite_hints[f"doi:{d}"] = max(cite_hints.get(f"doi:{d}", 0), cites)
         if t := normalized_text(row.get("title") or row.get("display_name") or ""):
             cite_hints[f"title:{t}"] = max(cite_hints.get(f"title:{t}", 0), cites)
+    if http is not None and not config.legacy_frozen_replay and not config.pinned_works:
+        _batch_oa_cite_hints(http, deduped, cite_hints)
+        _recover_missing_hints(http, deduped, cite_hints)
+
+    if coverage is not None:
+        counts = [_hint(pub, cite_hints) for pub in deduped]
+        coverage.append(f"初筛 {len(counts)} 篇，缺少被引提示 {counts.count(-1)} 篇，"
+                        f"明确零被引 {counts.count(0)} 篇。缺失值不代表零被引。")
 
     def pre_score(pub: Publication) -> tuple[float, int, str]:
-        hint_cites = max(
-            cite_hints.get(f"doi:{pub.doi}", 0) if pub.doi else 0,
-            cite_hints.get(f"title:{normalized_text(pub.title)}", 0),
-        )
+        hint_cites = max(0, _hint(pub, cite_hints))
         _, _, role_pts = _scholar_authorship(pub, {}, {}, config.scholar_name_en)
+        survey_penalty = -65.0 if _SURVEY_WORK_TITLE.search(pub.title) else 0.0
         pts = (
             min(hint_cites, 320) * 0.35
             + 16.0 * math.log1p(hint_cites)
             + _venue_weight(pub.venue)
             + role_pts
+            + survey_penalty
         )
         return (-pts, -pub.year, normalized_text(pub.title))
 
@@ -1011,7 +1173,8 @@ def _select_autonomous_works(
         for w in (oa_prefetched or [])
         if normalized_text(w.get("title") or w.get("display_name") or "")
     }
-    shortlist = _automatic_shortlist(publications, config, oa_prefetched)
+    coverage: list[str] = []
+    shortlist = _automatic_shortlist(publications, config, oa_prefetched, http=http, coverage=coverage)
     enriched: list[tuple[Publication, dict, dict]] = []
     for pub in shortlist:
         s2, oa = _metadata(http, pub)
@@ -1033,7 +1196,7 @@ def _select_autonomous_works(
             _, _, role_pts = _scholar_authorship(pub, s2, oa, config.scholar_name_en)
             cite_pts = min(cites, 320) * 0.40 + 18.0 * math.log1p(cites)
             venue_pts = float(_venue_weight(venue))
-            phase_pts = 22.0 if phase not in covered_phases else 0.0
+            phase_pts = 28.0 if phase not in covered_phases else 0.0
             focus_pts = _focus_overlap_bonus(pub, _abstract(s2, oa), config.focus_questions)
             prefix = normalized_text(pub.title.partition(":")[0]) if ":" in pub.title else ""
             dup_penalty = 0.0
@@ -1041,7 +1204,8 @@ def _select_autonomous_works(
                 token_overlap(pub.title, prev) >= 0.58 for prev in selected_titles
             ):
                 dup_penalty = -30.0
-            total = cite_pts + venue_pts + role_pts + phase_pts + focus_pts + dup_penalty
+            survey_penalty = -65.0 if _SURVEY_WORK_TITLE.search(pub.title) else 0.0
+            total = cite_pts + venue_pts + role_pts + phase_pts + focus_pts + dup_penalty + survey_penalty
             return (-round(total, 4), -pub.year, normalized_text(pub.title))
 
         best = min(enriched, key=candidate_score)
@@ -1063,15 +1227,15 @@ def _select_autonomous_works(
         p_end = min(config.year_range[1], p_start + 2)
         rationale = (
             f"自主遴选代表作，综合评分 {total_pts:.1f} 分：{pub.year} 年发表于 {venue_display}，"
-            f"{role_label}，双库最高被引 {cites} 次，代表 {p_start} 至 {p_end} 年阶段核心成果。"
+            f"{role_label}，可用来源最高被引 {cites} 次，代表 {p_start} 至 {p_end} 年阶段核心成果。"
         )
         selected.append((pub, s2, oa, f"W{index + 1}", _sanitize_cn_summary(rationale, max_len=240)))
 
     policy = (
         "自主代表作遴选策略：先合并同一成果的预印本与正式会刊版本并过滤非研究条目，"
-        "再综合双库被引规模、载体等级、目标学者署名顺位角色、调查主题契合度与三年研究阶段覆盖度自动排序遴选。"
+        "再综合可用被引数据、载体等级、目标学者署名顺位角色、调查主题契合度与三年研究阶段覆盖度自动排序遴选。"
     )
-    return selected, policy
+    return selected, policy + ''.join(coverage)
 
 
 def run_part_a_m1(
@@ -1175,6 +1339,11 @@ def run_part_a_m1(
                 selection_rationale=rationale,
                 core_method_anchors=method,
                 resource_anchors=resources,
+                coauthors=(
+                    []
+                    if config.legacy_frozen_replay
+                    else _extract_work_coauthors(pub, s2, oa, config.scholar_name_en)
+                ),
             )
         )
         for author in s2.get("authors") or []:
@@ -1188,8 +1357,10 @@ def run_part_a_m1(
         http,
         publications,
         [oa for _, _, oa, _, _ in selected if oa],
-        orcid,
+        orcid, dblp_available=bool(pid),
     )
+    if not pid and not resolved:
+        raise FetchError("OpenAlex-only author identity lacks matching affiliation or identifier")
     if not config.legacy_frozen_replay and total > len(excluded):
         evidence.insert(0, f"同名检索共返回 {total} 个候选，以下仅统计实际核对的档案")
     identities = {"dblp": [pid] if pid else [], "openalex": resolved, "s2": sorted(s2_ids)}
@@ -1201,6 +1372,10 @@ def run_part_a_m1(
         scholar_name_en=config.scholar_name_en,
         resolved_author_ids=identities,
         excluded_homonyms=excluded,
+        historical_coauthors=(
+            _historical_coauthors(publications, config.scholar_name_en)
+            if not config.legacy_frozen_replay and not pins else []
+        ),
         selection_policy_summary=policy,
         representative_works=works,
     )
@@ -1217,11 +1392,11 @@ def run_part_a_m1(
         observed_gap=f"{config.scholar_name_en} 的机构履历含 {history}，单一同名档案不足以确认身份。",
         action_taken=(
             f"读取 {dblp_source} 中{pid_clause} {len(publications)} 条发表记录，"
-            "按机构、作品及核心合作者网络交叉匹配。" + redirect_clause
+            + ("按机构、作品及核心合作者网络交叉匹配。" if pid else "按单一来源核对机构及署名。") + redirect_clause
         ),
         action_result=(
             ("；".join(evidence) if evidence else "保留已核验发表清单，未取得足够证据确认额外 OpenAlex 作者档案")
-            + f"。排除未交叉验证同名档案 {len(excluded)} 个，双库作品标识按已核对的元数据记录。"
+            + f"。排除未交叉验证同名档案 {len(excluded)} 个，作品标识按可用来源记录。"
         ),
         conclusion_delta=(
             f"若只按当前机构 {current} 过滤，可能遗漏 {older} 时期成果。"

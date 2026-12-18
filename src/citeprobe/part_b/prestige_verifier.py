@@ -46,7 +46,7 @@ _WD_LIMITER = RateLimiter(0.35)
 _ACL_URL = "https://www.aclweb.org/aclwiki/ACL_Fellows"
 _wd_blocked: WeakSet[SQLiteCache] = WeakSet()
 _HOMEPAGE_MAX_BYTES = 2 * 1024 * 1024
-_USER_AGENT = "CiteProbe/1.0 (SJTU CS4314 academic citation verification)"
+_USER_AGENT = "CiteProbe/1.0 (https://www.sjtu.edu.cn/; SJTU CS4314 academic citation verification) python-httpx"
 
 _H_INDEX_THRESHOLD = 35
 _CITED_BY_THRESHOLD = 5000
@@ -64,10 +64,11 @@ _RECOGNIZED_ACADEMY_PATTERNS = re.compile(
     r"\b(?:"
     r"National Academy of (?:Engineering|Sciences)|"
     r"Chinese Academy of (?:Sciences|Engineering)|"
+    r"German (?:National )?Academy of Sciences Leopoldina|"
     r"Royal Society(?: of Edinburgh| of Canada)?|"
     r"American Academy of Arts and Sciences|"
     r"Academia Europaea"
-    r")\b|(?:中国科学院|中国工程院)",
+    r")\b|(?:中国科学院|中国工程院|利奥波第那科学院)",
     re.IGNORECASE,
 )
 _CS_RESEARCH_DESC_RE = re.compile(
@@ -82,6 +83,12 @@ _TRUSTED_RESEARCH_DOMAINS = (
     "ethz.ch",
     "epfl.ch",
     "mpg.de",
+    "kit.edu",
+    "rwth-aachen.de",
+    "tu-darmstadt.de",
+    "uni-muenchen.de",
+    "lmu.de",
+    "tum.de",
     "inria.fr",
     "cnrs.fr",
     "nus.edu.sg",
@@ -289,14 +296,32 @@ def load_acl_directory(cache: SQLiteCache) -> dict:
     return _cached_lookup(cache, "acl_fellows", _ACL_URL, _fetch_acl_directory)
 
 
+_ORG_STOPWORDS = {"of", "at", "the", "and", "in", "for", "on", "de", "la", "du", "des"}
+
+
+def _affiliation_matches_org(affiliation: str, org: str) -> bool:
+    # Ignore prepositions, never drop an identifying token or match a suffix
+    # such as "Washington University" inside "George Washington University".
+    def tokens(value: str) -> list[str]:
+        return [t for t in re.findall(r"[^\W_]+", _norm(value)) if t not in _ORG_STOPWORDS]
+
+    for source in re.split(r"\s+and\s+|[;/]", _norm(org)):
+        target = tokens(source)
+        if len(target) < 2:
+            continue
+        for clause in re.split(r"\s+and\s+|[;,/|]", _norm(affiliation)):
+            actual = tokens(clause)
+            if actual == target or (actual[:len(target)] == target and actual[len(target)] in {"usa", "uk", "china"}):
+                return True
+    return False
+
+
 def _match_acl_directory(author: CitingAuthorRaw, directory: dict) -> dict | None:
     entries = directory.get(_name_key(author.name), [])
     if len(entries) != 1 or not author.affiliation:
         return None
     name, org, year = entries[0]
-    if len(_name_key(name).split()) < 2 or not re.search(
-        rf"(?<!\w){re.escape(_norm(org))}(?!\w)", _norm(author.affiliation)
-    ):
+    if len(_name_key(name).split()) < 2 or not _affiliation_matches_org(author.affiliation, org):
         return None
     return dict(honor_title="ACL Fellow", verification_source_type="acl_directory",
                 official_verification_url=f"{_ACL_URL}#{year}_Fellows",
@@ -403,6 +428,8 @@ def _verify_wikidata_prestige(
             desc_en = ((entity.get("descriptions") or {}).get("en") or {}).get("value", "")
             if not _CS_RESEARCH_DESC_RE.search(desc_en):
                 continue
+            if not author_affil_tokens:
+                continue
             if author_affil_tokens:
                 # Cross-check employer/affiliation labels or description if affiliation is known
                 emp_qids = (_claim_entity_ids(claims, "P108") + _claim_entity_ids(claims, "P1416"))[:6]
@@ -417,7 +444,7 @@ def _verify_wikidata_prestige(
                         (((e.get("labels") or {}).get("en") or {}).get("value", "")).lower()
                         for e in emp_ents.values()
                     )
-                if not any(tok in emp_text for tok in author_affil_tokens):
+                if not any(re.search(rf"\b{re.escape(tok)}\b", emp_text) for tok in author_affil_tokens):
                     continue
 
         p166 = _claim_entity_ids(claims, "P166")
@@ -528,6 +555,100 @@ def _fetch_homepage(url: str) -> dict:
     return {}
 
 
+def _s2_author_profile(url: str) -> dict:
+    _S2_LIMITER.wait()
+    headers = {"x-api-key": key} if (key := os.environ.get("S2_API_KEY")) else {}
+    response = httpx.get(url, headers=headers, timeout=10, follow_redirects=False)
+    if response.status_code == 404:
+        return {}
+    if response.status_code != 200:
+        response.raise_for_status()
+        return {}
+    data = response.json()
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_abbreviated_variants(
+    author: CitingAuthorRaw,
+    cache: SQLiteCache,
+    byline: tuple[str, ...] = (),
+) -> tuple[list[str], str, bool]:
+    """Expand initialed author names (e.g., 'A. Waibel') via S2/DBLP author records and paper affiliation context."""
+    parts = _name_key(author.name).split()
+    has_initial_first = len(parts) >= 2 and len(parts[0]) == 1
+    affil = author.affiliation.strip()
+    byline_match = False
+
+    expanded_names: list[str] = []
+    if has_initial_first and author.s2_author_id:
+        endpoint = (
+            "https://api.semanticscholar.org/graph/v1/author/"
+            + quote(author.s2_author_id, safe="")
+            + "?fields=name,affiliations,externalIds"
+        )
+        profile = _cached_lookup(cache, "s2_author_profile", endpoint, _s2_author_profile)
+        raw_candidates: list[str] = []
+        if isinstance(profile.get("name"), str):
+            raw_candidates.append(profile["name"])
+        dblp_names = (profile.get("externalIds") or {}).get("DBLP") or []
+        if isinstance(dblp_names, list):
+            raw_candidates.extend(n for n in dblp_names if isinstance(n, str))
+        first_initial, last_token = parts[0][0], parts[-1]
+        seen_raw: set[str] = set()
+        for raw_cand in raw_candidates:
+            cleaned = re.sub(r"\s+", " ", re.sub(r"\s+\d{3,4}$", "", raw_cand.strip())).strip()
+            ckey = _name_key(cleaned)
+            cparts = ckey.split()
+            raw_fold = cleaned.casefold()
+            if (
+                len(cparts) >= 2
+                and len(cparts[0]) > 1
+                and cparts[0][0] == first_initial
+                and cparts[-1] == last_token
+                and raw_fold not in seen_raw
+            ):
+                seen_raw.add(raw_fold)
+                expanded_names.append(cleaned)
+        if not affil and isinstance(profile.get("affiliations"), list):
+            affil = ", ".join(str(a).strip() for a in profile["affiliations"] if str(a).strip())
+
+    if not affil:
+        # Require a dedicated byline for the named author. A team majority
+        # cannot establish an individual's employer.
+        for line in byline:
+            for full_name in [*expanded_names, author.name]:
+                match = re.match(_name_pattern(full_name) + r"\s+([^,;@\d]{4,90})", line, re.I)
+                if not match:
+                    continue
+                institution = re.match(
+                    r"((?:[\w.ÖÄÜöäüß'-]+ ){1,6}(?:University|Institute of Technology|Research Center))\b",
+                    match[1], re.I,
+                )
+                if institution:
+                    affil = institution[1]
+                    byline_match = True
+                    break
+            if byline_match:
+                break
+
+    # Prefer full formal given names without middle initials first (e.g., 'Alexander Waibel'
+    # before 'Alexander H. Waibel' before 'Alex Waibel') so Wikidata search matches cleanly.
+    def _variant_rank(name: str) -> tuple[int, int, int]:
+        tokens = name.replace(".", " ").split()
+        has_middle_initial = any(len(tok) == 1 for tok in tokens[1:-1])
+        return (-len(tokens[0]), int(has_middle_initial), -len(name))
+
+    expanded_names.sort(key=_variant_rank)
+    return expanded_names, affil, byline_match
+
+
+def _format_multi_fellow_title(raw_title: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw_title).strip().rstrip(",;/")
+    cleaned = re.sub(r"\s*,\s*", ", ", cleaned)
+    cleaned = re.sub(r"\s*/\s*", " / ", cleaned)
+    return cleaned
+
+
 def _verify_official_homepage(
     author: CitingAuthorRaw,
     cache: SQLiteCache,
@@ -571,6 +692,45 @@ def _verify_official_homepage(
     )
     if attribution:
         return cached.get("url", url), attribution.group("title"), attribution.group()
+
+    if not legacy_frozen and re.search(author_pattern, text, re.IGNORECASE):
+        multi_title = (
+            r"(?P<title>\b(?:ACL|IEEE|ACM|AAAI|ISCA)\s+Fellow\b|"
+            r"\bFellow of (?:the )?(?:ACL|IEEE|ACM|AAAI|ISCA)"
+            r"(?:\s*(?:,|/|and)\s*(?:the\s+)?(?:ACL|IEEE|ACM|AAAI|ISCA)\b)*|"
+            r"(?:中国科学院|中国工程院)院士)"
+        )
+        parts = [p for p in author.name.replace(".", " ").split() if not p.isdecimal()]
+        last_name = parts[-1] if parts else ""
+        surname_mentions = re.findall(rf"\b[A-Z][\w-]+(?:\s+[A-Z]\.)?\s+{re.escape(last_name)}\b", text)
+        ambiguous = any(not re.fullmatch(author_pattern, n, re.I) for n in surname_mentions)
+        if len(last_name) >= 2 and not ambiguous and re.match(r"\s*" + author_pattern, text, re.I):
+            honorific_bio = re.search(
+                rf"\b(?:Dr\.?|Prof\.?|Professor)\s+{re.escape(last_name)}\b"
+                + relationship
+                + r"(?:an?\s+)?"
+                + multi_title,
+                text[:500],
+                re.IGNORECASE,
+            )
+            if honorific_bio:
+                return (
+                    cached.get("url", url),
+                    _format_multi_fellow_title(honorific_bio.group("title")),
+                    re.sub(r"\s+", " ", honorific_bio.group()).strip(),
+                )
+        header_bio = re.search(
+            author_pattern
+            + r"(?:\s+[A-Z][A-Za-z.-]*){0,6}\s+(?:Professor|Chair)\s+"
+            + multi_title,
+            text,
+        )
+        if header_bio:
+            return (
+                cached.get("url", url),
+                _format_multi_fellow_title(header_bio.group("title")),
+                re.sub(r"\s+", " ", header_bio.group()).strip(),
+            )
     return None
 
 
@@ -582,6 +742,7 @@ def verify_notable_authors(
     legacy_frozen: bool = False,
     watchlist_scholars: list[str] | None = None,
     acl_directory: dict | None = None,
+    byline: tuple[str, ...] = (),
 ) -> tuple[list[NotableAuthor], list[DecisionTraceEvent]]:
     """Verify high-prestige authors via static snapshot, Wikidata, official homepage, and metric triggers."""
     snapshot = _load_snapshot(fellows_snapshot_path)
@@ -626,10 +787,67 @@ def verify_notable_authors(
         high_cite = author.cited_by_count is not None and author.cited_by_count >= _CITED_BY_THRESHOLD
         in_watchlist = _name_key(author.name) in watchlist_keys
         if high_h or high_cite or in_watchlist:
+            probe_authors = [author]
+            byline_match = False
             if not legacy_frozen:
-                wikidata = _verify_wikidata_prestige(author, cache)
+                name_parts = _name_key(author.name).split()
+                if (len(name_parts) >= 2 and len(name_parts[0]) == 1) or not author.affiliation.strip():
+                    expanded_names, resolved_affil, byline_match = _resolve_abbreviated_variants(
+                        author, cache, byline
+                    )
+                    if expanded_names:
+                        probe_authors = [
+                            author.model_copy(update={"name": full_name, "affiliation": resolved_affil or author.affiliation})
+                            for full_name in expanded_names
+                        ]
+                        # Check ACL directory and static snapshot again once abbreviated name is expanded
+                        for probe in probe_authors:
+                            matched_exp = _match_acl_directory(probe, acl_directory or {}) or _match_scholar(probe, scholars)
+                            if matched_exp is not None and not matched_exp.get("_needs_affiliation_review"):
+                                honor = matched_exp.get("honor_title", "领域会士")
+                                url = matched_exp.get("official_verification_url", "")
+                                if not url.startswith(("http://", "https://")):
+                                    url = "https://www.aclweb.org/aclwiki/ACL_Fellows"
+                                snippet = matched_exp.get("verification_note", "Listed in the official fellows directory.")
+                                snippet += f"（缩写署名 {author.name} 对应作者档案 {probe.name}）"
+                                if byline_match:
+                                    snippet += "（机构由本人署名行佐证。）"
+                                notable.append(
+                                    NotableAuthor(
+                                        name=author.name,
+                                        author_role=role,
+                                        affiliation=author.affiliation,
+                                        honor_title=honor,
+                                        verification_source_type=matched_exp.get(
+                                            "verification_source_type", "static_fellow_snapshot"
+                                        ),
+                                        verification_url=url,
+                                        verification_snippet=snippet,
+                                        team_phrasing_required=team_phrasing,
+                                    )
+                                )
+                                traces.append(_make_t4_trace(candidate, author, role, honor, url))
+                                break
+                        else:
+                            matched_exp = None
+                        if matched_exp is not None:
+                            continue
+                    elif resolved_affil and not author.affiliation.strip():
+                        probe_authors = [author.model_copy(update={"affiliation": resolved_affil})]
+
+                wikidata = None
+                resolved_wd_name = ""
+                for probe in probe_authors:
+                    wikidata = _verify_wikidata_prestige(probe, cache)
+                    if wikidata:
+                        resolved_wd_name = probe.name
+                        break
                 if wikidata:
                     url, honor, snippet = wikidata
+                    if resolved_wd_name and resolved_wd_name != author.name:
+                        snippet += f"（缩写署名 {author.name} 对应作者档案 {resolved_wd_name}）"
+                    if byline_match:
+                        snippet += "（机构由本人署名行佐证）"
                     notable.append(
                         NotableAuthor(
                             name=author.name,
@@ -645,7 +863,11 @@ def verify_notable_authors(
                     traces.append(_make_t4_trace(candidate, author, role, honor, url))
                     continue
 
-            homepage = _verify_official_homepage(author, cache, legacy_frozen=legacy_frozen)
+            homepage = None
+            for probe in probe_authors:
+                homepage = _verify_official_homepage(probe, cache, legacy_frozen=legacy_frozen)
+                if homepage:
+                    break
             if homepage:
                 url, honor, snippet = homepage
                 notable.append(

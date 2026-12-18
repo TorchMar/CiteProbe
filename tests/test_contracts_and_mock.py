@@ -450,6 +450,7 @@ Let me inspect the citation carefully. It only uses the test split.
                     str(out_dir),
                     "--cache-db",
                     str(cache_db),
+                    "--selection-from", "main.json", "--smoke-selection-from", "second.json",
                     "--verify-replay",
                 ]
             )
@@ -473,6 +474,8 @@ Let me inspect the citation carefully. It only uses the test split.
             self.assertTrue(captured["verify_replay"])
             self.assertEqual(captured["smoke_config"].scholar_name_en, "Lu Chen")
             self.assertEqual(captured["cache"], cache_db)
+            self.assertEqual(captured["selection_from"], Path("main.json"))
+            self.assertEqual(captured["smoke_selection_from"], Path("second.json"))
             self.assertFalse(cache_db.exists())
 
 

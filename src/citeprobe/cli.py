@@ -178,7 +178,8 @@ def _execute_pipeline(
 
     if args.part in ("all", "a"):
         part_a_dir = run_dir / "part_a"
-        part_a_paths = run_part_a(config=config, out_dir=part_a_dir, cache=cache, llm=llm)
+        part_a_paths = run_part_a(config=config, out_dir=part_a_dir, cache=cache, llm=llm,
+                                  selection_from=getattr(args, "selection_from", None))
         print(f"[OK] Part A completed -> {part_a_dir}")
         for name, p in part_a_paths.items():
             print(f"     - {name}: {p}")
@@ -325,18 +326,11 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     root = _repo_root()
     out_dir = Path(args.out_dir)
     _ensure_writable_run_dir(out_dir, root)
-    try:
-        from citeprobe.part_a.release_checker import run_release_check
-    except ImportError as exc:
-        print(
-            "[ERROR] Stage 4 release_checker module is not available yet "
-            f"(Part A Stage 4 implementation pending): {exc}"
-        )
-        return 2
+    from citeprobe.part_a.release_checker import run_release_check
 
     cfg = load_scholar_config(args.config)
-    smoke_cfg = load_scholar_config(args.smoke_config) if args.smoke_config else None
     smoke_run_dir = Path(args.smoke_run_dir) if args.smoke_run_dir else None
+    smoke_cfg = load_scholar_config(args.smoke_config) if smoke_run_dir and args.smoke_config else None
     paths = run_release_check(
         repo_root=root,
         config=cfg,
@@ -345,6 +339,7 @@ def cmd_check_release(args: argparse.Namespace) -> int:
         cache=Path(args.cache_db),
         final_delivery=args.final,
         smoke_cache_db=args.smoke_cache_db,
+        selection_from=args.selection_from, smoke_selection_from=args.smoke_selection_from,
         smoke_config=smoke_cfg,
         smoke_run_dir=smoke_run_dir,
         verify_replay=bool(args.verify_replay),
@@ -352,13 +347,52 @@ def cmd_check_release(args: argparse.Namespace) -> int:
     print(f"Stage 4 release check -> {out_dir}")
     for name, p in paths.items():
         print(f"     - {name}: {p}")
-    report_path = paths.get("release_check_report", out_dir / "release_check_report.json")
-    if report_path and Path(report_path).is_file():
-        report = read_json_model(report_path, ReleaseCheckResult)
-        print(report.summary)
-        if not report.passed:
-            return 1
-    return 0
+    report = read_json_model(paths["release_check_report"], ReleaseCheckResult)
+    print(report.summary)
+    return 0 if report.passed else 1
+
+
+def add_release_arguments(p_release: argparse.ArgumentParser, *, require_output: bool = False) -> None:
+    root = _repo_root()
+    p_release.add_argument(
+        "--config",
+        default=str(root / "configs" / "wang_rui_full.yaml"),
+        help="Path to primary scholar YAML config (default: configs/wang_rui_full.yaml).",
+    )
+    p_release.add_argument(
+        "--run-dir",
+        default=str(root / "runs" / "final_raw"),
+        help="Read-only path to primary frozen run outputs (default: runs/final_raw).",
+    )
+    p_release.add_argument(
+        "--smoke-config",
+        default=str(root / "configs" / "chen_lu_smoke.yaml"),
+        help="Path to cross-scholar smoke test YAML config (default: configs/chen_lu_smoke.yaml).",
+    )
+    p_release.add_argument(
+        "--smoke-run-dir",
+        default="",
+        help="Optional read-only path to cross-scholar smoke run outputs.",
+    )
+    p_release.add_argument(
+        "--out-dir", required=require_output,
+        default=str(root / "runs" / "stage4_release_check_raw"),
+        help="Output directory for release_check_report.json and release_check_summary.md.",
+    )
+    p_release.add_argument(
+        "--cache-db",
+        default=str(root / ".cache" / "citeprobe_cache.sqlite3"),
+        help="SQLite cache path.",
+    )
+    p_release.add_argument(
+        "--verify-replay",
+        action="store_true",
+        help="Also verify zero-network offline replay consistency against SQLite cache.",
+    )
+    p_release.add_argument("--final", action="store_true", help="Require both runs and offline replay for final delivery.")
+    p_release.add_argument("--selection-from", type=Path, help="Archived selection for the main fixed-work replay.")
+    p_release.add_argument("--smoke-selection-from", type=Path, help="Archived selection for the second fixed-work replay.")
+    p_release.add_argument("--smoke-cache-db", type=Path, help="Optional separate cache for the smoke run.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -382,6 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ablation-dir", default="", help="Optional audit-ablation results for --part b or all.")
     p_run.add_argument("--run-id", default="", help="Optional run identifier for runs/<run_id>_raw.")
     p_run.add_argument("--out-root", default=str(root / "runs"), help="Root directory for frozen raw run outputs.")
+    p_run.add_argument("--selection-from", type=Path, help="Fixed-work control: reuse archived representative_works.json with autonomous sampling.")
     p_run.add_argument("--cache-db", default=str(root / ".cache" / "citeprobe_cache.sqlite3"), help="SQLite cache path.")
     p_run.add_argument(
         "--fellows-snapshot",
@@ -414,7 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_survey.add_argument("--coauthor", action="append", default=[], help="Optional core co-author clue (repeatable).")
     p_survey.add_argument("--years", default="2016-2026", help="Survey year range START-END (default: 2016-2026).")
     p_survey.add_argument("--works", type=int, default=3, help="Max representative works to auto-select (default: 3).")
-    p_survey.add_argument("--citing-per-work", type=int, default=6, help="Max citing papers per work (default: 6).")
+    p_survey.add_argument("--citing-per-work", type=int, default=6, help="Average citing budget per work. Autonomous allocation caps each work at 1.5 times this budget (default: 6).")
     p_survey.add_argument("--focus", action="append", default=[], help="Optional survey focus question (repeatable).")
     p_survey.add_argument("--watchlist", action="append", default=[], help="Optional watchlist scholar (repeatable).")
     p_survey.add_argument("--max-llm-calls", type=int, default=0, help="Optional LLM call budget override.")
@@ -472,43 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
         "check-release",
         help="Run Stage 4 read-only desensitization, conservation, deliverable, and offline replay checks.",
     )
-    p_release.add_argument(
-        "--config",
-        default=str(root / "configs" / "wang_rui_full.yaml"),
-        help="Path to primary scholar YAML config (default: configs/wang_rui_full.yaml).",
-    )
-    p_release.add_argument(
-        "--run-dir",
-        default=str(root / "runs" / "final_raw"),
-        help="Read-only path to primary frozen run outputs (default: runs/final_raw).",
-    )
-    p_release.add_argument(
-        "--smoke-config",
-        default=str(root / "configs" / "chen_lu_smoke.yaml"),
-        help="Path to cross-scholar smoke test YAML config (default: configs/chen_lu_smoke.yaml).",
-    )
-    p_release.add_argument(
-        "--smoke-run-dir",
-        default="",
-        help="Optional read-only path to cross-scholar smoke run outputs.",
-    )
-    p_release.add_argument(
-        "--out-dir",
-        default=str(root / "runs" / "stage4_release_check_raw"),
-        help="Output directory for release_check_report.json and release_check_summary.md.",
-    )
-    p_release.add_argument(
-        "--cache-db",
-        default=str(root / ".cache" / "citeprobe_cache.sqlite3"),
-        help="SQLite cache path.",
-    )
-    p_release.add_argument(
-        "--verify-replay",
-        action="store_true",
-        help="Also verify zero-network offline replay consistency against SQLite cache.",
-    )
-    p_release.add_argument("--final", action="store_true", help="Require both runs and offline replay for final delivery.")
-    p_release.add_argument("--smoke-cache-db", type=Path, help="Optional separate cache for the smoke run.")
+    add_release_arguments(p_release)
     p_release.set_defaults(func=cmd_check_release)
     return parser
 

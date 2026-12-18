@@ -166,6 +166,10 @@ class RepresentativeWork(BaseModel):
         default="",
         description="自动提炼的中文核心贡献简述，供看板与报告通用展示。",
     )
+    coauthors: list[str] = Field(
+        default_factory=list,
+        description="该代表作除目标学者外的合著者英文姓名列表，供自主抽样去重与独立性核验继承。",
+    )
 
 
 class WorkSelectionResult(BaseModel):
@@ -179,6 +183,7 @@ class WorkSelectionResult(BaseModel):
         default_factory=list,
         description="Excluded homonymous author IDs or brief descriptions.",
     )
+    historical_coauthors: list[str] = Field(default_factory=list)
     selection_policy_summary: str
     representative_works: list[RepresentativeWork] = Field(min_length=1)
 
@@ -260,8 +265,13 @@ class WorkFunnelInit(BaseModel):
 
 
 class CandidatePoolResult(BaseModel):
+    retrieval_notes: dict[str, list[str]] = Field(default_factory=dict)
     funnels: list[WorkFunnelInit] = Field(min_length=1)
     candidates: list[CitingCandidate] = Field(default_factory=list)
+    discovered_coauthors: list[str] = Field(
+        default_factory=list,
+        description="自主调研从代表作署名记录自动提取的合作者名单，向后兼容旧运行目录。",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -655,10 +665,10 @@ class ReleaseCheckResult(BaseModel):
 TModel = TypeVar("TModel", bound=BaseModel)
 
 
-def write_json_model(path: str | Path, model: BaseModel) -> Path:
+def write_json_model(path: str | Path, model: BaseModel, *, exclude=None) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(model.model_dump_json(indent=2), encoding="utf-8")
+    target.write_text(model.model_dump_json(indent=2, exclude=exclude), encoding="utf-8")
     return target
 
 

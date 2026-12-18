@@ -477,6 +477,7 @@ class TestRestraintAuditor(unittest.TestCase):
         name = record.notable_authors[0].name
         byline = f"第一作者为 {name}，双库最高被引 23 次。"
         self.assertFalse(auditor._audit_coauthor(byline, [record]))
+        self.assertFalse(auditor._audit_coauthor(byline.replace("双库", "可用来源"), [record]))
         self.assertTrue(auditor._audit_coauthor(f"{name} 采用了该方法。", [record]))
         record.mentions = []
         self.assertIn("AUD-QUOTE", {v.rule_id for v in auditor.audit("[W1-E01]", [record])})

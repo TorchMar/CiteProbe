@@ -483,7 +483,7 @@ class _ReplayLLM(LLMClient):
         self.api_key = ""
 
 
-def _replay(run: Path, config: ScholarConfig, db: Path) -> str:
+def _replay(run: Path, config: ScholarConfig, db: Path, selection_from: Path | None = None) -> str:
     # SQLiteCache initializes its schema even for replay. Never construct it on the source.
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
@@ -492,22 +492,44 @@ def _replay(run: Path, config: ScholarConfig, db: Path) -> str:
             src.backup(dst)
         cache = SQLiteCache(copy, replay_only=True)
         llm = _ReplayLLM(cache)
-        paths = run_part_a(config=config, out_dir=tmp / "part_a", cache=cache, llm=llm)
+        paths = run_part_a(config=config, out_dir=tmp / "part_a", cache=cache, llm=llm,
+                           selection_from=selection_from)
         expected = read_json_model(_file(run, "part_a/representative_works.json"), WorkSelectionResult)
         observed = read_json_model(paths["representative_works"], WorkSelectionResult)
         _require(expected.scholar_name_en == observed.scholar_name_en == config.scholar_name_en and
                  len(expected.representative_works) == len(observed.representative_works), "重放学者或代表作数量不一致")
         for old, new in zip(expected.representative_works, observed.representative_works):
-            # Frozen selections from before stage four lack the optional surname.
-            exclude = set() if old.first_author_surname else {"first_author_surname"}
+            # Frozen selections from before stage four lack optional surname/coauthors.
+            exclude = set()
+            if not old.first_author_surname:
+                exclude.add("first_author_surname")
+            if "coauthors" not in old.model_fields_set:
+                exclude.add("coauthors")
             _require(old.model_dump(exclude=exclude) == new.model_dump(exclude=exclude), "重放代表作内容或顺序不一致")
         before = read_json_model(_file(run, "part_a/citing_candidates.json"), CandidatePoolResult)
         after = read_json_model(paths["citing_candidates"], CandidatePoolResult)
+        if not config.pinned_works and not config.legacy_frozen_replay:
+            _require(expected.historical_coauthors == observed.historical_coauthors, "重放历史合作者不一致")
+            _require(before.discovered_coauthors == after.discovered_coauthors, "重放合作网络不一致")
+            _require(before.retrieval_notes == after.retrieval_notes, "重放检索来源或截断状态不一致")
         _require(before.funnels == after.funnels, "重放漏斗不一致")
         _require(before.candidates == after.candidates, "重放施引候选或顺序不一致")
         original = read_json_model(_file(run, "part_a/parsed_citations.json"), ParsedCorpusResult)
         replayed = read_json_model(paths["parsed_citations"], ParsedCorpusResult)
         _require(original == replayed, "重放正文、切片或版本不一致")
+        if after.retrieval_notes or config.legacy_frozen_replay:
+            from citeprobe.part_b.pipeline import run_part_b
+
+            if not config.legacy_frozen_replay:
+                _require(expected == observed, "重放选文或消歧信息不一致")
+            run_part_b(config, tmp / "part_a", tmp, Path(__file__).resolve().parents[3] / "data/fellows_snapshot_seed.json",
+                       cache, llm)
+            _require(_file(run, "evidence_table.json").read_bytes() == (tmp / "evidence_table.json").read_bytes(),
+                     "重放分类、引句或身份核验不一致")
+            if config.legacy_frozen_replay:
+                return "冻结基线已离线重放至报告生成，证据表逐字节一致"
+            mode = "固定选文对照" if selection_from else "自主调研"
+            return f"{mode}的代表作、合作网络、检索切片与分类证据表均重放一致"
     return "离线重放的代表作、漏斗、候选和正文切片一致"
 
 
@@ -562,7 +584,13 @@ def run_release_check(
     *,
     final_delivery: bool = False,
     smoke_cache_db: Path | None = None,
+    selection_from: Path | None = None,
+    smoke_selection_from: Path | None = None,
 ) -> dict[str, Path]:
+    if (selection_from or smoke_selection_from) and not verify_replay:
+        raise ValueError("指定选文文件需要 --verify-replay")
+    if smoke_selection_from and (smoke_run_dir is None or smoke_config is None):
+        raise ValueError("第二组选文文件需要配套的运行目录和配置")
     root, output = repo_root.resolve(), out_dir.resolve()
     db = Path(cache.db_path if isinstance(cache, SQLiteCache) else cache)
     smoke_db = Path(smoke_cache_db) if smoke_cache_db is not None else db
@@ -576,8 +604,9 @@ def run_release_check(
              "release_check_summary": output / "release_check_summary.md"}
     if output == root or _link(out_dir) or any(output.is_relative_to(p) for p in protected):
         raise ValueError("自检输出目录不得覆盖输入或受保护目录")
+    protected_files = {p.resolve() for p in (db, smoke_db, selection_from, smoke_selection_from) if p is not None}
     for path in paths.values():
-        if _link(path) or path.resolve() in {db.resolve(), smoke_db.resolve()} or (path.exists() and not _regular(path)):
+        if _link(path) or path.resolve() in protected_files or (path.exists() and not _regular(path)):
             raise ValueError("自检报告路径与受保护文件冲突")
 
     targets = [_label(run.resolve(), root) for run, _ in runs]
@@ -605,18 +634,20 @@ def run_release_check(
             ])
         if verify_replay and cfg:
             checks.append(_check("REP-02" + suffix, "reproducibility", name, _replay, run, cfg,
-                                 smoke_db if index else db))
+                                 smoke_db if index else db, smoke_selection_from if index else selection_from))
         else:
             reason = "未启用离线重放" if not verify_replay else "未提供冒烟配置"
             checks.append(ReleaseCheckItem(check_id="REP-02" + suffix, category="reproducibility",
                                            passed=True, detail="跳过，" + reason, checked_paths=[name]))
     failures = [f"{c.check_id}: {c.detail}" for c in checks if not c.passed]
-    scope = "阶段四最终交付检查" if final_delivery else "冻结基线基础检查"
+    scope = "阶段四最终交付检查" if final_delivery else "基础检查"
+    if not final_delivery and config.legacy_frozen_replay:
+        scope = "冻结基线基础检查"
     result = f"未通过，共有 {len(failures)} 项阻断问题" if failures else "通过"
     replay = "已启用检索与切片重放" if verify_replay else "未启用离线重放"
     smoke = ("包含跨学者检查" if smoke_config and smoke_run_dir and smoke_run_dir.is_dir()
              else "未包含完整的跨学者检查")
-    summary = f"{scope}{result}。{replay}，{smoke}。本次不认证模型生成环节的离线重放。"
+    summary = f"{scope}{result}。{replay}，{smoke}。逐组重放范围见 REP-02 明细。"
     if any((run / "part_a").is_dir() and not (run / "evidence_table.json").is_file() for run, _ in runs):
         summary += "存在仅提供检索产物的运行，未完成端到端验收。"
     report = ReleaseCheckResult(passed=not failures, target_runs=targets, checks=checks,
@@ -628,33 +659,15 @@ def run_release_check(
 
 def main(argv=None) -> int:
     """Direct entry for release checks with an unopened database path."""
+    from citeprobe.cli import add_release_arguments, cmd_check_release
+
     parser = argparse.ArgumentParser(description="基础检查或阶段四最终交付核对")
-    root = Path(__file__).resolve().parents[3]
-    parser.add_argument("--config", type=Path, default=root / "configs/wang_rui_full.yaml")
-    parser.add_argument("--run-dir", type=Path, default=root / "runs/final_raw")
-    parser.add_argument("--smoke-config", type=Path, default=root / "configs/chen_lu_smoke.yaml")
-    parser.add_argument("--smoke-run-dir", type=Path)
-    parser.add_argument("--cache-db", type=Path, default=root / ".cache/citeprobe_cache.sqlite3")
-    parser.add_argument("--smoke-cache-db", type=Path)
-    parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--verify-replay", action="store_true")
-    parser.add_argument("--final", action="store_true")
+    add_release_arguments(parser, require_output=True)
     args = parser.parse_args(argv)
-
-    def config(path):
-        if path.name.lower().startswith(".env") or not _regular(path):
+    for path in [args.config, args.smoke_config if args.smoke_run_dir else None]:
+        if path and (Path(path).name.lower().startswith(".env") or not _regular(Path(path))):
             parser.error("请提供普通学者配置文件")
-        return load_scholar_config(path)
-
-    paths = run_release_check(
-        root, config(args.config), args.run_dir, args.out_dir, args.cache_db,
-        smoke_config=config(args.smoke_config) if args.smoke_run_dir else None,
-        smoke_run_dir=args.smoke_run_dir, verify_replay=args.verify_replay,
-        final_delivery=args.final, smoke_cache_db=args.smoke_cache_db,
-    )
-    report = read_json_model(paths["release_check_report"], ReleaseCheckResult)
-    print(report.summary)
-    return 0 if report.passed else 1
+    return cmd_check_release(args)
 
 
 if __name__ == "__main__":

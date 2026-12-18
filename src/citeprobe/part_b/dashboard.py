@@ -123,6 +123,9 @@ def _name_keys(name: str) -> set[str]:
     3. Only omit single-letter middle initials (`Christopher D. Manning` -> `spaced:christopher manning`),
        never dropping multi-letter middle tokens.
     """
+    if name and name.count(",") == 1:
+        last, first = name.split(",")
+        name = f"{first} {last}"
     normalized = unicodedata.normalize("NFKD", (name or "").casefold())
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     raw_parts = normalized.replace(".", " ").split()
@@ -143,13 +146,20 @@ def _name_keys(name: str) -> set[str]:
     return keys
 
 
+def coauthor_keys(config, pool) -> set[str]:
+    """Use the same target and collaborator aliases for attribution and disclosure."""
+    if config is None:
+        return set()
+    discovered = getattr(pool, "discovered_coauthors", None) or []
+    names = [config.scholar_name_en, *config.core_coauthors, *discovered]
+    return {key for name in names for key in _name_keys(name)}
+
+
 def detect_coauthor_overlap(config, pool) -> dict[str, list[str]]:
     """Detect citing candidates co-authored with the target scholar or core co-authors."""
     if pool is None:
         return {}
-    target_keys: set[str] = set()
-    for name in [config.scholar_name_en, *config.core_coauthors]:
-        target_keys.update(_name_keys(name))
+    target_keys = coauthor_keys(config, pool)
     overlaps: dict[str, list[str]] = {}
     for candidate in pool.candidates:
         matched = [
@@ -160,6 +170,11 @@ def detect_coauthor_overlap(config, pool) -> dict[str, list[str]]:
         if matched:
             overlaps[candidate.citing_work_id] = matched
     return overlaps
+
+
+def unmatched_label(pool) -> str:
+    # Older exports retain their original vocabulary for archived report checks.
+    return "未见已知署名重叠" if getattr(pool, "retrieval_notes", None) else "独立第三方"
 
 
 def independence_statement(records, overlap, pool) -> str:
@@ -175,7 +190,7 @@ def independence_statement(records, overlap, pool) -> str:
     independent = len(positive) - related - unknown
     return (
         f"独立性口径说明：计入正向实质影响的 {len(positive)} 篇施引中，"
-        f"独立第三方团队 {independent} 篇，含目标学者或核心合作者合著的延续性工作 {related} 篇，"
+        f"{unmatched_label(pool)}团队 {independent} 篇，含目标学者或核心合作者合著的延续性工作 {related} 篇，"
         f"作者信息不足待核验 {unknown} 篇。"
     )
 
@@ -566,7 +581,7 @@ def select_defense_cases(records, traces, config, pool) -> list[dict]:
         citation_candidate = candidates.get(record.citing_work_id)
         independence = (
             "含目标学者或合作团队" if overlap.get(record.citing_work_id)
-            else "独立第三方" if citation_candidate and citation_candidate.authors
+            else unmatched_label(pool) if citation_candidate and citation_candidate.authors
             else "待核验"
         )
         if slot == "T6 止损回退":
@@ -887,7 +902,7 @@ def render_dashboard(
         view["independence"] = (
             "含目标学者或合作团队"
             if view["overlap"]
-            else "独立第三方"
+            else unmatched_label(pool)
             if (candidate and candidate.authors) or pool is not None
             else "待核验"
         )

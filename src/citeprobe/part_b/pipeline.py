@@ -29,7 +29,7 @@ from citeprobe.infra.cache import SQLiteCache
 from citeprobe.infra.corpus_store import CorpusStore
 from citeprobe.infra.llm import LLMClient
 from citeprobe.part_b.auditor_and_reporter import run_part_b_m5
-from citeprobe.part_b.dashboard import PRESTIGE_SOURCE_LABELS, ROLE_LABELS, detect_coauthor_overlap, safe_url
+from citeprobe.part_b.dashboard import PRESTIGE_SOURCE_LABELS, ROLE_LABELS, detect_coauthor_overlap, safe_url, unmatched_label
 from citeprobe.part_b.verification_agent import run_part_b_m4
 
 logger = logging.getLogger(__name__)
@@ -145,7 +145,7 @@ def write_evidence_csv(
                     "source_independence": (
                         "待核验" if pool is None else
                         "含目标学者或合作团队" if overlaps.get(rec.citing_work_id) else
-                        "独立第三方" if candidates.get(rec.citing_work_id) and candidates[rec.citing_work_id].authors else
+                        unmatched_label(pool) if candidates.get(rec.citing_work_id) and candidates[rec.citing_work_id].authors else
                         "待核验"
                     ),
                     "overlapping_coauthors": "; ".join(overlaps.get(rec.citing_work_id, [])),

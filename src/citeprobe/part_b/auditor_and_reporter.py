@@ -37,11 +37,14 @@ from citeprobe.infra.llm import BudgetExceededError, LLMClient
 from citeprobe.part_b.dashboard import (
     ROLE_LABELS,
     build_report_reconciliation_pack,
+    coauthor_keys,
     detect_coauthor_overlap,
     ecosystem_markdown,
     fulltext_status,
     independence_statement,
+    unmatched_label,
     render_dashboard,
+    sanitize_external_text,
     _name_keys,
 )
 from citeprobe.part_b.prestige_verifier import _name_pattern
@@ -458,7 +461,7 @@ class RestraintAuditor:
                 has_personal = any(p in sentence for p in PERSONAL_TERMS)
                 # A byline in the selection rationale reports authorship, not an endorsement.
                 byline = report_text[sent_start:m.start()].rstrip().endswith("第一作者为") and (
-                    report_text[m.end():sent_end].lstrip().startswith("，双库最高被引")
+                    report_text[m.end():sent_end].lstrip().startswith(("，双库最高被引", "，可用来源最高被引"))
                 )
                 if (not has_team and not byline) or has_personal:
                     violations.append(
@@ -565,6 +568,13 @@ _INDEPENDENCE_DISCLOSURES = ("延续", "合著", "合作团队", "共同署名",
 _INDEPENDENCE_CONTRADICTIONS = ("独立第三方", "无合著关系", "没有合著关系", "不属于合作团队", "非合作团队")
 
 
+def _clean_honor_for_prose(honor_title: str) -> str:
+    cleaned = re.sub(r"[（(][^）)]*[)）]", "", honor_title or "").strip()
+    cleaned = cleaned.replace("Member of German Academy of Sciences Leopoldina", "德国国家科学院院士")
+    titles = [s.strip() for s in re.split(r"[/,]", cleaned) if s.strip()]
+    return "、".join(titles)
+
+
 def _actor_phrase(
     record: EvidenceRecord,
     config: ScholarConfig | None = None,
@@ -575,9 +585,7 @@ def _actor_phrase(
         if config is not None and pool is not None else []
     )
     if overlap:
-        internal_keys: set[str] = set()
-        for internal_name in [config.scholar_name_en, *config.core_coauthors]:
-            internal_keys.update(_name_keys(internal_name))
+        internal_keys = coauthor_keys(config, pool)
         target_keys = _name_keys(config.scholar_name_en)
         target_is_author = any(target_keys.intersection(_name_keys(name)) for name in overlap)
         external_notable = next(
@@ -592,6 +600,17 @@ def _actor_phrase(
         if external_notable is not None:
             actor += f"与{external_notable.name}所在团队"
         return actor
+    verified_fellow = next(
+        (
+            na for na in record.notable_authors
+            if na.verification_source_type != "openalex_metric_only"
+        ),
+        None,
+    )
+    if verified_fellow is not None:
+        honor = _clean_honor_for_prose(verified_fellow.honor_title)
+        actor = f"{honor} {verified_fellow.name}".strip()
+        return f"{actor} 所在团队" if verified_fellow.team_phrasing_required else actor
     for na in record.notable_authors:
         if na.team_phrasing_required:
             return f"{na.name} 所在团队"
@@ -600,7 +619,7 @@ def _actor_phrase(
 
 _CATEGORY_VERB = {
     CitationCategory.Method_Adoption: "直接采用了该工作的核心方法",
-    CitationCategory.Method_Extension: "在该工作基础上对核心方法进行了扩展",
+    CitationCategory.Method_Extension: "扩展了目标方法",
     CitationCategory.Positive_Evaluation: "给出了明确的正面技术评价",
 }
 
@@ -654,27 +673,37 @@ def _deterministic_section(
     lines.append("")
 
     lines.append("#### 过滤项、未知项与覆盖边界声明")
+    internal_keys = coauthor_keys(config, pool)
     for record in work_records:
         if record.included_in_positive_impact or record in resource_records:
             continue
-        verified = [a for a in record.notable_authors if a.verification_source_type == "acl_directory"]
+        verified = [
+            a for a in record.notable_authors
+            if a.verification_source_type != "openalex_metric_only"
+            and not internal_keys.intersection(_name_keys(a.name))
+        ]
         corrected = any(t.startswith("TR-B2-ROLE-") for t in record.linked_trace_ids)
         if not verified and not corrected:
             continue
         byline = "、".join(f"{a.name} 所在团队" for a in verified)
-        prefix = f"ACL 会士 {byline}参与了" if verified else ""
+        prefix = f"{byline}参与了" if verified else ""
+        honors = _clean_honor_for_prose(verified[0].honor_title) if len(verified) == 1 else ""
         if corrected:
-            detail = record.decision_rationale.rstrip("。")
+            detail = sanitize_external_text(record.decision_rationale, 200).rstrip("。")
         elif record.citation_category == CitationCategory.Negative_Or_Limitation:
             detail = "本次查到的是对比或局限讨论"
         elif record.mentions:
             detail = "本次按背景提及过滤，合著身份不足以证明个人评价"
         else:
             detail = "未能定位可支持实质判断的原文，合著身份不足以证明个人评价"
-        lines.append(f"- {prefix}《{record.citing_title}》，{detail} [{record.evidence_id}]。")
+        note = f"该学者的已核验头衔为 {honors}。" if honors else ""
+        lines.append(f"- {prefix}《{record.citing_title}》，{detail} [{record.evidence_id}]。{note}")
     lines.append("")
+    sources = pool.retrieval_notes.get(work.work_id, []) if pool else []
+    if sources:
+        lines.append("本次检索中，" + "。".join(sources) + "。统计仅覆盖实际返回的记录。")
     lines.append(
-        f"本次核查去重前双库施引记录 {breakdown.raw_citation_records} 条，"
+        f"本次核查去重前施引记录 {breakdown.raw_citation_records} 条，"
         f"去重后 {breakdown.deduplicated_total} 条，纳入正文精查 {breakdown.selected_for_fulltext} 篇，"
         f"受预算限制未抽样 {breakdown.skipped_by_budget} 篇。"
     )
@@ -689,6 +718,18 @@ def _deterministic_section(
         f"其中无全文 {sum(r.version_read.source_tier == 'L4_none' for r in work_records)} 篇，"
         f"已取得全文但预算止损 {sum(r.version_read.source_tier != 'L4_none' and r.citation_category == CitationCategory.Unknown_No_FullText for r in work_records)} 篇。"
     )
+    if pos_records and config is not None and pool is not None:
+        sec_overlap = detect_coauthor_overlap(config, pool)
+        known = {c.citing_work_id for c in pool.candidates if c.authors}
+        team_pos = sum(bool(sec_overlap.get(r.citing_work_id)) for r in pos_records)
+        unknown = sum(r.citing_work_id not in known for r in pos_records)
+        ext_pos = len(pos_records) - team_pos - unknown
+        lines.append(
+            f"上述正向记录按署名独立性拆分，{unmatched_label(pool)}团队 {ext_pos} 篇，"
+            f"含目标学者或合作团队延续 {team_pos} 篇，署名待核验 {unknown} 篇。"
+        )
+        if sources:
+            lines.append("合作关系根据代表作、历史合著和配置名单识别。未见重叠不能证明团队独立。")
     lines.append("本次结论严格限定于实际核查材料。")
     lines.append("")
     return "\n".join(lines)
@@ -705,10 +746,7 @@ def _llm_report_section(
     legacy_frozen_prompt = uses_frozen_prompt(work, config)
     overlap_by_work = detect_coauthor_overlap(config, pool) if config is not None and pool is not None else {}
     candidates_by_work = {candidate.citing_work_id: candidate for candidate in pool.candidates} if pool else {}
-    internal_keys: set[str] = set()
-    if config:
-        for name in [config.scholar_name_en, *config.core_coauthors]:
-            internal_keys.update(_name_keys(name))
+    internal_keys = coauthor_keys(config, pool)
     evidence_cards = []
     for r in records:
         if r.target_work_id != work.work_id:
@@ -738,7 +776,7 @@ def _llm_report_section(
         if not legacy_frozen_prompt:
             card["source_independence"] = (
                 "含目标学者或合作团队" if overlap_by_work.get(r.citing_work_id)
-                else "独立第三方"
+                else unmatched_label(pool)
                 if candidates_by_work.get(r.citing_work_id) and candidates_by_work[r.citing_work_id].authors
                 else "待核验"
             )
@@ -804,6 +842,8 @@ def _generate_report_body(
 ) -> str:
     breakdown_by_work = {b.target_work_id: b for b in stats.per_work}
     sections: list[str] = []
+    if pool and pool.retrieval_notes:
+        sections.append(selection.selection_policy_summary)
     for work in selection.representative_works:
         breakdown = breakdown_by_work[work.work_id]
         # Bind titles, claim types and IDs to a single record. Historical pinned
@@ -932,7 +972,7 @@ def _render_markdown(
         indep_label = (
             "含目标学者或合作团队"
             if overlap.get(r.citing_work_id)
-            else ("独立第三方" if r.citing_work_id in candidate_ids else "待核验")
+            else (unmatched_label(pool) if r.citing_work_id in candidate_ids else "待核验")
         )
         evidence_lines.append(
             f"| [{r.evidence_id}] | {r.citing_title} | {r.citing_year} | "
