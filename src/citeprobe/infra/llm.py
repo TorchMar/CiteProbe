@@ -101,7 +101,7 @@ class LLMClient:
         )
         self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
         self.fast_model = fast_model or os.getenv("LLM_FAST_MODEL", "deepseek-chat")
-        self.reason_model = reason_model or os.getenv("LLM_REASON_MODEL", "deepseek-reasoner")
+        self.reason_model = reason_model or os.getenv("LLM_REASON_MODEL", "deepseek-chat")
         self.cache = cache
         self.max_calls = max_calls
         # deepseek-reasoner can spend a long time reasoning before emitting the final

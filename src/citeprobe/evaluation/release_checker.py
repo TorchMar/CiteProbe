@@ -661,13 +661,13 @@ def _health(root: Path, db: Path) -> str:
 class _ReplayLLM(LLMClient):
     """Use the shared chat cache key and decoder without invoking the dotenv-loading constructor."""
 
-    def __init__(self, cache: SQLiteCache):
+    def __init__(self, cache: SQLiteCache, *, legacy: bool):
         if not cache.replay_only:
             raise ValueError("仅支持只读重放")
         self.cache = cache
         self.base_url = os.getenv("LLM_BASE_URL", "https://models.sjtu.edu.cn/api/v1").rstrip("/")
         self.fast_model = os.getenv("LLM_FAST_MODEL", "deepseek-chat")
-        self.reason_model = os.getenv("LLM_REASON_MODEL", "deepseek-reasoner")
+        self.reason_model = os.getenv("LLM_REASON_MODEL", "deepseek-reasoner" if legacy else "deepseek-chat")
         self.max_calls = self.calls_used = 0
         self.api_key = ""
 
@@ -680,7 +680,7 @@ def _replay(run: Path, config: ScholarConfig, db: Path, selection_from: Path | N
         with closing(_open_cache(db)) as src, closing(sqlite3.connect(copy)) as dst:
             src.backup(dst)
         cache = SQLiteCache(copy, replay_only=True)
-        llm = _ReplayLLM(cache)
+        llm = _ReplayLLM(cache, legacy=config.legacy_frozen_replay)
         paths = run_part_a(
             config=config, out_dir=tmp / "part_a", cache=cache, llm=llm, selection_from=selection_from
         )

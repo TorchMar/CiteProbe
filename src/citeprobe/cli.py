@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -168,6 +169,15 @@ def _copy_ablation_results(source: Path, run_dir: Path, scholar_name_en: str) ->
                 output.write(content)
 
 
+def _configured_llm(config: ScholarConfig, cache: SQLiteCache) -> LLMClient:
+    legacy = cache.replay_only and config.legacy_frozen_replay
+    return LLMClient(
+        cache=cache,
+        max_calls=config.api_budget.max_llm_calls,
+        reason_model=os.getenv("LLM_REASON_MODEL", "deepseek-reasoner") if legacy else None,
+    )
+
+
 def _execute_pipeline(
     config: ScholarConfig,
     args: argparse.Namespace,
@@ -175,7 +185,7 @@ def _execute_pipeline(
 ) -> int:
     load_dotenv_if_exists()
     cache = SQLiteCache(db_path=args.cache_db, replay_only=args.replay_from_cache)
-    llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+    llm = _configured_llm(config, cache)
     fellows_path = Path(args.fellows_snapshot)
 
     if args.part in ("all", "a"):
@@ -313,7 +323,7 @@ def cmd_audit_ablation(args: argparse.Namespace) -> int:
     load_dotenv_if_exists()
     config = load_scholar_config(args.config)
     cache = SQLiteCache(db_path=args.cache_db, replay_only=args.replay_from_cache)
-    llm = LLMClient(cache=cache, max_calls=config.api_budget.max_llm_calls)
+    llm = _configured_llm(config, cache)
     out_dir = Path(args.out_dir)
     paths = run_audit_and_ablation(
         config=config,

@@ -535,7 +535,20 @@ class TestLLMClient(unittest.TestCase):
                 self.assertEqual(llm.min_interval_sec, 6.5 if value == "6.5" else 0.0)
         llm = LLMClient()
         self.assertEqual(llm.resolve_model("fast"), "deepseek-chat")
-        self.assertEqual(llm.resolve_model("reason"), "deepseek-reasoner")
+        self.assertEqual(llm.resolve_model("reason"), "deepseek-chat")
+
+    def test_v3_and_legacy_replay_models(self):
+        from citeprobe.cli import _configured_llm
+        from citeprobe.contracts import load_scholar_config
+        from citeprobe.evaluation.release_checker import _ReplayLLM
+
+        cache = SQLiteCache(self._cache().db_path, replay_only=True)
+        for name, expected in (("wang_rui_full", "deepseek-reasoner"), ("chen_lu_auto", "deepseek-chat")):
+            config = load_scholar_config(REPO_ROOT / "configs" / (name + ".yaml"))
+            self.assertEqual(_configured_llm(config, cache).reason_model, expected)
+            self.assertEqual(_ReplayLLM(cache, legacy=config.legacy_frozen_replay).reason_model, expected)
+            with patch.dict(os.environ, {"LLM_REASON_MODEL": "custom"}):
+                self.assertEqual(_configured_llm(config, cache).reason_model, "custom")
 
     def test_reasoning_without_content_retries_and_is_never_cached(self) -> None:
         cache = self._cache()
