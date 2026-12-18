@@ -673,7 +673,7 @@ class _ReplayLLM(LLMClient):
 
 
 def _replay(run: Path, config: ScholarConfig, db: Path, selection_from: Path | None = None) -> str:
-    # SQLiteCache initializes its schema even for replay. Never construct it on the source.
+    # Snapshot a consistent view even when the source database is live.
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
         copy = tmp / "snapshot.sqlite3"
