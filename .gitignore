@@ -27,3 +27,10 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+.uv-cache/
+*.sqlite3*
+*.db
+downloads/
+.env.*
+!.env.example

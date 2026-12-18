@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citeprobe"
-version = "0.1.0"
+version = "1.0.0"
 description = "Evidence-driven scholar citation impact verification agent for CS4314 NLP Group Project."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,9 +17,9 @@ dependencies = [
     "jinja2>=3.1.0",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
-    "pytest>=8.0.0",
+    "pytest>=8.0.0", "ruff>=0.11", "mypy>=1.13",
 ]
 
 [project.scripts]
@@ -34,3 +34,18 @@ citeprobe = ["part_b/*.html", "part_b/*.css", "part_b/*.js", "part_b/ginkgo.png"
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.mypy]
+files = ["src/citeprobe/reproduction"]
+follow_imports = "silent"
+strict = true
+
+[tool.uv]
+constraint-dependencies = [
+    "pydantic==2.13.2", "pymupdf==1.27.2.3", "beautifulsoup4==4.14.2",
+    "httpx==0.28.1", "pyyaml==6.0.3", "jinja2==3.1.6",
+]
