@@ -37,6 +37,6 @@ uv run --frozen python -B -m citeprobe verify-fixtures
 | [tests](tests/) | 离线回归测试与小型样例 |
 | [docs](docs/) | 运行指南、实验说明、架构和更新记录 |
 
-本项目用于 CS4314 自然语言处理课程。受许可限制，含论文正文的快照仅供获授权的课程成员使用。不要将个人密钥、数据库或运行结果提交到源码库。
+本项目用于 CS4314 自然语言处理课程。受许可限制，含论文正文的快照仅供获授权者使用。
 
 [开发与验证](.github/CONTRIBUTING.md) · [更新记录](docs/CHANGELOG.md)
