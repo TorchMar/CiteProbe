@@ -1,7 +1,7 @@
-"""Frozen Pydantic v2 data contracts shared across Part A (GPT) and Part B (GPT).
+"""Shared Pydantic v2 contracts for retrieval, verification and reporting.
 
-DO NOT MODIFY THIS FILE IN FEATURE BRANCHES WITHOUT TECH LEAD APPROVAL.
-All inter-module JSON/JSONL artifacts must validate cleanly against these models.
+Schema changes require project lead approval. Persisted JSON and JSONL
+must remain readable by downstream consumers and frozen replay cases.
 """
 
 from __future__ import annotations
@@ -502,7 +502,7 @@ class AuditReport(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Stage 3 Contracts — Bonus 1 (Ecosystem) & Bonus 3 (Human Audit + Ablation)
+# Ecosystem collection, human audit and ablation
 # ---------------------------------------------------------------------------
 
 
@@ -636,7 +636,7 @@ class AblationBenchmarkResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Stage 4 Contracts — Release Desensitization, Conservation & Replay Check
+# Release validation, conservation and offline replay
 # ---------------------------------------------------------------------------
 
 

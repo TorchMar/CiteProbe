@@ -45,7 +45,7 @@ from citeprobe.verification.verification_agent import uses_frozen_prompt
 
 logger = logging.getLogger(__name__)
 
-# Backward-compatible Stage 3 Task 2 helper alias
+# Compatibility alias for callers of the original report helper
 _detect_coauthor_overlap = detect_coauthor_overlap
 
 _CHIP_INJECT_RE = re.compile(r"(?<![A-Za-z0-9_-])\[?(W\d+-E\d+)\]?(?![A-Za-z0-9_-])")

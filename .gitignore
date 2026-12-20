@@ -1,36 +1,59 @@
-# Secrets & local environment
+# Local credentials
 .env
-.env.local
+.env.*
+!.env.example
 *.key
 *.pem
 
-# Caches & runtime artifacts
+# Downloaded snapshots, reports and build outputs
 .cache/
-runs/*
-!runs/.gitkeep
+runs/
+downloads/
+*.sqlite3*
+*.db
+CiteProbe-Results-*/
+CiteProbe-Results-*.zip
+*_raw/
+human_audit_diff.json
+ablation_metrics.json
+ablation_summary.md
+release_check_report.json
+release_check_summary.md
+survey_report.html
+survey_report.md
+evidence_table.csv
+evidence_table.json
+coverage_stats.json
+audit_report.json
+decision_trace.jsonl
+defense_and_report_pack.json
+survey_input_config.yaml
+part_a_traces.jsonl
+citing_candidates.json
+parsed_citations.json
+representative_works.json
+ecosystem_impact.json
+!tests/fixtures/mvp_mock/*.json
+!tests/fixtures/mvp_mock/*.jsonl
 
-# Python
+# Python environments and tool caches
+.venv/
+venv/
+.uv-cache/
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.venv/
-venv/
+.coverage
+htmlcov/
 dist/
 build/
 *.egg-info/
 
-# OS & Editors
+# Editors and desktop metadata
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
-
-.uv-cache/
-*.sqlite3*
-*.db
-downloads/
-.env.*
-!.env.example

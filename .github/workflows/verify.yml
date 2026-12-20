@@ -15,8 +15,18 @@ jobs:
     timeout-minutes: 20
     env:
       PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Reject tracked local files and generated outputs
+        shell: bash
+        run: |
+          tracked=$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+          if [[ -n "$tracked" ]]; then
+            echo "Tracked files match the repository ignore rules:"
+            printf '%s\n' "$tracked"
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

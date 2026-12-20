@@ -1,4 +1,4 @@
-"""Offline contract, request boundary and benchmark regression tests for Stage 3."""
+"""Offline tests for ecosystem collection, request boundaries and ablation metrics."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _SEED = _ROOT / "data/final_raw_audit_sample_40.json"
 
 
-class Stage3PartATests(unittest.TestCase):
+class EcosystemAndAblationTests(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
         self.temp = Path(temp)
@@ -259,14 +259,14 @@ class Stage3PartATests(unittest.TestCase):
         with self.mock_http(lambda request: self.fail(f"Unexpected network call: {request.url}")):
             self.assertEqual(run_part_a_ecosystem(cfg, replay).artifacts, online.artifacts)
 
-    def test_pipeline_writes_ecosystem_only_after_frozen_stage2_budget_and_four_outputs(self):
+    def test_pipeline_writes_ecosystem_only_after_frozen_retrieval_budget_and_four_outputs(self):
         fixture = _ROOT / "tests/fixtures/mvp_mock"
         works = read_json_model(fixture / "representative_works.json", WorkSelectionResult)
         pool = read_json_model(fixture / "citing_candidates.json", CandidatePoolResult)
         corpus = read_json_model(fixture / "parsed_citations.json", ParsedCorpusResult)
         limit = self.config.api_budget.max_http_requests
         contexts = []
-        stage2_keys = {"representative_works", "citing_candidates", "parsed_citations", "part_a_traces"}
+        retrieval_keys = {"representative_works", "citing_candidates", "parsed_citations", "part_a_traces"}
 
         def stage(result):
             def call(**kwargs):
@@ -279,7 +279,7 @@ class Stage3PartATests(unittest.TestCase):
             contexts.append(http_for(cache, 3))
             self.assertEqual(contexts[-1].budget, 30)
             self.assertIsNot(contexts[-1], contexts[0])
-            self.assertEqual({path.stem for path in (self.temp / "full").iterdir()}, stage2_keys)
+            self.assertEqual({path.stem for path in (self.temp / "full").iterdir()}, retrieval_keys)
             return EcosystemImpactResult(
                 scholar_name_zh=config.scholar_name_zh, scholar_name_en=config.scholar_name_en
             )
@@ -291,11 +291,11 @@ class Stage3PartATests(unittest.TestCase):
             patch("citeprobe.retrieval.pipeline.run_part_a_ecosystem", side_effect=collect) as eco,
         ):
             result = run_part_a(self.config, self.temp / "full", self.cache, Mock())
-            self.assertEqual(set(result), stage2_keys | {"ecosystem_impact"})
+            self.assertEqual(set(result), retrieval_keys | {"ecosystem_impact"})
             self.assertTrue(all(ctx is contexts[0] and ctx.budget == limit for ctx in contexts[:3]))
             empty = self.config.model_copy(update={"ecosystem_targets": []})
             result = run_part_a(empty, self.temp / "mvp", self.cache, Mock())
-            self.assertEqual(set(result), stage2_keys)
+            self.assertEqual(set(result), retrieval_keys)
             self.assertFalse((self.temp / "mvp/ecosystem_impact.json").exists())
             eco.assert_called_once()
 

@@ -66,7 +66,7 @@ class TestContractsAndInfra(unittest.TestCase):
         fellows = json.loads((REPO_ROOT / "data" / "fellows_snapshot_seed.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(fellows["scholars"]), 20)
 
-    def test_stage3_ecosystem_fixture_audit_seed_and_contracts(self) -> None:
+    def test_ecosystem_fixture_audit_seed_and_contracts(self) -> None:
         ecosystem = read_json_model(MOCK_DIR / "ecosystem_impact.json", EcosystemImpactResult)
         self.assertEqual(len(ecosystem.artifacts), 2)
         self.assertEqual(ecosystem.artifacts[0].platform, "github")
@@ -338,7 +338,7 @@ Let me inspect the citation carefully. It only uses the test split.
             with self.assertRaises(CacheMissInReplayError):
                 replay_cache.get("dblp", "nonexistent_key")
 
-    def test_stage4_contracts_smoke_config_and_check_release_cli(self) -> None:
+    def test_release_contracts_smoke_config_and_cli(self) -> None:
         # 1. Backward compatibility of RepresentativeWork.first_author_surname
         mock_selection = read_json_model(MOCK_DIR / "representative_works.json", WorkSelectionResult)
         self.assertEqual(mock_selection.representative_works[0].first_author_surname, "")

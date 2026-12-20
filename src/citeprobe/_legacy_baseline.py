@@ -1,6 +1,6 @@
-"""Isolated historical compatibility profile for Stage 1/2 frozen baseline cache replay.
+"""Compatibility profile for the frozen Wang Rui experiments.
 
-Active ONLY when ``ScholarConfig.legacy_frozen_replay`` is explicitly set to True
+Active only when ``ScholarConfig.legacy_frozen_replay`` is explicitly set to True
 (i.e. reproducing ``runs/final_raw/`` or ``runs/mvp_stage1_raw/`` from the frozen
 SQLite cache). All autonomous and standard runs leave ``legacy_frozen_replay=False``
 and never consult these archival tables.
@@ -76,7 +76,7 @@ FROZEN_PID_REDIRECTS: dict[str, tuple[str, str]] = {
 
 
 def resolve_frozen_anchors(doi: str, arxiv: str) -> tuple[list[str], list[str]] | None:
-    """Return Stage-2 frozen method/resource anchors only when explicitly replaying frozen baseline."""
+    """Return frozen method/resource anchors only when explicitly replaying frozen baseline."""
     key = (doi or "").strip().lower()
     if key not in FROZEN_STAGE2_ANCHORS:
         key = FROZEN_ARXIV_TO_DOI.get((arxiv or "").strip().lower(), "")

@@ -458,6 +458,20 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn(secret, content)
             self.assertNotIn("TestStudent", content)
 
+    def test_published_inputs_and_instructions_are_scanned_and_protected(self):
+        for folder in ("docs", ".github", "experiments"):
+            with self.subTest(folder=folder):
+                target = self.root / folder
+                target.mkdir()
+                guide = target / "guide.md"
+                guide.write_text("C:" + "/Users/" + "Example/private", encoding="utf-8")
+                self.check("SEC-03")
+                guide.write_text("https://example.org/users/scholar", encoding="utf-8")
+                self.check()
+                with self.assertRaises(ValueError):
+                    run_release_check(self.root, self.config, self.run_dir, target / "output", self.cache)
+                self.assertFalse((target / "output").exists())
+
     def test_public_urls_and_local_paths_in_json(self):
         self.write(
             "public.json",
@@ -654,7 +668,7 @@ class ReleaseTests(unittest.TestCase):
             loader.assert_not_called()
         self.assertFalse(missing.parent.exists())
 
-    def test_own_branch_and_integrated_report_formats(self):
+    def test_final_report_rejects_tampered_outputs(self):
         from citeprobe.infra.llm import BudgetExceededError
         from citeprobe.verification.pipeline import run_part_b
 
@@ -671,10 +685,7 @@ class ReleaseTests(unittest.TestCase):
             )
             network.assert_not_called()
         self.check()
-        # Exercise the producer available in this checkout without changing Part B.
-        if "defense_and_report_pack" not in outputs:
-            self.check("DEL-04", "CON-04", "DEL-03", final_delivery=True)
-            return
+        self.assertIn("defense_and_report_pack", outputs)
         self.check("DEL-04", final_delivery=True)
         for name, old, new in (
             ("survey_report.html", "afterprint", "invalid"),

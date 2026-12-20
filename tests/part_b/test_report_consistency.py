@@ -68,7 +68,7 @@ except ModuleNotFoundError:
     )
 
 
-class StageFourPartBTests(unittest.TestCase):
+class ReportConsistencyTests(unittest.TestCase):
     def test_frozen_wang_replay_uses_legacy_m4_and_m5_cache_payloads(self) -> None:
         from types import SimpleNamespace
 

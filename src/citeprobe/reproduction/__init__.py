@@ -85,6 +85,7 @@ def reproduce(name: str, case: dict[str, Any], db: Path, output: Path) -> None:
     )
     cmd = [
         sys.executable,
+        "-B",
         "-X",
         "utf8",
         "-m",

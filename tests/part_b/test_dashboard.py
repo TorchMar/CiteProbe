@@ -51,7 +51,7 @@ except ModuleNotFoundError:
     )
 
 
-class StageThreeDashboardTests(unittest.TestCase):
+class DashboardTests(unittest.TestCase):
     def test_pipeline_generates_self_contained_interactive_dashboard(self) -> None:
         config, _, _, _, _ = _load_context()
         with tempfile.TemporaryDirectory() as tmp:

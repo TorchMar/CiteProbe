@@ -2,7 +2,7 @@
 
 Run python -B -m citeprobe.evaluation.release_checker --out-dir <report-dir>
 for the frozen baseline. Add --final --verify-replay --smoke-run-dir <run>
-for the integrated stage-four deliverables. Pass --smoke-cache-db if the
+for the integrated reports. Pass --smoke-cache-db if the
 scholars have separate snapshots. No environment file is loaded here.
 """
 
@@ -95,7 +95,21 @@ _PRIVATE = re.compile(
     re.IGNORECASE,
 )
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\/")
-_TEXT = {".py", ".yaml", ".yml", ".md", ".html", ".json", ".jsonl", ".csv", ".toml", ".txt", ".js", ".css"}
+_TEXT = {
+    ".lock",
+    ".py",
+    ".yaml",
+    ".yml",
+    ".md",
+    ".html",
+    ".json",
+    ".jsonl",
+    ".csv",
+    ".toml",
+    ".txt",
+    ".js",
+    ".css",
+}
 
 
 class _Failure(Exception):
@@ -120,10 +134,15 @@ def _regular(path: Path) -> bool:
     return not _link(path) and path.is_file() and path.stat().st_nlink == 1
 
 
+_SOURCE_DIRS = ("src", "configs", "docs", "tests", "data", "experiments", ".github")
+
+
 def _inventory(root: Path, runs: list[Path]) -> dict[str, set[str]]:
     issues = {f"SEC-0{i}": set() for i in range(1, 5)}
-    trees = [root / d for d in ("src", "configs", "docs", "tests", "data")] + runs
-    stack = trees + [root / "README.md", root / "pyproject.toml", root / ".env.example"]
+    trees = [root / d for d in _SOURCE_DIRS] + runs
+    stack = trees + [
+        root / name for name in ("README.md", "pyproject.toml", ".env.example", "requirements.txt", "uv.lock")
+    ]
     while stack:
         path = stack.pop()
         name = _label(path, root)
@@ -153,7 +172,7 @@ def _inventory(root: Path, runs: list[Path]) -> dict[str, set[str]]:
                 content = _JSON_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else "/", content)
             if hit := _SECRET.search(content):
                 issues["SEC-02"].add(f"{name} {hit.group(1) or '私钥'}***")
-            if not path.is_relative_to(root / "docs") and _PRIVATE.search(content):
+            if _PRIVATE.search(content):
                 issues["SEC-03"].add(name)
         except (OSError, UnicodeError):
             issues["SEC-01"].add(name)
@@ -523,7 +542,7 @@ def _current_audit(run, cfg, evidence, inputs):
     from citeprobe.reporting.auditor_and_reporter import RestraintAuditor
 
     _require(cfg is not None, "缺少待审计的学者配置")
-    _require(hasattr(RestraintAuditor, "_audit_independence"), "尚未接入阶段四合著披露审计")
+    _require(hasattr(RestraintAuditor, "_audit_independence"), "缺少合著披露审计接口")
     _, body, pool, corpus, extensions = inputs(run)
     violations = RestraintAuditor(corpus).audit(body, evidence(run), *extensions, config=cfg, pool=pool)
     missing = sorted(
@@ -574,7 +593,7 @@ def _dashboard_structure(html, cases):
 
 def _delivery(run, cfg, evidence, inputs):
     rows = _csv_rows(_file(run, "evidence_table.csv"))
-    _require(rows and rows[0] == _CSV_HEADER, "证据表缺少阶段四规定的二十列表头")
+    _require(rows and rows[0] == _CSV_HEADER, "证据表的二十列表头与导出格式不符")
     ledger = json.loads(_file(run, "defense_and_report_pack.json").read_bytes())
     _require(cfg is not None, "缺少交付配置")
     try:
@@ -582,7 +601,7 @@ def _delivery(run, cfg, evidence, inputs):
         from citeprobe.reporting.dashboard import build_report_reconciliation_pack, select_defense_cases
         from citeprobe.verification.pipeline import write_evidence_csv
     except ImportError:
-        raise _Failure("尚未接入阶段四报告与对账接口") from None
+        raise _Failure("缺少报告与对账接口") from None
 
     md, body, pool, corpus, extensions = inputs(run)
     records = evidence(run)
@@ -692,7 +711,7 @@ def _replay(run: Path, config: ScholarConfig, db: Path, selection_from: Path | N
             "重放学者或代表作数量不一致",
         )
         for old, new in zip(expected.representative_works, observed.representative_works):
-            # Frozen selections from before stage four lack optional surname/coauthors.
+            # Older frozen selections lack optional surname/coauthors.
             exclude = set()
             if not old.first_author_surname:
                 exclude.add("first_author_surname")
@@ -804,7 +823,7 @@ def run_release_check(
         runs.append((smoke_run_dir, smoke_config))
     protected = [path.resolve() for path, _ in runs]
     protected += [root / "runs" / name for name in ("final_raw", "mvp_stage1_raw", "stage3_preview_raw")]
-    protected += [root / name for name in ("src", "tests", "configs", "data", "docs", ".git", ".cache")]
+    protected += [root / name for name in (*_SOURCE_DIRS, ".git", ".cache")]
     paths = {
         "release_check_report": output / "release_check_report.json",
         "release_check_summary": output / "release_check_summary.md",
@@ -875,7 +894,7 @@ def run_release_check(
                 )
             )
     failures = [f"{c.check_id}: {c.detail}" for c in checks if not c.passed]
-    scope = "阶段四最终交付检查" if final_delivery else "基础检查"
+    scope = "最终交付检查" if final_delivery else "基础检查"
     if not final_delivery and config.legacy_frozen_replay:
         scope = "冻结基线基础检查"
     result = f"未通过，共有 {len(failures)} 项阻断问题" if failures else "通过"
@@ -900,7 +919,7 @@ def main(argv=None) -> int:
     """Direct entry for release checks with an unopened database path."""
     from citeprobe.cli import add_release_arguments, cmd_check_release
 
-    parser = argparse.ArgumentParser(description="基础检查或阶段四最终交付核对")
+    parser = argparse.ArgumentParser(description="基础检查或最终交付核对")
     add_release_arguments(parser, require_output=True)
     args = parser.parse_args(argv)
     for path in [args.config, args.smoke_config if args.smoke_run_dir else None]:

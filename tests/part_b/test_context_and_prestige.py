@@ -57,7 +57,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
-class StageTwoTests(unittest.TestCase):
+class ContextAndPrestigeTests(unittest.TestCase):
     def test_page_number_is_not_a_fallback_quote(self):
         corpus = read_json_model(FIXTURES / "parsed_citations.json", ParsedCorpusResult)
         doc = corpus.documents[0]

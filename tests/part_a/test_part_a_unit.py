@@ -674,7 +674,9 @@ class PartATest(unittest.TestCase):
                 )
             }
         )
-        pool = self._stage2_pool("Unavailable after one request", doi="10.4000/paper", arxiv_id="2412.12345")
+        pool = self._fulltext_pool(
+            "Unavailable after one request", doi="10.4000/paper", arxiv_id="2412.12345"
+        )
 
         def respond(request):
             self.assertEqual(request.url.host, "doi.org")
@@ -851,7 +853,7 @@ class PartATest(unittest.TestCase):
         network.assert_not_called()
         self.assertEqual(read_json_model(result["parsed_citations"], ParsedCorpusResult), corpus)
 
-    def test_stage2_curated_anchors_are_available_without_a_model(self):
+    def test_frozen_curated_anchors_are_available_without_a_model(self):
         cfg = load_scholar_config(_CONFIG.with_name("wang_rui_full.yaml"))
         expected = {
             "W1": ("instance weighting", "IWSLT domain adaptation benchmark"),
@@ -1031,7 +1033,7 @@ class PartATest(unittest.TestCase):
         self.assertEqual(result.funnels[0].raw_citation_records, 3)
         self.assertEqual(result.funnels[0].deduplicated_total, 2)
 
-    def _stage2_pool(self, title, **fields):
+    def _fulltext_pool(self, title, **fields):
         candidate = CitingCandidate(
             citing_work_id="W1-C01",
             target_work_id="W1",
@@ -1165,7 +1167,7 @@ class PartATest(unittest.TestCase):
 
     def test_openalex_title_search_continues_when_an_advertised_copy_fails(self):
         title = "Peer paper"
-        pool = self._stage2_pool(title, doi="10.4000/paper")
+        pool = self._fulltext_pool(title, doi="10.4000/paper")
         pool.candidates[0].merged_versions.append(
             VersionRef(source="openalex", url="https://openalex.org/W300")
         )
@@ -1211,7 +1213,7 @@ class PartATest(unittest.TestCase):
         self.assertEqual(traces, [])
 
     def test_m3_rejects_cross_paper_redirects_and_unsafe_report_links(self):
-        pool = self._stage2_pool(
+        pool = self._fulltext_pool(
             "Peer paper",
             doi="10.4000/closed",
             arxiv_id="2412.12345",
@@ -1235,7 +1237,7 @@ class PartATest(unittest.TestCase):
 
     def test_ar5iv_abstract_redirect_falls_through_to_arxiv_pdf(self):
         identifier = "2412.12345"
-        candidate = self._stage2_pool("Peer paper", arxiv_id=identifier).candidates[0]
+        candidate = self._fulltext_pool("Peer paper", arxiv_id=identifier).candidates[0]
         mirror = f"https://ar5iv.labs.arxiv.org/html/{identifier}"
         pdf_url = f"https://arxiv.org/pdf/{identifier}.pdf"
         requests = []
@@ -1268,7 +1270,7 @@ class PartATest(unittest.TestCase):
 
     def test_arxiv_papers_path_retains_verified_fulltext_url(self):
         identifier = "2412.12345"
-        candidate = self._stage2_pool("Peer paper", arxiv_id=identifier).candidates[0]
+        candidate = self._fulltext_pool("Peer paper", arxiv_id=identifier).candidates[0]
         url = f"https://arxiv.org/papers/{identifier}v2"
         http = Mock()
         http.get.return_value = Download(url, 200, "text/html", _HTML.encode())
@@ -1288,7 +1290,7 @@ class PartATest(unittest.TestCase):
 
     def test_second_arxiv_query_recovers_revised_title_without_accepting_homonym(self):
         title = "Efficient Grounded Generation for Large Scientific Documents with Limited Data"
-        pool = self._stage2_pool(title, doi="10.4000/restricted")
+        pool = self._fulltext_pool(title, doi="10.4000/restricted")
         queries = []
 
         def respond(request):
@@ -1323,7 +1325,7 @@ class PartATest(unittest.TestCase):
         self.assertIn("HTTP 403", traces[0].observed_gap)
 
     def test_grobid_binds_target_and_falls_back_when_unavailable(self):
-        pool = self._stage2_pool("Peer paper", doi="10.4000/paper")
+        pool = self._fulltext_pool("Peer paper", doi="10.4000/paper")
         pool.candidates[0].merged_versions.append(
             VersionRef(source="openalex_location_pdf", url="https://example.test/paper.pdf")
         )

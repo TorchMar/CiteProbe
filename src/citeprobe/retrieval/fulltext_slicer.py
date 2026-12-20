@@ -506,7 +506,7 @@ def run_part_a_m3(
 ) -> tuple[ParsedCorpusResult, list[DecisionTraceEvent]]:
     http = http_for(cache, config.api_budget.max_http_requests)
     targets = {work.work_id: work for work in selection.representative_works}
-    # In legacy Stage-2 frozen replay, omit resource-only slice fallback to preserve frozen slice cache keys.
+    # In legacy replay, omit resource-only slice fallback to preserve frozen slice cache keys.
     if config.legacy_frozen_replay:
         targets = {key: work.model_copy(update={"resource_anchors": []}) for key, work in targets.items()}
     grobid = _grobid_endpoint(http) if pool.candidates else ""

@@ -1,1 +1,1 @@
-"""Part B test package (DeepSeek territory)."""
+"""Citation verification and reporting tests."""

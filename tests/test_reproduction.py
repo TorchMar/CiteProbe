@@ -3,10 +3,12 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from citeprobe import __version__
 from citeprobe.infra.cache import CacheMissInReplayError, SQLiteCache
 from citeprobe.reproduction import ROOT, check, install, validate
 from citeprobe.reproduction.worker import deny_network
@@ -51,6 +53,13 @@ class ReplayTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     install(path, meta, "test")
                 self.assertEqual(path.read_bytes(), raw)
+
+    def test_project_version_matches_code_and_lock(self):
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf8"))
+        versions = [package["version"] for package in lock["package"] if package["name"] == project["name"]]
+        self.assertEqual(versions, [project["version"]])
+        self.assertEqual(__version__, project["version"])
 
     def test_manifest_inputs(self):
         manifest = json.loads((ROOT / "experiments/manifest.json").read_text())

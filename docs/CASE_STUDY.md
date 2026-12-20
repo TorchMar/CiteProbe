@@ -1,6 +1,6 @@
-# 从引文到判定：SparseX 是否实际使用了 MAD？
+# SparseX 是否实际使用了 MAD？
 
-在结果包中打开 `wang_rui_auto/survey_report.html`，定位 **W1-E07**。以下是对原始记录的人工导读，未修改系统分类。编号只在王瑞自主组内有效。
+在[实验结果包](EXPERIMENTS.md)中打开 `wang_rui_auto/survey_report.html`，定位 **W1-E07**。以下是对原始记录的人工导读，未修改系统分类。编号只在王瑞自主组内有效。
 
 ## 输入和选文
 

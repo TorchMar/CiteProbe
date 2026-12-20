@@ -4,14 +4,7 @@
 
 ## 1. 安装与凭证
 
-准备 Git、uv 和 Python 3.13。已下载源码的用户直接从安装依赖开始。仓库为私有时须先获得访问权限。
-
-```sh
-git clone https://github.com/TorchMar/CiteProbe.git
-cd CiteProbe
-uv sync --locked --python 3.13
-uv run --frozen citeprobe verify-fixtures
-```
+按 [README](../README.md) 安装依赖并验证样例。配置凭证时以 [.env.example](../.env.example) 为模板。
 
 PowerShell 用户执行 `if (!(Test-Path .env)) { Copy-Item .env.example .env }`，macOS 或 Linux 用户执行 `test -f .env || cp .env.example .env`。使用文本编辑器填写根目录的 `.env`。现有环境变量优先于文件，升级时请核对旧文件里的两个模型名。
 

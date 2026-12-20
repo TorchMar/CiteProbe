@@ -133,7 +133,7 @@ def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
     for sample in samples:
         EvidenceRecord.model_validate(sample["evidence_record"])
         CitingCandidate.model_validate(sample["citing_candidate"])
-    print(f"[OK] Stage 3 frozen audit seed verified: {len(samples)} samples across W1-W4")
+    print(f"[OK] Frozen audit seed verified: {len(samples)} samples across W1-W4")
     return 0
 
 
@@ -314,10 +314,7 @@ def cmd_audit_ablation(args: argparse.Namespace) -> int:
     try:
         from citeprobe.evaluation.ablation_benchmark import run_audit_and_ablation
     except ImportError as exc:
-        print(
-            "[ERROR] Stage 3 ablation_benchmark module is not available yet "
-            f"(Part A Stage 3 implementation pending): {exc}"
-        )
+        print(f"[ERROR] Unable to load the audit and ablation module: {exc}")
         return 2
 
     load_dotenv_if_exists()
@@ -333,7 +330,7 @@ def cmd_audit_ablation(args: argparse.Namespace) -> int:
         cache=cache,
         llm=llm,
     )
-    print(f"[OK] Stage 3 audit & ablation completed -> {out_dir}")
+    print(f"[OK] Audit & ablation completed -> {out_dir}")
     for name, p in paths.items():
         print(f"     - {name}: {p}")
     return 0
@@ -362,7 +359,7 @@ def cmd_check_release(args: argparse.Namespace) -> int:
         smoke_run_dir=smoke_run_dir,
         verify_replay=bool(args.verify_replay),
     )
-    print(f"Stage 4 release check -> {out_dir}")
+    print(f"Release check -> {out_dir}")
     for name, p in paths.items():
         print(f"     - {name}: {p}")
     report = read_json_model(paths["release_check_report"], ReleaseCheckResult)
@@ -542,7 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ablation = sub.add_parser(
         "audit-ablation",
-        help="Run Stage 3 40-sample human error audit & 3-way quantitative ablation benchmark.",
+        help="Audit the 40-record baseline and compare verification methods.",
     )
     p_ablation.add_argument(
         "--config",
@@ -578,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_release = sub.add_parser(
         "check-release",
-        help="Run Stage 4 read-only desensitization, conservation, deliverable, and offline replay checks.",
+        help="Check redaction, evidence counts, deliverables, and offline replay without modifying inputs.",
     )
     add_release_arguments(p_release)
     p_release.set_defaults(func=cmd_check_release)

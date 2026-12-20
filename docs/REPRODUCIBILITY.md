@@ -1,31 +1,49 @@
-# 离线复现手册
+# 离线复现
 
-首次联网安装见 [README](../README.md)。精确复现首版可以在安装前执行 `git switch --detach v1.0.0`。请保留虚拟环境和仓库下的 `.cache/v1.0.0/`。在另一台机器上应重新安装依赖，不要复制虚拟环境。
+按 [README](../README.md) 安装依赖。代码和报告使用 v1.0.1，数据包仍固定在 [v1.0.0](https://github.com/TorchMar/CiteProbe/releases/tag/v1.0.0)。[实验清单](../experiments/manifest.json) 记录输入配置、固定选文、模型、数据库和预期输出的摘要。首次下载需要私有仓库的读取权限。重放无需 API 密钥、VPN 或本地模型。
 
-## 按需下载
+## 准备数据
+
+在仓库根目录执行以下命令。GitHub CLI 已登录时可以跳过登录。
 
 ```sh
-uv run --frozen citeprobe data fetch --scholar wang_rui
-uv run --offline --frozen citeprobe doctor --scholar wang_rui
-uv run --offline --frozen citeprobe reproduce --scholar wang_rui
+gh auth login
+uv run --frozen python -B -m citeprobe data fetch --all
+uv run --offline --frozen python -B -m citeprobe data verify
 ```
 
-将学者参数换成 `chen_lu` 可单独复现陈露组。使用 `--all` 处理两组。下载命令跳过校验通过的包。检查全部缓存可执行 `uv run --offline --frozen citeprobe data verify`。
+下载器会跳过已验证的文件。在临时目录校验压缩包、解压数据库并验证文件大小和 SHA-256 后，才会替换 `.cache/v1.0.0/` 中的对应文件。
 
-## 判断是否成功
+| 快照 | 缓存行数 | 实验 | 验证范围 |
+| --- | ---: | --- | --- |
+| `wang_rui_v3` | 551 | 王瑞自主、固定 | 选文至报告 |
+| `chen_lu_v3` | 479 | 陈露自主、固定 | 选文至报告 |
+| `wang_rui_old` | 408 | 王瑞四篇历史基线 | 选文至报告，含开源生态 |
+| `chen_lu_old` | 44 | 陈露单篇历史样例 | 选文至正文切片 |
 
-每组先核验 SQLite 大小和 SHA-256，再在单独的 Python 进程中执行原始流水线。子进程不加载 .env，阻止 DNS 解析与套接字连接。HTTP 404、429、连接失败等警告可能来自当年的缓存，需结合退出码及 PASS 行判断。
+## 断网重放
 
-对代表作、候选、切片、证据表做 JSON 排序后逐文件核对 SHA-256。王瑞历史组的生态指标仅略去每次变化的生成时间。完整报告组还检查方法计数及审计结果。报告生成日期和目录可变，不比较整份 HTML 字节。
+```sh
+uv run --offline --frozen python -B -m citeprobe reproduce --all
+```
 
-在输出目录里，`part_a/` 留存检索数据，`evidence_table.json` 提供逐条判定，`coverage_stats.json` 记录覆盖率，`audit_report.json` 提供审计结论。陈露历史组只生成检索数据。
+终端会打印 `runs/replay_*/` 下本次输出的路径。预期看到六条 `[PASS]`，并以状态码 0 退出。查看王瑞自主组时，打开该目录下的 `wang_rui_auto_raw/survey_report.html`。陈露历史样例只生成 `part_a/` 目录。
 
-## 故障排查
+只需要一位学者时，将下载和重放命令中的 `--all` 换成 `--scholar wang_rui` 或 `--scholar chen_lu`。可用 `uv run --offline --frozen python -B -m citeprobe doctor --scholar wang_rui` 检查已安装的快照。
 
-| 现象 | 处理 |
-|---|---|
-| GitHub 404 或权限不足 | 检查 `gh auth status` 和仓库邀请，确保当前账户能查看私有 Release |
-| 提示缺包或摘要不符 | 联网重跑 data fetch。不要手改 manifest 或数据库 |
-| uv 离线找不到依赖 | 在同一目录联网重跑 `uv sync --locked --python 3.13` |
-| Regression 或 CacheMiss | 记录案例名与文件名，核对 Git 版本和配置，使用干净检出再试。不要联网补写冻结库 |
-| Windows 控制台乱码 | PowerShell 中设置 `$env:PYTHONUTF8="1"` 后重试 |
+## 校验范围
+
+每组在独立 Python 进程中运行，使用只读缓存，隔离本地环境文件并阻止网络解析与连接。代表作、候选、正文和证据表按清单逐项校验，比较前按键排序。生态指标略去生成时间。完整报告组还核对方法采用和扩展的总数以及审计结果。HTML 可能包含日期和路径，因此不逐字节比较整份页面。
+
+快照按实验实际读取的缓存键提取，含论文正文、网页、元数据和模型响应。仅限获授权的课程成员使用。新增快照需要单独版本和权限复核，切勿向冻结库追加联网请求或公开分发原始数据。
+
+## 常见问题
+
+| 现象 | 处理方式 |
+| --- | --- |
+| 下载提示 404 或权限不足 | 执行 `gh auth status`，确认当前账号能查看私有发布页。浏览器和命令行的登录状态相互独立。 |
+| 缺包或摘要不符 | 联网重跑上面的下载命令，保留清单和冻结库原样。 |
+| uv 离线找不到依赖 | 在同一目录联网重跑 `uv sync --locked --python 3.13`。 |
+| 日志出现 404、429 或超时 | 历史请求失败也会被重放。查看具体案例的校验结果和进程退出码。 |
+| `Regression` 或 `CacheMiss` | 核对源码版本、输入文件和快照摘要，保留报错的案例名、文件名或命名空间。 |
+| Windows 控制台乱码 | 在 PowerShell 中设置 `$env:PYTHONUTF8="1"` 后重试。 |

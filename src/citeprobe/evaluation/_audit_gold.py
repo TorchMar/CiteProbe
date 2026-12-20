@@ -1,4 +1,4 @@
-"""Evidence-by-evidence adjudication of the frozen Stage 3 sample."""
+"""Evidence-by-evidence adjudication of the frozen 40-record audit sample."""
 
 from citeprobe.contracts import CitationCategory as C
 from citeprobe.contracts import ErrorCauseCode as E

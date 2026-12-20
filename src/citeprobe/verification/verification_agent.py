@@ -1,4 +1,4 @@
-"""Part B — Module 4: Evidence-Driven Verification State Machine Agent (Task 2).
+"""Evidence-driven citation verification state machine.
 
 Drives an explicit, auditable state machine across every
 citing candidate:
@@ -490,7 +490,7 @@ def _parse_category(raw: str | None) -> CitationCategory:
 
 
 def uses_frozen_prompt(work: RepresentativeWork, config: ScholarConfig | None = None) -> bool:
-    """Use Stage-2 frozen request schema ONLY when config.legacy_frozen_replay is explicitly True."""
+    """Use the frozen request schema only when config.legacy_frozen_replay is explicitly True."""
     if config is None or not config.legacy_frozen_replay:
         return False
     return (work.doi or "").lower() in FROZEN_FIRST_SURNAMES

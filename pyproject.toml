@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "citeprobe"
-version = "1.0.0"
-description = "Evidence-driven scholar citation impact verification agent for CS4314 NLP Group Project."
+version = "1.0.1"
+description = "Trace scholarly citations to full-text evidence and verify how a work was used."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
