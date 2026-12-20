@@ -16,10 +16,10 @@ CiteProbe 从学者的身份线索出发，选择代表作，检索引用这些�
 
 ## 安装与本地检查
 
-需要仓库读取权限。推荐使用 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。已有 Python 和 pip 时可用 `python -m pip install uv` 安装 uv。用 Git 克隆，或在 GitHub 选择 `revise_1 → Code → Download ZIP`，解压后进入含 `pyproject.toml` 的目录，从 `uv sync` 开始。
+需要仓库读取权限。推荐使用 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。已有 Python 和 pip 时可用 `python -m pip install uv` 安装 uv。用 Git 克隆，或在 GitHub 选择 `main → Code → Download ZIP`，解压后进入含 `pyproject.toml` 的目录，从 `uv sync` 开始。
 
 ```sh
-git clone --branch revise_1 https://github.com/TorchMar/CiteProbe.git
+git clone https://github.com/TorchMar/CiteProbe.git
 cd CiteProbe
 uv sync --locked --python 3.13
 uv run --frozen python -B -m citeprobe verify-fixtures
