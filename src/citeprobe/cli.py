@@ -42,7 +42,7 @@ def _repo_root() -> Path:
 
 def cmd_check_env(_args: argparse.Namespace) -> int:
     print("=== CiteProbe Environment Check ===")
-    deps = ["pydantic", "yaml", "httpx", "bs4", "fitz", "jinja2"]
+    deps = ["pydantic", "yaml", "httpx", "bs4", "fitz", "jinja2", "markupsafe"]
     all_ok = True
     for mod in deps:
         try:
@@ -82,7 +82,7 @@ def cmd_check_env(_args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
-def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
+def cmd_verify_fixtures(args: argparse.Namespace) -> int:
     root = _repo_root()
     print("=== CiteProbe Contract & Fixture Verification ===")
     for cfg_name in (
@@ -93,8 +93,9 @@ def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
         "chen_lu_auto.yaml",
     ):
         cfg_path = root / "configs" / cfg_name
-        if not cfg_path.exists():
-            continue
+        if not cfg_path.is_file():
+            print(f"[ERROR] Missing config: {cfg_path}", file=sys.stderr)
+            return 1
         cfg = load_scholar_config(cfg_path)
         mode_tag = "pinned" if cfg.pinned_works else "autonomous"
         print(
@@ -134,6 +135,14 @@ def cmd_verify_fixtures(_args: argparse.Namespace) -> int:
         EvidenceRecord.model_validate(sample["evidence_record"])
         CitingCandidate.model_validate(sample["citing_candidate"])
     print(f"[OK] Frozen audit seed verified: {len(samples)} samples across W1-W4")
+    if args.show_prompt:
+        from citeprobe.verification.verification_agent import _build_classify_messages, _slices_text
+
+        doc = store.get_doc("W1-C01")
+        work = next(w for w in works.representative_works if w.work_id == doc.target_work_id)
+        candidate = next(c for c in pool.candidates if c.citing_work_id == doc.citing_work_id)
+        messages = _build_classify_messages(work, candidate, _slices_text(doc.initial_slices))
+        print(json.dumps(messages, ensure_ascii=False))
     return 0
 
 
@@ -435,6 +444,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fix = sub.add_parser(
         "verify-fixtures", help="Validate YAML configs, fellows seed, and golden mvp_mock."
+    )
+    p_fix.add_argument(
+        "--show-prompt",
+        action="store_true",
+        help="Print the current first-pass classifier messages for mock W1-C01 as JSON on the last line.",
     )
     p_fix.set_defaults(func=cmd_verify_fixtures)
 

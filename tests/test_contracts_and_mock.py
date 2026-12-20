@@ -52,6 +52,22 @@ MOCK_DIR = REPO_ROOT / "tests" / "fixtures" / "mvp_mock"
 
 
 class TestContractsAndInfra(unittest.TestCase):
+    def test_fixture_prompt_is_offline_and_uses_mock_evidence(self):
+        args = build_parser().parse_args(["verify-fixtures", "--show-prompt"])
+        with patch.object(LLMClient, "chat", side_effect=AssertionError), patch("builtins.print") as output:
+            self.assertEqual(args.func(args), 0)
+        messages = json.loads(output.call_args.args[0])
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        payload = json.loads(messages[1]["content"])
+        self.assertIn("[Para 1]", payload["正文片段"])
+        self.assertIn("SumCoT", payload["正文片段"])
+        self.assertIn("tentative_category", payload["输出JSON字段说明"])
+
+    def test_fixture_check_rejects_missing_config(self):
+        args = build_parser().parse_args(["verify-fixtures"])
+        with patch.object(Path, "is_file", return_value=False), patch("builtins.print"):
+            self.assertEqual(args.func(args), 1)
+
     def test_configs_and_fellows_seed_load(self) -> None:
         mvp_cfg = load_scholar_config(REPO_ROOT / "configs" / "wang_rui_mvp.yaml")
         full_cfg = load_scholar_config(REPO_ROOT / "configs" / "wang_rui_full.yaml")

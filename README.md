@@ -8,6 +8,7 @@ CiteProbe 从学者的身份线索出发，选择代表作，检索引用这些�
 | --- | --- | --- |
 | 直接查看实验报告 | [下载 v1.0.1 结果包](https://github.com/TorchMar/CiteProbe/releases/download/v1.0.1/CiteProbe-Results-v1.0.1.zip) · [实验结果与证据索引](docs/EXPERIMENTS.md) | 仓库读取权限和浏览器 |
 | 重放已冻结的实验 | [离线复现指南](docs/REPRODUCIBILITY.md) | 首次需下载四份授权快照，重放时无需模型密钥 |
+| 查看模型输入或让助手复现实验 | [提示词、模型参数与验收要求](docs/PROMPTS.md) | 预览分类提示词只需源码和依赖 |
 | 调查新学者 | [联网调查指南](docs/ONLINE.md) | 获准使用的模型服务和检索接口 |
 | 理解系统如何判断引用 | [系统架构](docs/ARCHITECTURE.md) · [SparseX 引用 MAD 的案例](docs/CASE_STUDY.md) | 无需安装 |
 
@@ -15,7 +16,7 @@ CiteProbe 从学者的身份线索出发，选择代表作，检索引用这些�
 
 ## 安装与本地检查
 
-使用 Git、uv 和 Python 3.13。以下命令检出当前整理分支并验证配置和样例。已有源码时，在仓库根目录从安装依赖开始。
+需要仓库读取权限。推荐使用 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。已有 Python 和 pip 时可用 `python -m pip install uv` 安装 uv。用 Git 克隆，或在 GitHub 选择 `revise_1 → Code → Download ZIP`，解压后进入含 `pyproject.toml` 的目录，从 `uv sync` 开始。
 
 ```sh
 git clone --branch revise_1 https://github.com/TorchMar/CiteProbe.git
@@ -24,7 +25,18 @@ uv sync --locked --python 3.13
 uv run --frozen python -B -m citeprobe verify-fixtures
 ```
 
-样例检查不需要联网调用模型，也不会下载论文。通过后可按上表选择实验。离线重放与联网采集请使用不同的缓存目录。
+看到五项配置、`Golden mvp_mock verified` 和 `Frozen audit seed verified` 即通过。样例检查不调用模型，也不下载论文。加上 `--show-prompt` 可查看模拟引文的分类请求。
+
+### 常用命令
+
+| 目的 | 在仓库根目录执行 |
+| --- | --- |
+| 查看所有命令和参数 | `uv run --frozen python -B -m citeprobe --help` |
+| 首次获取四份授权快照 | 登录 [GitHub CLI](https://cli.github.com/) 后执行 `uv run --frozen python -B -m citeprobe data fetch --all`，也可[用浏览器下载](docs/REPRODUCIBILITY.md) |
+| 断网重放六组并校验 | `uv run --offline --frozen python -B -m citeprobe reproduce --all` |
+| 联网调查前检查模型服务 | 按[联网指南](docs/ONLINE.md) 配置 `.env` 后执行 `uv run --frozen python -B -m citeprobe check-env` |
+
+项目声明支持 Python 3.11 及以上，持续集成使用 3.13。运行依赖在 [pyproject.toml](pyproject.toml)，精确版本在 [uv.lock](uv.lock)。需要用 pip 时，在已激活的虚拟环境执行 `python -m pip install -r requirements.txt`，随后移除各命令中 `python -B` 之前的 uv 前缀。pip 路径不读取 uv 锁文件。两种方式均使用可编辑安装，请保留源码目录，配置、样例和快照清单从仓库读取。
 
 ## 仓库结构
 
